@@ -20,7 +20,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly AppController _app;
     private readonly DispatcherTimer _toastTimer;
     private readonly List<IDisposable> _subs = [];
+    private readonly CoalescingDispatcher<object> _deviceListUpdates;
     private string? _lastToastKey;
+
+    // 已信任设备列表缓存：只在信任数据变化时于后台线程重新读取，设备列表重建时不再访问 SQLite
+    private IReadOnlyList<TrustedDevice> _trusted;
+    private int _trustedVersion;
 
     public MainViewModel(
         AppController app,
@@ -45,6 +50,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ToastMessage = string.Empty;
             _lastToastKey = null;
         };
+
+        _deviceListUpdates = new CoalescingDispatcher<object>(_ => RebuildDeviceList(), DispatcherPriority.Background);
+        _trusted = app.TrustStore.All();
 
         History = new HistoryViewModel(app, ShowToast, confirmDeleteFile, confirmClearAll, handleLocateResult);
         Settings = new SettingsViewModel(app, ShowToast, confirmUnpair, handleLocateResult, RefreshFirewallStatus);
@@ -175,9 +183,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _subs.Add(svc.Discovery.Devices.Subscribe(_ => Dispatch(RebuildDeviceList)));
+        // 每收到一次广播（LastSeen 变化）都会推送设备列表：合并推送，重建时直接读取当前值
+        _subs.Add(svc.Discovery.Devices.Subscribe(_deviceListUpdates.Post));
         _subs.Add(svc.Discovery.Status.Subscribe(st => Dispatch(() => DiscoveryUnavailable = st is DiscoveryStatus.Unavailable)));
-        _subs.Add(svc.Sessions.Sessions.Subscribe(_ => Dispatch(RebuildDeviceList)));
+        _subs.Add(svc.Sessions.Sessions.Subscribe(_deviceListUpdates.Post));
         _subs.Add(svc.Sessions.InboundFailures.Subscribe(f => Dispatch(() => _handleOpenFailure(f.Failure, f.Peer))));
         _subs.Add(svc.Pairing.State.Subscribe(st => Dispatch(() => PairingUiStateChanged?.Invoke(st))));
         _subs.Add(svc.Pairing.Notices.Subscribe(n =>
@@ -268,7 +277,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             LocalDeviceName = _app.IdentityStore.DisplayName();
         })));
         _subs.Add(_app.Notifier.Enabled.Subscribe(on => Dispatch(() => NotificationsOff = !on)));
-        _subs.Add(_app.TrustStore.Changes.Subscribe(_ => Dispatch(RebuildDeviceList)));
+        _subs.Add(_app.TrustStore.Changes.Subscribe(_ => RefreshTrustedCache()));
         _subs.Add(_app.SettingsStore.Changes.Subscribe(_ => Dispatch(() => LocalDeviceName = _app.IdentityStore.DisplayName())));
     }
 
@@ -303,30 +312,50 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>信任数据变化后在后台线程重新读取已信任设备，再回到界面线程重建设备列表。</summary>
+    private void RefreshTrustedCache()
+    {
+        var version = Interlocked.Increment(ref _trustedVersion);
+        _ = Task.Run(() =>
+        {
+            var list = _app.TrustStore.All();
+            Dispatch(() =>
+            {
+                // 期间又有变化时以较新的一次读取为准
+                if (version != Volatile.Read(ref _trustedVersion))
+                {
+                    return;
+                }
+
+                _trusted = list;
+                RebuildDeviceList();
+            });
+        });
+    }
+
+    /// <summary>按 DeviceId 就地更新设备项，只在设备集合或顺序变化时增删、移动，避免替换鼠标下的按钮导致点击丢失。</summary>
     private void RebuildDeviceList()
     {
         var discovered = _app.Services?.Discovery.Devices.Value ?? ValueList<DeviceEntry>.Empty;
-        var trusted = _app.TrustStore.All();
+        var trusted = _trusted;
         var sessions = _app.Services?.Sessions.Sessions.Value ?? ValueMap<DeviceId, SessionInfo>.Empty;
         var selectedId = ActiveConversation?.PeerId;
 
-        var list = new List<DeviceListItemVm>();
+        var list = new List<DeviceRow>();
         var added = new HashSet<DeviceId>();
 
         foreach (var d in discovered)
         {
             added.Add(d.DeviceId);
-            list.Add(new DeviceListItemVm
-            {
-                DeviceId = d.DeviceId,
-                DisplayName = d.Announcement.DisplayName,
-                DeviceType = d.Announcement.DeviceType,
-                IpText = $"{d.Ip}:{d.Announcement.Port}",
-                IsTrusted = d.Trusted,
-                IsConnected = sessions.ContainsKey(d.DeviceId),
-                IsOnline = true,
-                IsSelected = selectedId == d.DeviceId && CurrentPage == NavPage.Conversation,
-            });
+            list.Add(new DeviceRow(
+                d.DeviceId,
+                d.Announcement.DisplayName,
+                d.Announcement.DeviceType,
+                $"{d.Ip}:{d.Announcement.Port}",
+                IsTrusted: d.Trusted,
+                IsConnected: sessions.ContainsKey(d.DeviceId),
+                IsOnline: true,
+                IsSelected: selectedId == d.DeviceId && CurrentPage == NavPage.Conversation));
         }
 
         // 已信任但暂未收到广播的设备也列在下方，方便直连（9.2）
@@ -337,27 +366,44 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            list.Add(new DeviceListItemVm
-            {
-                DeviceId = t.DeviceId,
-                DisplayName = t.DisplayName,
-                DeviceType = t.DeviceType,
-                IpText = t.LastAddress is { } ip && t.LastPort is { } p ? $"{ip}:{p}" : UiText.LabelTrustedBadge,
-                IsTrusted = true,
-                IsConnected = sessions.ContainsKey(t.DeviceId),
-                IsOnline = false,
-                IsSelected = selectedId == t.DeviceId && CurrentPage == NavPage.Conversation,
-            });
+            list.Add(new DeviceRow(
+                t.DeviceId,
+                t.DisplayName,
+                t.DeviceType,
+                t.LastAddress is { } ip && t.LastPort is { } p ? $"{ip}:{p}" : UiText.LabelTrustedBadge,
+                IsTrusted: true,
+                IsConnected: sessions.ContainsKey(t.DeviceId),
+                IsOnline: false,
+                IsSelected: selectedId == t.DeviceId && CurrentPage == NavPage.Conversation));
         }
 
-        Devices.Clear();
-        foreach (var item in list)
+        // 只有 LastSeen 变化时以下赋值都与原值相同，不产生任何界面更新
+        CollectionSync.Sync(Devices, list, r => r.DeviceId, vm => vm.DeviceId, r => new DeviceListItemVm { DeviceId = r.DeviceId });
+        for (var i = 0; i < list.Count; i++)
         {
-            Devices.Add(item);
+            var r = list[i];
+            var vm = Devices[i];
+            vm.DisplayName = r.DisplayName;
+            vm.DeviceType = r.DeviceType;
+            vm.IpText = r.IpText;
+            vm.IsTrusted = r.IsTrusted;
+            vm.IsConnected = r.IsConnected;
+            vm.IsOnline = r.IsOnline;
+            vm.IsSelected = r.IsSelected;
         }
 
         OnPropertyChanged(nameof(HasDevices));
     }
+
+    private readonly record struct DeviceRow(
+        DeviceId DeviceId,
+        string DisplayName,
+        DeviceType DeviceType,
+        string IpText,
+        bool IsTrusted,
+        bool IsConnected,
+        bool IsOnline,
+        bool IsSelected);
 
     [RelayCommand]
     private async Task SelectDeviceAsync(DeviceListItemVm? item)
