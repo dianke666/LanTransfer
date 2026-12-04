@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,11 +48,12 @@ import com.lantransfer.app.ui.theme.LanTransferTheme
 import com.lantransfer.app.ui.theme.LocalLanColors
 import com.lantransfer.domain.TrustedDevice
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /**
  * Android 系统分享目标选择页（设计 C6.3、需求 14.3）：
- * 接收 ACTION_SEND / ACTION_SEND_MULTIPLE，将 ClipData URI 读权限随 Intent 传递到 MainActivity。
+ * 接收 ACTION_SEND / ACTION_SEND_MULTIPLE，分享内容登记在进程内并以一次性令牌交给 MainActivity，
+ * ClipData URI 读权限随 Intent 传递到 MainActivity。
  */
 class ShareActivity : ComponentActivity() {
     override fun attachBaseContext(newBase: Context) {
@@ -66,9 +68,12 @@ class ShareActivity : ComponentActivity() {
 
         val sharedUris = extractSharedUris(intent)
         val sharedText = if (sharedUris.isEmpty()) intent.getStringExtra(Intent.EXTRA_TEXT) else null
-        val trusted = runBlocking(Dispatchers.IO) { app.trustStore.all() }
 
         setContent {
+            // 受信任设备列表在 IO 线程读取（Room 不允许主线程访问），读取完成前不显示列表
+            val trustedOrNull by produceState<List<TrustedDevice>?>(initialValue = null) {
+                value = withContext(Dispatchers.IO) { app.trustStore.all() }
+            }
             val themeMode by app.settingsStore.theme.collectAsState()
             LanTransferTheme(themeMode = themeMode) {
                 val ctx = LocalContext.current
@@ -102,7 +107,10 @@ class ShareActivity : ComponentActivity() {
                             )
                         }
                         Spacer(Modifier.height(14.dp))
-                        if (trusted.isEmpty()) {
+                        val trusted = trustedOrNull
+                        if (trusted == null) {
+                            Spacer(Modifier.fillMaxSize())
+                        } else if (trusted.isEmpty()) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(UiText.labelNoTrustedDevices(ctx), color = colors.textMuted)
                             }
@@ -160,11 +168,15 @@ class ShareActivity : ComponentActivity() {
     }
 
     private fun forwardToMain(device: TrustedDevice, uris: List<Uri>, text: String?) {
+        val app = application as LanTransferApp
+        val token = app.putSharePayload(
+            LanTransferApp.SharePayload(peer = device.deviceId, text = text?.takeIf { it.isNotEmpty() }, uris = uris),
+        )
         val target = Intent(this, MainActivity::class.java).apply {
             action = ACTION_HANDLE_SHARE
-            putExtra(EXTRA_PEER_HEX, device.deviceId.value.toHex())
-            if (!text.isNullOrEmpty()) putExtra(EXTRA_SHARED_TEXT, text)
+            putExtra(EXTRA_SHARE_TOKEN, token)
             if (uris.isNotEmpty()) {
+                // ClipData 只用于把分享来源授予的 URI 读权限转交给 MainActivity；URI 列表以令牌载荷为准
                 val clip = ClipData.newRawUri("shared", uris.first())
                 uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
                 clipData = clip
@@ -213,7 +225,6 @@ class ShareActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_HANDLE_SHARE = "com.lantransfer.app.HANDLE_SHARE"
-        const val EXTRA_PEER_HEX = "share_peer_hex"
-        const val EXTRA_SHARED_TEXT = "share_text"
+        const val EXTRA_SHARE_TOKEN = "share_token"
     }
 }

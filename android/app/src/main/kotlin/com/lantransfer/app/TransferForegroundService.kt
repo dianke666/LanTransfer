@@ -29,6 +29,7 @@ class TransferForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastUpdateMs: Long = 0L
+    private var inForeground = false
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(LocaleHelper.wrap(newBase))
@@ -48,16 +49,21 @@ class TransferForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as LanTransferApp
-        val notification = buildIdleBackgroundNotification()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        } else {
-            0
+        val active = app.hasActiveTransfers()
+        if (!inForeground) {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                0
+            }
+            inForeground = runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, buildIdleBackgroundNotification(), fgsType)
+            }.isSuccess
+        } else if (!active) {
+            // 已在前台：传输期间不覆盖进度通知（由进度回调刷新）；传输结束后换回常驻静默通知
+            updateNotification(buildIdleBackgroundNotification())
         }
-        runCatching {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-        }
-        if (app.hasActiveTransfers()) {
+        if (active) {
             acquireLocks()
         } else {
             releaseLocks()

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings as AndroidSettings
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -34,8 +35,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -164,11 +167,19 @@ class KeystoreIdentityStore(
         cached?.let { return IdentityLoad.Loaded(it) }
         val existed = identityFile.exists()
         if (existed) {
-            val loaded = tryLoad()
-            if (loaded != null) {
-                cached = loaded
-                return IdentityLoad.Loaded(loaded)
+            // Keystore 或文件偶发不可用时先短暂重试（在后台线程调用），尽量保住原身份与已有配对
+            var r = tryLoad()
+            var retries = 0
+            while (r is LoadAttempt.Unavailable && retries < LOAD_RETRIES) {
+                Thread.sleep(LOAD_RETRY_DELAY_MS)
+                r = tryLoad()
+                retries++
             }
+            if (r is LoadAttempt.Ok) {
+                cached = r.identity
+                return IdentityLoad.Loaded(r.identity)
+            }
+            // 已损坏或重试后仍不可用：重建身份保证应用可用（需要重新配对），不让用户卡在无法联网的状态
         }
 
         val id = DeviceId(Bytes16.of(rng.nextBytes(16)))
@@ -200,29 +211,57 @@ class KeystoreIdentityStore(
         return r
     }
 
-    private fun tryLoad(): DeviceIdentity? = runCatching {
-        val raw = identityFile.readBytes()
-        if (raw.size < 1 + 12 + 80) return@runCatching null
+    /** 读取 identity.bin 的结果：区分“数据损坏（需重置）”与“Keystore/文件暂时不可用（不能覆盖）”。 */
+    private sealed interface LoadAttempt {
+        class Ok(val identity: DeviceIdentity) : LoadAttempt
+
+        data object Corrupted : LoadAttempt
+
+        class Unavailable(val detail: String) : LoadAttempt
+    }
+
+    private fun tryLoad(): LoadAttempt {
+        val raw = try {
+            identityFile.readBytes()
+        } catch (e: IOException) {
+            return LoadAttempt.Unavailable(e.message ?: "无法读取身份文件")
+        }
+        if (raw.isEmpty()) return LoadAttempt.Corrupted
         val plain = when (raw[0].toInt()) {
             FORMAT_KEYSTORE_GCM -> {
+                if (raw.size < 1 + 12 + 80) return LoadAttempt.Corrupted
                 val iv = raw.copyOfRange(1, 13)
                 val ct = raw.copyOfRange(13, raw.size)
-                val key = getOrCreateKeystoreKey() ?: return@runCatching null
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-                cipher.doFinal(ct)
+                try {
+                    // 别名不存在说明包装密钥已丢失（如清除凭据），密文永远无法解开，按损坏处理
+                    val key = loadKeystoreKey() ?: return LoadAttempt.Corrupted
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                    cipher.doFinal(ct)
+                } catch (_: BadPaddingException) {
+                    // 含 AEADBadTagException：认证标签不符或密文格式无效，数据已损坏
+                    return LoadAttempt.Corrupted
+                } catch (_: KeyPermanentlyInvalidatedException) {
+                    return LoadAttempt.Corrupted
+                } catch (e: Exception) {
+                    // 其余异常（Keystore 服务不可用、ProviderException 等）视为暂时故障
+                    return LoadAttempt.Unavailable(e.message ?: "Keystore 不可用")
+                }
             }
+            // 旧版本在 Keystore 不可用时写入的明文格式，保持可读
             FORMAT_FALLBACK_PLAIN -> raw.copyOfRange(1, raw.size)
-            else -> return@runCatching null
+            else -> return LoadAttempt.Corrupted
         }
-        if (plain.size != 80) return@runCatching null
-        val id = DeviceId(Bytes16.of(plain.copyOfRange(0, 16)))
-        val privBytes = plain.copyOfRange(16, 48)
-        val pub = Bytes.of(plain.copyOfRange(48, 80))
-        val kp = X25519KeyPair.fromPrivateKey(privBytes)
-        if (kp.publicKey != pub) return@runCatching null
-        DeviceIdentity(id, kp, displayName())
-    }.getOrNull()
+        if (plain.size != 80) return LoadAttempt.Corrupted
+        return runCatching {
+            val id = DeviceId(Bytes16.of(plain.copyOfRange(0, 16)))
+            val privBytes = plain.copyOfRange(16, 48)
+            val pub = Bytes.of(plain.copyOfRange(48, 80))
+            val kp = X25519KeyPair.fromPrivateKey(privBytes)
+            if (kp.publicKey != pub) return@runCatching null
+            DeviceIdentity(id, kp, displayName())
+        }.getOrNull()?.let { LoadAttempt.Ok(it) } ?: LoadAttempt.Corrupted
+    }
 
     private fun trySave(identity: DeviceIdentity): String? = try {
         val plain = ByteBuffer.allocate(80)
@@ -231,23 +270,11 @@ class KeystoreIdentityStore(
             .put(identity.keyPair.publicKey.toByteArray())
             .array()
 
-        val key = getOrCreateKeystoreKey()
-        val encoded = if (key != null) {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            val ct = cipher.doFinal(plain)
-            ByteBuffer.allocate(1 + iv.size + ct.size)
-                .put(FORMAT_KEYSTORE_GCM.toByte())
-                .put(iv)
-                .put(ct)
-                .array()
-        } else {
-            ByteBuffer.allocate(1 + plain.size)
-                .put(FORMAT_FALLBACK_PLAIN.toByte())
-                .put(plain)
-                .array()
-        }
+        // 优先用 Keystore 加密保存；Keystore 不可用时退回明文格式（文件位于应用私有目录），保证身份总能保存、应用照常联网
+        val encoded = encryptWithKeystore(plain) ?: ByteBuffer.allocate(1 + plain.size)
+            .put(FORMAT_FALLBACK_PLAIN.toByte())
+            .put(plain)
+            .array()
 
         identityFile.parentFile?.mkdirs()
         val tmp = File(identityFile.parentFile, "${identityFile.name}.tmp")
@@ -261,9 +288,28 @@ class KeystoreIdentityStore(
         e.message ?: "无法写入身份文件"
     }
 
-    private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {
+    /** 用 Keystore 包装密钥加密；Keystore 不可用或加密失败时返回 null。 */
+    private fun encryptWithKeystore(plain: ByteArray): ByteArray? = runCatching {
+        val key = loadKeystoreKey() ?: createKeystoreKey()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain)
+        ByteBuffer.allocate(1 + iv.size + ct.size)
+            .put(FORMAT_KEYSTORE_GCM.toByte())
+            .put(iv)
+            .put(ct)
+            .array()
+    }.getOrNull()
+
+    /** 读取已有的包装密钥；别名不存在时返回 null，Keystore 不可用时抛出异常。 */
+    private fun loadKeystoreKey(): SecretKey? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+        return ks.getKey(KEY_ALIAS, null) as? SecretKey
+    }
+
+    /** 生成新的包装密钥；Keystore 不可用时抛出异常。 */
+    private fun createKeystoreKey(): SecretKey {
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         gen.init(
             KeyGenParameterSpec.Builder(
@@ -275,13 +321,17 @@ class KeystoreIdentityStore(
                 .setKeySize(256)
                 .build(),
         )
-        gen.generateKey()
-    }.getOrNull()
+        return gen.generateKey()
+    }
 
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "lantransfer_identity_v1"
         const val FORMAT_KEYSTORE_GCM = 1
         const val FORMAT_FALLBACK_PLAIN = 2
+
+        /** 读取身份时 Keystore / 文件暂时不可用的重试次数与间隔。 */
+        const val LOAD_RETRIES = 3
+        const val LOAD_RETRY_DELAY_MS = 200L
     }
 }

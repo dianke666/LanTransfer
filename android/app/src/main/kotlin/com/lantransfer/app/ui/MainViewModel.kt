@@ -1,6 +1,7 @@
 package com.lantransfer.app.ui
 
 import android.app.Application
+import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
@@ -13,6 +14,7 @@ import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.Direction
 import com.lantransfer.domain.DisplayNameRules
 import com.lantransfer.domain.FileState
+import com.lantransfer.domain.InterruptInfo
 import com.lantransfer.domain.NameCheck
 import com.lantransfer.domain.PairingResult
 import com.lantransfer.domain.PendingListRules
@@ -51,6 +53,10 @@ import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.TransferId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,6 +64,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -157,6 +167,20 @@ data class MainUiState(
     val activeAlert: AppAlert? = null,
 )
 
+/** 历史记录缓存项：检索用的小写文本在载入时计算一次，筛选时不再逐项转换。 */
+private class HistoryEntry(val item: HistoryUiItem) {
+    val searchKeys: List<String> =
+        listOfNotNull(item.peerName, item.titleText, item.fullText, item.fullPath).map { it.lowercase() }
+}
+
+/** 影响传输记录显示的任务结构（任务增删、任务状态与中断原因、各文件状态）；仅进度变化时保持不变。 */
+private data class TaskStructureKey(
+    val id: TransferId,
+    val state: TaskState,
+    val interrupt: InterruptInfo?,
+    val fileStates: List<FileState>,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val app: LanTransferApp = application as LanTransferApp
     private val ctx get() = app.applicationContext
@@ -179,12 +203,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val openConversationEvents: SharedFlow<DeviceId> = _openConversationEvents.asSharedFlow()
 
     private var activeMessagesJob: Job? = null
-    private var allHistoryCache: List<HistoryUiItem> = emptyList()
+
+    // 历史记录重载请求（合并未处理的请求）与载入结果缓存
+    private val historyReloads = Channel<Unit>(Channel.CONFLATED)
+    private val historyCache = MutableStateFlow<List<HistoryEntry>>(emptyList())
+
+    // 设置写入串行执行在 IO 线程：DataStore edit 为阻塞调用，且 update 为读‑改‑写，需按调用顺序逐个执行
+    private val settingsIo = Dispatchers.IO.limitedParallelism(1)
 
     init {
         app.ensureNetworkingStarted()
         observeBaseStreams()
         observeEngineServices()
+        observeHistory()
         reloadHistory()
     }
 
@@ -201,7 +232,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryNetworking() {
-        viewModelScope.launch {
+        // 启动网络涉及 Keystore、文件读写、端口绑定与 Room 查询，不能在主线程执行
+        viewModelScope.launch(Dispatchers.IO) {
             app.retryNetworking()
         }
     }
@@ -233,24 +265,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConversation(peerId: DeviceId) {
-        val trusted = app.trustStore.get(peerId)
-        val disc = app.services?.discovery?.devices?.value?.firstOrNull { it.deviceId == peerId }
-        val resolvedName = trusted?.displayName ?: disc?.announcement?.displayName ?: peerId.value.toHex().take(8)
-        val resolvedType = trusted?.deviceType ?: disc?.announcement?.deviceType ?: DeviceType.ANDROID
-        val resolvedAddr = disc?.let { "${it.ip}:${it.announcement.port}" }
-            ?: trusted?.lastAddress?.let { ip -> trusted.lastPort?.let { "$ip:$it" } ?: ip.toString() }
-            ?: ""
+        // 先用内存中的受信任设备列表立即切换会话，随后在 IO 线程查询 Room 补全（Room 不允许主线程访问）
+        val cachedTrusted = _state.value.trustedDevices.firstOrNull { it.deviceId == peerId }
+        val header = resolvePeerHeader(peerId, cachedTrusted)
         val connected = app.services?.sessions?.sessions?.value?.containsKey(peerId) == true
 
         _state.update {
             it.copy(
                 activePeerId = peerId,
-                activePeerName = resolvedName,
-                activePeerType = resolvedType,
-                activePeerAddress = resolvedAddr,
+                activePeerName = header.name,
+                activePeerType = header.type,
+                activePeerAddress = header.address,
                 activePeerConnected = connected,
                 activeTasks = app.services?.files?.tasks?.value?.filter { t -> t.task.peer == peerId }.orEmpty(),
             )
+        }
+        viewModelScope.launch {
+            val trusted = withContext(Dispatchers.IO) { app.trustStore.get(peerId) } ?: return@launch
+            val h = resolvePeerHeader(peerId, trusted)
+            _state.update { st ->
+                if (st.activePeerId == peerId) {
+                    st.copy(activePeerName = h.name, activePeerType = h.type, activePeerAddress = h.address)
+                } else {
+                    st
+                }
+            }
         }
         refreshPendingFiles(peerId)
 
@@ -268,6 +307,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(activeMessages = emptyList()) }
         }
         _openConversationEvents.tryEmit(peerId)
+    }
+
+    private class PeerHeader(val name: String, val type: DeviceType, val address: String)
+
+    private fun resolvePeerHeader(peerId: DeviceId, trusted: TrustedDevice?): PeerHeader {
+        val disc = app.services?.discovery?.devices?.value?.firstOrNull { it.deviceId == peerId }
+        val resolvedName = trusted?.displayName ?: disc?.announcement?.displayName ?: peerId.value.toHex().take(8)
+        val resolvedType = trusted?.deviceType ?: disc?.announcement?.deviceType ?: DeviceType.ANDROID
+        val resolvedAddr = disc?.let { "${it.ip}:${it.announcement.port}" }
+            ?: trusted?.lastAddress?.let { ip -> trusted.lastPort?.let { "$ip:$it" } ?: ip.toString() }
+            ?: ""
+        return PeerHeader(resolvedName, resolvedType, resolvedAddr)
     }
 
     fun sendText(peerId: DeviceId, text: String, onCleared: () -> Unit) {
@@ -343,22 +394,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 外部选取或系统分享得到的 URI 入口（文件选择器、ShareActivity）。 */
     fun addPickedUris(peerId: DeviceId, uris: List<Uri>) {
         if (uris.isEmpty()) return
-        val current = app.getPendingFiles(peerId)
-        val picked = uris.map { uri ->
-            val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
-            PickedItem(SourceRef(uri.toString()), isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR)
+        viewModelScope.launch {
+            // getType 是跨进程调用，数百个 URI 时会卡住主线程：在 IO 线程解析，回到主线程再合并待发送列表
+            val picked = withContext(Dispatchers.IO) {
+                uris.filter { isExternalSourceUri(it) }.map { uri ->
+                    val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+                    PickedItem(SourceRef(uri.toString()), isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR)
+                }
+            }
+            if (picked.isEmpty()) return@launch
+            val current = app.getPendingFiles(peerId)
+            val res = PendingListRules.add(current, picked)
+            if (res.foldersSkipped) showToast(UiText.errorFoldersNotSupported(ctx))
+            if (res.tooMany) {
+                showToast(UiText.errorTooManyFiles(ctx))
+                return@launch
+            }
+            app.setPendingFiles(peerId, res.list)
+            refreshPendingFiles(peerId)
         }
-        val res = PendingListRules.add(current, picked)
-        if (res.foldersSkipped) showToast(UiText.errorFoldersNotSupported(ctx))
-        if (res.tooMany) {
-            showToast(UiText.errorTooManyFiles(ctx))
-            return
-        }
-        app.setPendingFiles(peerId, res.list)
-        refreshPendingFiles(peerId)
     }
+
+    /**
+     * 只接受其他应用提供的 content:// URI。file:// 与本应用 FileProvider 的 URI 会以本应用权限读取，
+     * 恶意应用可借此让用户把本应用私有数据（数据库等）发给对端，因此丢弃。
+     * 比较 host 而非 authority，避免 `content://0@<本应用 authority>/…` 这类带用户前缀的写法绕过。
+     */
+    private fun isExternalSourceUri(uri: Uri): Boolean =
+        uri.scheme == ContentResolver.SCHEME_CONTENT &&
+            !uri.host.equals("${ctx.packageName}.fileprovider", ignoreCase = true)
 
     fun removePendingFile(peerId: DeviceId, ref: SourceRef) {
         val next = app.getPendingFiles(peerId).filterNot { it == ref }
@@ -491,8 +558,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        app.settingsStore.setTheme(mode)
         _state.update { it.copy(themeMode = mode) }
+        viewModelScope.launch(settingsIo) { app.settingsStore.setTheme(mode) }
     }
 
     fun toggleQuickTheme() {
@@ -500,12 +567,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         setThemeMode(next)
     }
 
+    // 开关状态由 settingsStore.changes 回传：保存失败时设置不变，开关保持原值
     fun setAutoCopy(on: Boolean) {
-        app.settingsStore.update { it.copy(autoCopy = on) }
+        viewModelScope.launch(settingsIo) { app.settingsStore.update { it.copy(autoCopy = on) } }
     }
 
     fun setBackgroundReceive(on: Boolean) {
-        app.settingsStore.update { it.copy(backgroundReceive = on) }
+        viewModelScope.launch(settingsIo) { app.settingsStore.update { it.copy(backgroundReceive = on) } }
         if (on && !app.settingsStore.backgroundGuideShown.value) {
             app.settingsStore.markBackgroundGuideShown()
             showBackgroundGuide()
@@ -514,22 +582,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveDeviceName(input: String): String? = when (val check = DisplayNameRules.validateUserInput(input)) {
         is NameCheck.Ok -> {
-            app.identityStore.setDisplayName(check.cleaned)
+            // 输入校验同步返回；名称写入 DataStore 放到 IO 线程，界面立即显示新名称
             _state.update { it.copy(localDeviceName = check.cleaned) }
             showToast(if (check.removedAny) UiText.toastNameCharsRemoved(ctx) else UiText.toastNameSaved(ctx))
+            viewModelScope.launch(settingsIo) { app.identityStore.setDisplayName(check.cleaned) }
             null
         }
         else -> UiText.errorNameInvalid(ctx)
     }
 
-    fun setReceiveTreeUri(uri: Uri): String? {
+    /** 可写性检测（SAF 跨进程创建并删除探测文件）与保存都在 IO 线程执行，完成后在主线程回调错误文案或 null。 */
+    fun setReceiveTreeUri(uri: Uri, onResult: (String?) -> Unit) {
         val candidate = DirRef.Tree(uri.toString())
-        if (!app.receiveStorage.isWritable(candidate)) {
-            return UiText.errorDirNotWritable(ctx)
+        viewModelScope.launch {
+            val writable = withContext(settingsIo) {
+                app.receiveStorage.isWritable(candidate).also { ok ->
+                    if (ok) app.settingsStore.update { it.copy(receiveDirectory = candidate) }
+                }
+            }
+            if (!writable) {
+                onResult(UiText.errorDirNotWritable(ctx))
+                return@launch
+            }
+            _state.update { it.copy(receiveDirDisplay = app.receiveStorage.formatDirDisplay(candidate)) }
+            onResult(null)
         }
-        app.settingsStore.update { it.copy(receiveDirectory = candidate) }
-        _state.update { it.copy(receiveDirDisplay = app.receiveStorage.formatDirDisplay(candidate)) }
-        return null
     }
 
     fun openReceiveDirectory() {
@@ -566,78 +643,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // 筛选由 observeHistory 根据状态变化在后台线程重新计算
     fun setHistoryFilter(filter: HistoryFilter) {
         _state.update { it.copy(historyFilter = filter) }
-        applyHistoryFilter()
     }
 
     fun setHistoryQuery(query: String) {
         _state.update { it.copy(historyQuery = query) }
-        applyHistoryFilter()
     }
 
+    /** 请求重读历史记录；可在任意线程调用，多次请求合并执行。 */
     fun reloadHistory() {
+        historyReloads.trySend(Unit)
+    }
+
+    private fun observeHistory() {
+        // 单一协程处理重载请求：新请求到来时取消尚未完成的旧读取（collectLatest 会等旧读取结束），旧结果不会覆盖新结果
         viewModelScope.launch(Dispatchers.IO) {
-            val liveStates = app.services?.files?.tasks?.value?.associate { it.id to it.task.state }.orEmpty()
-            when (val res = app.historyStore.list()) {
-                is ListResult.Failed -> _state.update { it.copy(historyStoreFailed = true) }
-                is ListResult.Ok -> {
-                    val mapped = res.items.asReversed().map { rec ->
-                        when (rec) {
-                            is HistoryRecord.Text -> {
-                                val r = rec.record
-                                val full = r.textUtf8.toByteArray().decodeToString()
-                                HistoryUiItem(
-                                    isText = true,
-                                    seq = r.seq,
-                                    textRecordId = RecordId(r.seq),
-                                    transferId = null,
-                                    fileIndex = 0,
-                                    timeText = UiTextMapper.formatRecordTime(r.recordedAt),
-                                    peerName = r.peerName,
-                                    direction = r.direction,
-                                    statusText = UiTextMapper.textStatusLabel(ctx, r.status),
-                                    titleText = TextRules.notificationPreview(full),
-                                    fullText = full,
-                                    fullPath = null,
-                                    storedRef = null,
-                                    mime = "text/plain",
-                                    isCompletedReceived = false,
-                                    isInterrupted = false,
-                                    isUnfinished = false,
-                                )
-                            }
-                            is HistoryRecord.File -> {
-                                val fr = rec.record
-                                val f = fr.file
-                                val live = liveStates[f.transferId] ?: fr.taskState
-                                HistoryUiItem(
-                                    isText = false,
-                                    seq = f.seq,
-                                    textRecordId = null,
-                                    transferId = f.transferId,
-                                    fileIndex = f.index,
-                                    timeText = UiTextMapper.formatRecordTime(fr.recordedAt),
-                                    peerName = fr.peerName,
-                                    direction = fr.direction,
-                                    statusText = UiTextMapper.fileDisplayStatus(ctx, f.state, live, fr.direction, fr.interrupt),
-                                    titleText = "${f.finalName ?: f.originalName}  (${SizeFormatter.format(f.size)})",
-                                    fullText = null,
-                                    fullPath = f.fullPath,
-                                    storedRef = f.storedRef,
-                                    mime = f.mime,
-                                    isCompletedReceived = fr.direction == Direction.RECEIVE && f.state == FileState.COMPLETED && f.storedRef != null,
-                                    isInterrupted = live == TaskState.INTERRUPTED,
-                                    isUnfinished = !live.isTerminal,
-                                )
-                            }
-                        }
-                    }
-                    allHistoryCache = mapped
-                    withContext(Dispatchers.Main) { applyHistoryFilter() }
-                }
+            historyReloads.receiveAsFlow().collectLatest { loadHistory() }
+        }
+        // 筛选在后台线程执行；只有搜索词变化时延迟 250 ms（输入防抖），切换类型或记录更新立即生效
+        viewModelScope.launch(Dispatchers.Default) {
+            var appliedQuery: String? = null
+            val criteria = _state.map { it.historyFilter to it.historyQuery }.distinctUntilChanged()
+            combine(historyCache, criteria) { entries, c -> entries to c }.collectLatest { (entries, c) ->
+                val (filter, query) = c
+                if (appliedQuery != null && query != appliedQuery) delay(250)
+                appliedQuery = query
+                val filtered = filterHistory(entries, filter, query)
+                _state.update { it.copy(historyItems = filtered) }
             }
         }
+    }
+
+    private suspend fun loadHistory() {
+        val loadContext = currentCoroutineContext()
+        val liveStates = app.services?.files?.tasks?.value?.associate { it.id to it.task.state }.orEmpty()
+        val res = when (val r = app.historyStore.list()) {
+            is ListResult.Failed -> {
+                _state.update { it.copy(historyStoreFailed = true) }
+                return
+            }
+            is ListResult.Ok -> r
+        }
+        val mapped = res.items.asReversed().map { rec ->
+            // 新的重载请求到来时尽早放弃本次结果
+            loadContext.ensureActive()
+            val item = when (rec) {
+                is HistoryRecord.Text -> {
+                    val r = rec.record
+                    val full = r.textUtf8.toByteArray().decodeToString()
+                    HistoryUiItem(
+                        isText = true,
+                        seq = r.seq,
+                        textRecordId = RecordId(r.seq),
+                        transferId = null,
+                        fileIndex = 0,
+                        timeText = UiTextMapper.formatRecordTime(r.recordedAt),
+                        peerName = r.peerName,
+                        direction = r.direction,
+                        statusText = UiTextMapper.textStatusLabel(ctx, r.status),
+                        titleText = TextRules.notificationPreview(full),
+                        fullText = full,
+                        fullPath = null,
+                        storedRef = null,
+                        mime = "text/plain",
+                        isCompletedReceived = false,
+                        isInterrupted = false,
+                        isUnfinished = false,
+                    )
+                }
+                is HistoryRecord.File -> {
+                    val fr = rec.record
+                    val f = fr.file
+                    val live = liveStates[f.transferId] ?: fr.taskState
+                    HistoryUiItem(
+                        isText = false,
+                        seq = f.seq,
+                        textRecordId = null,
+                        transferId = f.transferId,
+                        fileIndex = f.index,
+                        timeText = UiTextMapper.formatRecordTime(fr.recordedAt),
+                        peerName = fr.peerName,
+                        direction = fr.direction,
+                        statusText = UiTextMapper.fileDisplayStatus(ctx, f.state, live, fr.direction, fr.interrupt),
+                        titleText = "${f.finalName ?: f.originalName}  (${SizeFormatter.format(f.size)})",
+                        fullText = null,
+                        fullPath = f.fullPath,
+                        storedRef = f.storedRef,
+                        mime = f.mime,
+                        isCompletedReceived = fr.direction == Direction.RECEIVE && f.state == FileState.COMPLETED && f.storedRef != null,
+                        isInterrupted = live == TaskState.INTERRUPTED,
+                        isUnfinished = !live.isTerminal,
+                    )
+                }
+            }
+            HistoryEntry(item)
+        }
+        loadContext.ensureActive()
+        historyCache.value = mapped
     }
 
     fun requestDeleteHistoryItem(item: HistoryUiItem) {
@@ -756,23 +860,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyHistoryFilter() {
-        val st = _state.value
-        val q = st.historyQuery.trim().lowercase()
-        val filtered = allHistoryCache.filter { item ->
-            val kindOk = when (st.historyFilter) {
+    private suspend fun filterHistory(entries: List<HistoryEntry>, filter: HistoryFilter, query: String): List<HistoryUiItem> {
+        val filterContext = currentCoroutineContext()
+        val q = query.trim().lowercase()
+        return entries.mapNotNull { entry ->
+            filterContext.ensureActive()
+            val item = entry.item
+            val kindOk = when (filter) {
                 HistoryFilter.ALL -> true
                 HistoryFilter.TEXT -> item.isText
                 HistoryFilter.FILE -> !item.isText
             }
-            if (!kindOk) return@filter false
-            if (q.isEmpty()) return@filter true
-            item.peerName.lowercase().contains(q) ||
-                item.titleText.lowercase().contains(q) ||
-                (item.fullText?.lowercase()?.contains(q) == true) ||
-                (item.fullPath?.lowercase()?.contains(q) == true)
+            when {
+                !kindOk -> null
+                q.isEmpty() -> item
+                entry.searchKeys.any { it.contains(q) } -> item
+                else -> null
+            }
         }
-        _state.update { it.copy(historyItems = filtered) }
     }
 
     private fun rebuildDevices() {
@@ -907,7 +1012,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 launch {
                     svc.pairing.notices.collect { n ->
                         if (n is PairingNotice.Finished) {
-                            val name = app.trustStore.get(n.done.peer)?.displayName
+                            // Room 不允许主线程访问：在 IO 线程查询配对后的设备名称
+                            val name = withContext(Dispatchers.IO) { app.trustStore.get(n.done.peer) }?.displayName
                                 ?: svc.discovery.devices.value.firstOrNull { it.deviceId == n.done.peer }?.announcement?.displayName
                             showToast(UiTextMapper.pairingResultMessage(ctx, n.done.result, name, n.failure))
                         }
@@ -934,8 +1040,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val peerTasks = st.activePeerId?.let { pid -> tasks.filter { it.task.peer == pid } }.orEmpty()
                             st.copy(incomingOffers = offers, activeTasks = peerTasks)
                         }
-                        reloadHistory()
                     }
+                }
+                launch {
+                    // 进度每 250 ms 发布一次，不影响传输记录；只有结构变化时才重读历史记录。
+                    // 引擎在发布结构变化之前已同步写库，因此此时读到的是最新记录。
+                    svc.files.tasks
+                        .map { tasks -> tasks.map { TaskStructureKey(it.id, it.task.state, it.task.interrupt, it.task.files.map { f -> f.state }) } }
+                        .distinctUntilChanged()
+                        .collect { reloadHistory() }
                 }
                 launch {
                     svc.files.notices.collect { n ->

@@ -2,6 +2,7 @@ package com.lantransfer.app
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import com.lantransfer.app.platform.AndroidClipboard
 import com.lantransfer.app.platform.AndroidFileLocator
 import com.lantransfer.app.platform.AndroidNetworkMonitor
@@ -26,6 +27,7 @@ import com.lantransfer.engine.EngineHost
 import com.lantransfer.engine.EnginePorts
 import com.lantransfer.engine.EngineServices
 import com.lantransfer.engine.StartResult
+import com.lantransfer.engine.TransferTaskView
 import com.lantransfer.engine.ports.SystemClock
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.DeviceType
@@ -35,8 +37,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -81,6 +87,8 @@ class LanTransferApp : Application() {
         private set
 
     private val pendingFiles = ConcurrentHashMap<DeviceId, List<SourceRef>>()
+    private val sharePayloads = ConcurrentHashMap<String, SharePayload>()
+    private val activeTransfers = MutableStateFlow(false)
     private val securityDebounce = HashMap<String, Long>()
     private var backgroundShutdownJob: Job? = null
 
@@ -154,13 +162,30 @@ class LanTransferApp : Application() {
         if (files.isEmpty()) pendingFiles.remove(peer) else pendingFiles[peer] = files
     }
 
-    fun hasActiveTransfers(): Boolean =
-        services?.files?.tasks?.value?.any {
+    /**
+     * 系统分享载荷：由 ShareActivity 在进程内登记，MainActivity 凭一次性随机令牌取用。
+     * 外部应用只能启动 MainActivity 而无法得到令牌，因此不能借分享入口向受信任设备发送内容。
+     */
+    data class SharePayload(val peer: DeviceId, val text: String?, val uris: List<Uri>)
+
+    fun putSharePayload(payload: SharePayload): String {
+        val token = UUID.randomUUID().toString()
+        sharePayloads[token] = payload
+        return token
+    }
+
+    /** 取出并删除令牌对应的载荷；令牌无效或已使用时返回 null。 */
+    fun takeSharePayload(token: String?): SharePayload? = token?.let { sharePayloads.remove(it) }
+
+    fun hasActiveTransfers(): Boolean = anyActive(services?.files?.tasks?.value.orEmpty())
+
+    private fun anyActive(tasks: List<TransferTaskView>): Boolean =
+        tasks.any {
             it.task.state == TaskState.RUNNING ||
                 it.task.state == TaskState.RESUMING ||
                 it.task.state == TaskState.OFFERING ||
                 it.task.state == TaskState.AWAITING_USER
-        } ?: false
+        }
 
     fun shouldShowSecurityWarning(key: String): Boolean {
         val now = SystemClock.monotonicMs()
@@ -209,19 +234,22 @@ class LanTransferApp : Application() {
             }
         }
 
+        // 任务列表传输期间每 250 ms 发布一次：只提取“是否有活跃传输”，由 StateFlow 去重
         appScope.launch {
-            settingsStore.changes.collectLatest {
-                syncForegroundServiceState()
+            engineHost.services.collectLatest { svc ->
+                if (svc == null) {
+                    activeTransfers.value = false
+                    return@collectLatest
+                }
+                svc.files.tasks.collect { activeTransfers.value = anyActive(it) }
             }
         }
 
+        // 仅在“需要保活”或“是否有活跃传输”（决定唤醒锁）变化时启停前台服务，避免每次进度发布都重建通知
         appScope.launch {
-            engineHost.services.collectLatest { svc ->
-                if (svc == null) return@collectLatest
-                svc.files.tasks.collectLatest {
-                    syncForegroundServiceState()
-                }
-            }
+            combine(settingsStore.changes, activeTransfers) { s, active -> (s.backgroundReceive || active) to active }
+                .distinctUntilChanged()
+                .collect { syncForegroundServiceState() }
         }
     }
 

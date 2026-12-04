@@ -58,7 +58,7 @@ fun SettingsScreen(
     state: MainUiState,
     onSetTheme: (ThemeMode) -> Unit,
     onSaveDeviceName: (String) -> String?,
-    onSelectReceiveTreeUri: (android.net.Uri) -> String?,
+    onSelectReceiveTreeUri: (android.net.Uri, (String?) -> Unit) -> Unit,
     onOpenReceiveDir: () -> Unit,
     onSetAutoCopy: (Boolean) -> Unit,
     onSetBackgroundReceive: (Boolean) -> Unit,
@@ -84,7 +84,8 @@ fun SettingsScreen(
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 ctx.contentResolver.takePersistableUriPermission(uri, flags)
             }
-            dirError = onSelectReceiveTreeUri(uri)
+            // 可写性检测涉及跨进程创建/删除文档，在后台完成后回调结果
+            onSelectReceiveTreeUri(uri) { err -> dirError = err }
         }
     }
 

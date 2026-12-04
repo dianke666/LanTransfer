@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -62,6 +63,7 @@ object Routes {
 fun MainShell(
     viewModel: MainViewModel,
     initialTabRoute: String? = null,
+    onTabRouteHandled: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val state by viewModel.state.collectAsState()
@@ -83,11 +85,14 @@ fun MainShell(
         }
     }
 
+    val currentOnTabRouteHandled by rememberUpdatedState(onTabRouteHandled)
     LaunchedEffect(initialTabRoute) {
         if (initialTabRoute != null) {
             navController.navigate(initialTabRoute) {
                 launchSingleTop = true
             }
+            // 复位后同一路由的下一次请求（如再次点击通知）仍会触发跳转
+            currentOnTabRouteHandled()
         }
     }
 
