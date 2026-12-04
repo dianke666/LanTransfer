@@ -3,15 +3,26 @@
 package com.lantransfer.engine
 
 import com.lantransfer.domain.Ipv4
+import com.lantransfer.domain.TrustedDevice
+import com.lantransfer.engine.ports.ConnectResult
+import com.lantransfer.engine.ports.SocketAddr
+import com.lantransfer.engine.ports.TcpConn
 import com.lantransfer.engine.testing.ConnectBehavior
 import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.engine.testing.InMemoryNetwork
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
+import com.lantransfer.protocol.DeviceType
+import com.lantransfer.protocol.EphemeralKeySource
 import com.lantransfer.protocol.Fingerprint
+import com.lantransfer.protocol.HandshakeIdentity
+import com.lantransfer.protocol.HandshakeIdentityCodec
 import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageId
+import com.lantransfer.protocol.NoiseXX
 import com.lantransfer.protocol.PairComplete
+import com.lantransfer.protocol.PairDecision
+import com.lantransfer.protocol.PairDecisionCode
 import com.lantransfer.protocol.PairRequest
 import com.lantransfer.protocol.PreambleCodec
 import com.lantransfer.protocol.ProtocolVersion
@@ -118,6 +129,9 @@ class SessionManagerTest : FunSpec({
                 mine.send(req)
                 theirs.incoming.receive() shouldBe req
                 p.a.manager.sessions.value shouldBe emptyMap()
+                // 接收方接受之后，PAIR_COMPLETE 才会使连接转为 Active
+                theirs.send(PairDecision(PairDecisionCode.ACCEPTED))
+                mine.incoming.receive() shouldBe PairDecision(PairDecisionCode.ACCEPTED)
                 mine.send(PairComplete)
                 theirs.incoming.receive() shouldBe PairComplete
                 val sb = theirs.promote().shouldNotBeNull()
@@ -386,4 +400,88 @@ class SessionManagerTest : FunSpec({
             }
         }
     }
+
+    context("入站防护与出站尝试的清理") {
+        test("msg1 的临时公钥是低阶点（全零）：接收方按握手认证失败关闭连接并发出提示，异常不逃逸，之后照常接受连接") {
+            runTest {
+                val p = Pair2(this)
+                val shown = async { p.b.manager.inboundFailures.first() }
+                runCurrent()
+                val rawIf = iface("wlan0", 192, 168, 1, 9)
+                val raw = p.net.host("raw", setOf(rawIf))
+                val c = (raw.connect(rawIf, ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn
+                c.write(PreambleCodec.encode(ProtocolVersion.CURRENT) + byteArrayOf(0, 32) + ByteArray(32))
+                runCurrent()
+                c.readFully(PreambleCodec.SIZE).shouldNotBeNull()
+                c.readFully(1).shouldBeNull() // 不发 msg2，直接关闭
+                shown.await().failure shouldBe OpenFailure.HandshakeAuthFailed
+                p.mutualTrust()
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
+        test("同时进行中的入站握手达到上限：新连接立即关闭；进行中的握手结束后恢复接受") {
+            runTest {
+                val p = Pair2(this)
+                val rawIf = iface("wlan0", 192, 168, 1, 9)
+                val raw = p.net.host("raw", setOf(rawIf))
+                val held = List(SessionManager.MAX_INBOUND_HANDSHAKES) { (raw.connect(rawIf, ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn }
+                runCurrent()
+                held.forEach { it.readFully(PreambleCodec.SIZE).shouldNotBeNull() } // 都在等待对方的前导
+                val over = (raw.connect(rawIf, ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn
+                runCurrent()
+                over.readFully(1).shouldBeNull()
+                held.forEach { it.close() }
+                runCurrent()
+                p.mutualTrust()
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+                testScheduler.currentTime shouldBe 0L
+            }
+        }
+
+        test("Address 目标在 msg2 之后失败：登记的出站尝试被移除，之后的 open(Device) 重新连接而不是一直等待") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val net = InMemoryNetwork()
+                val a = TestDevice("A", 1, ifA, net, clock, backgroundScope)
+                val raw = net.host("raw", setOf(ifB))
+                val l = raw.listen(listOf(42580))!!
+                val bId = deviceIdOf(2)
+                val bKey = keyPairOf(2)
+                a.trust.upsert(TrustedDevice(bId, "B", DeviceType.ANDROID, bKey.publicKey, pairedAtUtcMs = 1))
+                a.addressBook[bId] = SocketAddr(ifB.address, 42580)
+                backgroundScope.launch {
+                    // 只做到 msg2 的接收方：发出 msg2 后立即关闭，A 写 msg3 失败
+                    val c = l.accept()!!
+                    val mine = PreambleCodec.encode(ProtocolVersion.CURRENT)
+                    c.write(mine)
+                    val theirs = c.readFully(PreambleCodec.SIZE)!!
+                    val len = c.readFully(2)!!
+                    val msg1 = c.readFully(((len[0].toInt() and 0xFF) shl 8) or (len[1].toInt() and 0xFF))!!
+                    val noise = NoiseXX(Role.RESPONDER, bKey, NoiseXX.prologue(theirs, mine), EphemeralKeySource.secure())
+                    noise.readMessage(msg1)
+                    val msg2 = noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(bId, "B", DeviceType.ANDROID)))
+                    c.write(byteArrayOf((msg2.size ushr 8).toByte(), msg2.size.toByte()) + msg2)
+                    c.close()
+                }
+                a.manager.open(Target.Address(ifB.address, 42580)) shouldBe OpenResult.Failed(OpenFailure.ProtocolError)
+                // 没有残留的尝试：新的连接得到 TCP 连接但对方不发前导，在本次预算结束时报 NoVersionResponse
+                val r = async { a.manager.open(Target.Device(bId)) }
+                advance(10_000)
+                r.await() shouldBe OpenResult.Failed(OpenFailure.NoVersionResponse)
+            }
+        }
+    }
 })
+
+/** 读满 [n] 字节；对方关闭时返回 null。 */
+private suspend fun TcpConn.readFully(n: Int): ByteArray? {
+    val out = ByteArray(n)
+    var got = 0
+    while (got < n) {
+        val k = read(out, got, n - got)
+        if (k < 0) return null
+        got += k
+    }
+    return out
+}

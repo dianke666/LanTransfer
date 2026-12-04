@@ -295,6 +295,36 @@ class FileTransferEngineTest : FunSpec({
                 w.b.received()["big"] shouldBe w.a.content(ref)
             }
         }
+
+        test("创建临时文件时端口抛出异常：按写入失败处理，双方 INTERRUPTED(WRITE_FAILED)，异常不逃逸") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                w.b.storage.createTempFailure = { _, _, _ -> java.io.IOException("无法在所选目录创建临时文件") }
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("x", 5000))))
+                w.b.awaitState(id, TaskState.INTERRUPTED)
+                w.a.awaitState(id, TaskState.INTERRUPTED)
+                w.b.task(id).files[0].state shouldBe FileState.WRITE_FAILED
+                w.a.task(id).interrupt shouldBe com.lantransfer.domain.InterruptInfo(InterruptReason.WRITE_FAILED, "无法在所选目录创建临时文件")
+            }
+        }
+
+        test("打开源文件时端口抛出异常：该文件按读取失败处理，继续下一个文件，异常不逃逸") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val bad = w.a.file("bad", 1000)
+                w.a.sources.entry(bad)!!.openThrows = SecurityException("授权已收回")
+                val good = w.a.file("good", 1000)
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(bad, good)))
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.a.task(id).files.map { it.state } shouldBe listOf(FileState.READ_FAILED, FileState.COMPLETED)
+                w.b.received().keys shouldBe setOf("good")
+            }
+        }
     }
 
     context("E3：未知任务与非法 Offer") {

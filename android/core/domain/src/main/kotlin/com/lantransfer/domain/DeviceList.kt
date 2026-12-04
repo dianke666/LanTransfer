@@ -36,6 +36,9 @@ object DeviceListReducer {
     /** 最近接受时间早于 now − 10 s 的项在 Tick 时移除（5.4）。 */
     const val EXPIRY_MS = 10_000L
 
+    /** 列表中未配对设备的项数上限；已在列表中的项照常更新，过期移除后才能加入新的未配对设备。 */
+    const val MAX_UNTRUSTED = 256
+
     fun reduce(s: DeviceListState, e: DeviceListEvent): DeviceListState = when (e) {
         is DeviceListEvent.Announced -> {
             if (e.a.deviceId == s.selfId || !AddressRules.acceptsInbound(e.src, e.via, s.interfaces)) {
@@ -43,7 +46,12 @@ object DeviceListReducer {
             } else {
                 val entry = DeviceEntry(e.a, e.src, e.nowMono, e.a.deviceId in s.trusted)
                 val i = s.entries.indexOfFirst { it.deviceId == e.a.deviceId }
-                s.copy(entries = if (i < 0) s.entries + entry else s.entries.toMutableList().also { it[i] = entry })
+                when {
+                    i >= 0 -> s.copy(entries = s.entries.toMutableList().also { it[i] = entry })
+                    // 伪造的公告可以带任意设备 ID：未配对设备的项数达到上限时不再加入新的未配对设备（可信设备总是加入）
+                    !entry.trusted && s.entries.count { !it.trusted } >= MAX_UNTRUSTED -> s
+                    else -> s.copy(entries = s.entries + entry)
+                }
             }
         }
         is DeviceListEvent.Tick -> {

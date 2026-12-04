@@ -107,13 +107,17 @@ internal class TlvWriter {
  * 读取已知字段时检查类型长度；未知 tag 不会被读取，因而被跳过（第 4 条）。
  */
 internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
-    private val starts = IntArray(256) { -1 }
-    private val lengths = IntArray(256)
+    /**
+     * 按出现顺序（即 tag 升序）存放每个字段的 (tag, 起点, 长度)，每个字段 3 个 Int。
+     * 占用与实际字段数成正比：列表中大量空元素或单字段元素不会按 256 个 tag 预分配，小载荷不会放大成巨大的内存占用。
+     */
+    private val fields: IntArray
 
     init {
         var pos = offset
         val end = offset + length
         var lastTag = -1
+        var count = 0
         while (pos < end) {
             if (end - pos < 5) throw MalformedException("truncated field header")
             val tag = buf[pos].toInt() and 0xFF
@@ -121,22 +125,49 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
             if (len > (end - pos - 5).toLong()) throw MalformedException("field $tag exceeds buffer")
             if (tag <= lastTag) throw MalformedException("tag $tag not strictly increasing")
             lastTag = tag
-            starts[tag] = pos + 5
-            lengths[tag] = len.toInt()
+            count++
             pos += 5 + len.toInt()
+        }
+        // 第二遍：字段都已校验，按字段数分配并记录位置
+        fields = if (count == 0) NO_FIELDS else IntArray(count * 3)
+        pos = offset
+        for (i in 0 until count) {
+            val len = readU32(buf, pos + 1).toInt()
+            fields[i * 3] = buf[pos].toInt() and 0xFF
+            fields[i * 3 + 1] = pos + 5
+            fields[i * 3 + 2] = len
+            pos += 5 + len
         }
     }
 
-    fun has(tag: Int): Boolean = starts[tag] >= 0
+    /** [tag] 所在字段的序号；不存在时为 -1。tag 严格递增，按二分查找。 */
+    private fun indexOf(tag: Int): Int {
+        var lo = 0
+        var hi = fields.size / 3 - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val t = fields[mid * 3]
+            when {
+                t < tag -> lo = mid + 1
+                t > tag -> hi = mid - 1
+                else -> return mid
+            }
+        }
+        return -1
+    }
+
+    fun has(tag: Int): Boolean = indexOf(tag) >= 0
 
     private fun startOf(tag: Int, name: String): Int {
-        if (!has(tag)) throw MalformedException("missing field $tag ($name)")
-        return starts[tag]
+        val i = indexOf(tag)
+        if (i < 0) throw MalformedException("missing field $tag ($name)")
+        return fields[i * 3 + 1]
     }
 
     private fun fixed(tag: Int, name: String, size: Int): Int {
         val start = startOf(tag, name)
-        if (lengths[tag] != size) throw MalformedException("field $tag ($name) must be $size bytes, got ${lengths[tag]}")
+        val len = length(tag)
+        if (len != size) throw MalformedException("field $tag ($name) must be $size bytes, got $len")
         return start
     }
 
@@ -159,18 +190,25 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
 
     fun bytes(tag: Int, name: String): Bytes {
         val p = startOf(tag, name)
-        return Bytes.of(buf, p, lengths[tag])
+        return Bytes.of(buf, p, length(tag))
     }
 
     fun bytesFixed(tag: Int, name: String, size: Int): Bytes = Bytes.of(buf, fixed(tag, name, size), size)
 
-    fun bytes16(tag: Int, name: String): Bytes16 = Bytes16.of(buf.copyOfRange(fixed(tag, name, 16), starts[tag] + 16))
+    fun bytes16(tag: Int, name: String): Bytes16 {
+        val p = fixed(tag, name, 16)
+        return Bytes16.of(buf.copyOfRange(p, p + 16))
+    }
 
-    fun length(tag: Int): Int = lengths[tag]
+    /** 字段长度；字段不存在时为 0。 */
+    fun length(tag: Int): Int {
+        val i = indexOf(tag)
+        return if (i < 0) 0 else fields[i * 3 + 2]
+    }
 
     fun string(tag: Int, name: String): String {
         val p = startOf(tag, name)
-        return StrictUtf8.decode(buf, p, lengths[tag]) ?: throw MalformedException("field $tag ($name) is not valid UTF-8")
+        return StrictUtf8.decode(buf, p, length(tag)) ?: throw MalformedException("field $tag ($name) is not valid UTF-8")
     }
 
     fun optString(tag: Int, name: String): String? = if (has(tag)) string(tag, name) else null
@@ -183,9 +221,12 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
 
     fun list(tag: Int, name: String): List<TlvStruct> {
         val p = startOf(tag, name)
-        val end = p + lengths[tag]
-        if (lengths[tag] < 4) throw MalformedException("list $tag ($name) truncated")
+        val size = length(tag)
+        val end = p + size
+        if (size < 4) throw MalformedException("list $tag ($name) truncated")
         val count = readU32(buf, p)
+        // 每个元素至少有 4 字节长度头：声明的元素数超过剩余字节所能容纳的上限时直接判为格式错误
+        if (count > ((size - 4) / 4).toLong()) throw MalformedException("list $tag ($name) count $count exceeds buffer")
         var pos = p + 4
         val items = ArrayList<TlvStruct>()
         var i = 0L
@@ -202,6 +243,8 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
     }
 
     companion object {
+        private val NO_FIELDS = IntArray(0)
+
         fun readU32(b: ByteArray, p: Int): Long =
             ((b[p].toLong() and 0xFF) shl 24) or ((b[p + 1].toLong() and 0xFF) shl 16) or
                 ((b[p + 2].toLong() and 0xFF) shl 8) or (b[p + 3].toLong() and 0xFF)

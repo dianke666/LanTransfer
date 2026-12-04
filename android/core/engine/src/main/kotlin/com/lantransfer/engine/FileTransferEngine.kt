@@ -64,6 +64,7 @@ import com.lantransfer.protocol.ResumeState
 import com.lantransfer.protocol.TransferCancel
 import com.lantransfer.protocol.TransferCancelReason
 import com.lantransfer.protocol.TransferId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -671,25 +672,33 @@ class FileTransferEngine(
         val files = e.task.files
         val previous = e.receiver
         e.resumeJob = scope.launch(io) {
-            previous?.job?.join() // 先等上一次的写盘协程写完已收到的数据
-            val states = ArrayList<ResumeFileState>(files.size)
-            val digests = HashMap<Int, Pair<Long, MessageDigest>>()
-            for (f in files) {
-                val u = f.index.toUInt()
-                if (f.state.isTerminal) {
-                    states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
-                    continue
+            val ready = try {
+                previous?.job?.join() // 先等上一次的写盘协程写完已收到的数据
+                val states = ArrayList<ResumeFileState>(files.size)
+                val digests = HashMap<Int, Pair<Long, MessageDigest>>()
+                for (f in files) {
+                    val u = f.index.toUInt()
+                    if (f.state.isTerminal) {
+                        states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
+                        continue
+                    }
+                    val temp = f.tempRef
+                    val hashed = temp?.let { hashTemp(it, null) }
+                    if (temp == null || hashed == null) {
+                        states += ResumeFileState(u, ResumeFileStatus.NONE, 0u)
+                    } else {
+                        digests[f.index] = hashed
+                        states += ResumeFileState(u, ResumeFileStatus.PARTIAL, hashed.first.toULong())
+                    }
                 }
-                val temp = f.tempRef
-                val hashed = temp?.let { hashTemp(it, null) }
-                if (temp == null || hashed == null) {
-                    states += ResumeFileState(u, ResumeFileStatus.NONE, 0u)
-                } else {
-                    digests[f.index] = hashed
-                    states += ResumeFileState(u, ResumeFileStatus.PARTIAL, hashed.first.toULong())
-                }
+                Cmd.ResumeStateReady(e.id, attempt, session, states, digests)
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                // 端口抛出异常：本次续传失败（与续传超时相同的处理）
+                null
             }
-            inbox.send(Cmd.ResumeStateReady(e.id, attempt, session, states, digests))
+            inbox.send(ready ?: Cmd.ResumeTimeout(e.id, attempt))
         }
     }
 
@@ -827,7 +836,11 @@ class FileTransferEngine(
                     val previous = rx?.job
                     scope.launch(io) {
                         previous?.join()
-                        storage.delete(ref)
+                        try {
+                            storage.delete(ref)
+                        } catch (_: Exception) {
+                            // 删除失败留给 TempFileJanitor（17.7），异常不能逃逸到外层作用域
+                        }
                     }
                 }
             }
@@ -1069,7 +1082,16 @@ class FileTransferEngine(
             this.index = index
             acked = offset
             val g = synchronized(buffer) { gen }
-            job = scope.launch(io) { run(g, index, ref, offset) }
+            job = scope.launch(io) {
+                try {
+                    run(g, index, ref, offset)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 端口抛出的异常（如 SAF 权限被收回）按读取失败处理，不能逃逸到外层作用域
+                    post(TransferEvent.SourceReadFailed(index))
+                }
+            }
         }
 
         fun stop() {
@@ -1247,11 +1269,31 @@ class FileTransferEngine(
                         continue
                     }
                     val cmd = c.getOrNull() ?: break
-                    process(cmd)
+                    try {
+                        process(cmd)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        onProcessError(cmd, e)
+                    }
                 }
             } finally {
                 closeWriter()
             }
+        }
+
+        /** 端口抛出的异常（SAF 权限被收回、MediaStore 插入失败等）：数据相关的命令按写入失败处理，删除失败忽略。 */
+        private suspend fun onProcessError(c: WriteCmd, e: Exception) {
+            val index = when (c) {
+                is WriteCmd.Chunk -> c.index
+                is WriteCmd.End -> c.index
+                is WriteCmd.Verify -> c.index
+                is WriteCmd.PeerReadFailed, is WriteCmd.Delete -> return
+            }
+            closeWriter()
+            if (failed) return
+            failed = true
+            post(TransferEvent.WriteFailed(index, e.message ?: "写入临时文件失败"))
         }
 
         private suspend fun process(c: WriteCmd) {
@@ -1364,7 +1406,11 @@ class FileTransferEngine(
         }
 
         private fun closeWriter() {
-            writer?.close()
+            try {
+                writer?.close()
+            } catch (_: Exception) {
+                // 关闭失败不影响后续处理（也在 finally 中调用，不能抛出）
+            }
             writer = null
             cur = -1
             md = null
@@ -1372,7 +1418,13 @@ class FileTransferEngine(
     }
 
     /** 读出临时文件 [0, upTo)（null 表示全部）的哈希；读不出或长度不足时返回 null（E4：按 NONE 处理）。 */
-    private fun hashTemp(ref: TempRef, upTo: Long?): Pair<Long, MessageDigest>? {
+    private fun hashTemp(ref: TempRef, upTo: Long?): Pair<Long, MessageDigest>? = try {
+        hashTempOrThrow(ref, upTo)
+    } catch (_: Exception) {
+        null // 端口抛出异常同样视为读不出
+    }
+
+    private fun hashTempOrThrow(ref: TempRef, upTo: Long?): Pair<Long, MessageDigest>? {
         val reader = when (val r = storage.openRead(ref)) {
             is ReadResult.Ok -> r.value
             is ReadResult.Failed -> return null

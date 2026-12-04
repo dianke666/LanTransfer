@@ -15,6 +15,7 @@ import com.lantransfer.engine.ports.UdpOpenResult
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.ProtocolConstants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
@@ -91,27 +92,39 @@ class AndroidTransport(
         return null
     }
 
-    override fun openUdp(port: Int): UdpOpenResult = try {
-        val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val lock = wifiMgr?.createMulticastLock("LanTransferDiscovery")?.apply {
-            setReferenceCounted(false)
-            runCatching { acquire() }
-        }
-        val socket = MulticastSocket(null).apply {
-            reuseAddress = true
-            broadcast = true
-            bind(InetSocketAddress(port))
-        }
-        val group = InetSocketAddress(ProtocolConstants.MULTICAST_GROUP.toIpv4().toInetAddress(), port)
-        for (iface in networkMonitor.interfaces.value) {
-            runCatching {
-                val nif = NetworkInterface.getByName(iface.name) ?: return@runCatching
-                socket.joinGroup(group, nif)
+    override fun openUdp(port: Int): UdpOpenResult {
+        var lock: WifiManager.MulticastLock? = null
+        var socket: MulticastSocket? = null
+        var opened = false
+        try {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            lock = wifiMgr?.createMulticastLock("LanTransferDiscovery")?.apply {
+                setReferenceCounted(false)
+                runCatching { acquire() }
+            }
+            val s = MulticastSocket(null).also { socket = it }
+            s.reuseAddress = true
+            s.broadcast = true
+            s.bind(InetSocketAddress(port))
+            val group = InetSocketAddress(ProtocolConstants.MULTICAST_GROUP.toIpv4().toInetAddress(), port)
+            for (iface in networkMonitor.interfaces.value) {
+                runCatching {
+                    val nif = NetworkInterface.getByName(iface.name) ?: return@runCatching
+                    s.joinGroup(group, nif)
+                }
+            }
+            val endpoint = AndroidUdpEndpoint(s, lock, networkMonitor)
+            opened = true
+            return UdpOpenResult.Ok(endpoint)
+        } catch (e: IOException) {
+            return UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
+        } finally {
+            if (!opened) {
+                // 绑定或加入组播失败：释放已取得的 MulticastLock 并关闭套接字，避免泄漏
+                runCatching { socket?.close() }
+                runCatching { lock?.let { if (it.isHeld) it.release() } }
             }
         }
-        UdpOpenResult.Ok(AndroidUdpEndpoint(socket, lock, networkMonitor))
-    } catch (e: IOException) {
-        UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
     }
 
     private companion object {
@@ -169,20 +182,36 @@ private class SocketTcpConn(private val socket: Socket) : TcpConn {
 private class ServerSocketTcpListener(private val server: ServerSocket) : TcpListener {
     override val port: Int get() = server.localPort
 
-    override suspend fun accept(): TcpConn? = withContext(Dispatchers.IO) {
-        try {
-            val s = server.accept()
-            s.tcpNoDelay = true
-            s.sendBufferSize = 512 * 1024
-            s.receiveBufferSize = 512 * 1024
-            SocketTcpConn(s)
-        } catch (_: IOException) {
-            null
+    /** 只有监听已关闭时才返回 null；临时错误（如 EMFILE、对方在 accept 前重置）稍等后重试，否则引擎的接受循环会永久退出。 */
+    override suspend fun accept(): TcpConn? = withContext(Dispatchers.IO) { acceptLoop() }
+
+    private suspend fun acceptLoop(): TcpConn? {
+        while (true) {
+            val s = try {
+                server.accept()
+            } catch (_: IOException) {
+                if (server.isClosed) return null
+                delay(ACCEPT_RETRY_MS)
+                continue
+            }
+            try {
+                s.tcpNoDelay = true
+                s.sendBufferSize = 512 * 1024
+                s.receiveBufferSize = 512 * 1024
+                return SocketTcpConn(s)
+            } catch (_: IOException) {
+                runCatching { s.close() } // 这一条连接已不可用，继续接受下一条
+            }
         }
     }
 
     override fun close() {
         runCatching { server.close() }
+    }
+
+    private companion object {
+        /** accept 出错后的重试间隔。 */
+        const val ACCEPT_RETRY_MS = 200L
     }
 }
 

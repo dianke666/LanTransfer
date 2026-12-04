@@ -28,6 +28,7 @@ import com.lantransfer.protocol.SessionClose
 import com.lantransfer.protocol.SessionCloseReason
 import com.lantransfer.protocol.SessionResult
 import com.lantransfer.protocol.SessionResultCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 已注册的 Session：与一个对端设备之间唯一的已认证连接（C1.11）。 */
 class Session internal constructor(
@@ -132,6 +134,9 @@ class SessionManager(
     private val pending = Channel<PendingConnection>(Channel.UNLIMITED)
     private var listener: TcpListener? = null
 
+    /** 正在进行握手的入站连接数（[MAX_INBOUND_HANDSHAKES]）。 */
+    private val inboundInFlight = AtomicInteger(0)
+
     /** 一次出站尝试（同一对端的并发 open 共用）。 */
     private class Attempt {
         val result = CompletableDeferred<OpenResult>()
@@ -186,7 +191,25 @@ class SessionManager(
         scope.launch {
             while (true) {
                 val c = l.accept() ?: break
-                scope.launch { handleInbound(c) }
+                // 同时进行中的入站握手有上限（每个占用两块 64 KiB 缓冲）：超出时立即关闭
+                if (inboundInFlight.incrementAndGet() > MAX_INBOUND_HANDSHAKES) {
+                    inboundInFlight.decrementAndGet()
+                    c.close()
+                    continue
+                }
+                scope.launch {
+                    try {
+                        handleInbound(c)
+                    } catch (e: CancellationException) {
+                        c.close()
+                        throw e
+                    } catch (_: Exception) {
+                        // 入站处理中的任何异常只关闭这条连接，不能逃逸到外层作用域
+                        c.close()
+                    } finally {
+                        inboundInFlight.decrementAndGet()
+                    }
+                }
             }
         }
         return ListenResult.Ok(l.port)
@@ -350,7 +373,7 @@ class SessionManager(
     }
 
     private fun newConnection(conn: TcpConn, done: HandshakeOutcome.Done, role: Role): Connection {
-        val c = Connection(conn, done.reader, role, done.version, done.send, done.receive, clock, scope, timings)
+        val c = Connection(conn, done.reader, role, done.version, done.send, done.receive, clock, scope, timings, done.intent)
         val entry = Live(c, conn.local.ip)
         synchronized(lock) { live += entry }
         scope.launch {
@@ -402,7 +425,13 @@ class SessionManager(
                 synchronized(lock) { if (outgoing[id] === attempt) outgoing.remove(id) }
             }
         }
-        return attempt.result.await()
+        // 本次发起的尝试由 connectTo 自己的截止时刻约束（保留 NoVersionResponse 等具体原因）；
+        // 合并进已有尝试时只等本次 open 的预算，已有尝试无论如何结束都不会让调用方一直挂起
+        if (fresh) return attempt.result.await()
+        return when (val r = withDeadline(clock, deadline) { attempt.result.await() }) {
+            Timed.Expired -> OpenResult.Failed(OpenFailure.Timeout)
+            is Timed.Value -> r.value
+        }
     }
 
     private suspend fun openQr(p: QrPayload): OpenResult {
@@ -423,6 +452,9 @@ class SessionManager(
         return OpenResult.Failed(last)
     }
 
+    /** 本次连接尝试对应的 [Attempt]：预先登记的，或 msg2 之后由 [decide] 登记的。 */
+    private class AttemptSlot(var attempt: Attempt?)
+
     /**
      * 一次连接尝试：LocalNetworkGuard → 前导 → NoiseXX（msg2 后做身份检查）→ SESSION_RESULT。
      * [preset] 是 Device 目标预先登记的尝试；Address 目标在 msg2 之后（知道对端设备 ID 时）才登记。
@@ -436,7 +468,30 @@ class SessionManager(
         deadline: Long,
         preset: Attempt?,
     ): OpenResult {
-        var attempt = preset
+        val slot = AttemptSlot(preset)
+        var result: OpenResult? = null
+        try {
+            return connectOnce(ip, port, expected, pairIntent, qr, deadline, slot).also { result = it }
+        } finally {
+            // 无论从哪条路径结束：登记的尝试移出 outgoing（仍指向它时）并给出结果。否则合并进来的 open(Device) 会一直等待，
+            // 对方发来的入站 SESSION 也会因为这条残留的尝试被回复 DUPLICATE
+            slot.attempt?.let { a ->
+                synchronized(lock) { outgoing.values.remove(a) }
+                a.result.complete(result ?: OpenResult.Failed(OpenFailure.ProtocolError))
+            }
+        }
+    }
+
+    private suspend fun connectOnce(
+        ip: Ipv4,
+        port: Int,
+        expected: DeviceId?,
+        pairIntent: Intent?,
+        qr: QrPayload?,
+        deadline: Long,
+        slot: AttemptSlot,
+    ): OpenResult {
+        var attempt = slot.attempt
         val sock = when (val g = guard.connect(ip, port, deadline - clock.monotonicMs())) {
             is LocalNetworkGuard.Outcome.Failed -> return OpenResult.Failed(g.failure)
             is LocalNetworkGuard.Outcome.Connected -> g
@@ -450,6 +505,7 @@ class SessionManager(
         val outcome = Handshake.initiate(conn, localIdentity, keys, clock, deadline, version) { peer ->
             val d = decide(peer, expected, pairIntent, qr, attempt)
             attempt = d.attempt
+            slot.attempt = d.attempt
             d.decision
         }
         val done = when (outcome) {
@@ -575,6 +631,9 @@ class SessionManager(
     companion object {
         /** 监听端口：42580 → 42590–42599 → 系统分配（5.7、5.9）。 */
         val LISTEN_PORTS: List<Int> = listOf(ProtocolConstants.DEFAULT_PORT) + (42590..42599) + 0
+
+        /** 同时进行中的入站握手上限；超出时新连接立即关闭。 */
+        const val MAX_INBOUND_HANDSHAKES = 64
 
         /** 扫码时遇到这些失败不再尝试后面的候选地址：安全类失败、版本不兼容与自连接；网络类失败继续尝试下一个。 */
         private fun stopsQr(f: OpenFailure): Boolean = f is OpenFailure.FingerprintMismatch || f is OpenFailure.HandshakeAuthFailed ||

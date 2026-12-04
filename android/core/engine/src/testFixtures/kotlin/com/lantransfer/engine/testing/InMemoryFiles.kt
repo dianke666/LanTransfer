@@ -55,6 +55,9 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
     /** 返回非 null 时提交失败。 */
     var commitFailure: (TempRef) -> String? = { null }
 
+    /** 返回非 null 时 createTemp 抛出该异常（模拟 SAF 授权被收回、MediaStore 插入返回 null）。 */
+    var createTempFailure: (DirRef, TransferId, Int) -> Exception? = { _, _, _ -> null }
+
     /** 目录的可配置状态（不存在时按“可创建、可写、空间未知”新建）。 */
     fun dir(ref: DirRef): MemoryDir = synchronized(this) { dirs.getOrPut(ref) { MemoryDir() } }
 
@@ -106,6 +109,7 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
     override fun exists(dir: DirRef, name: String): Boolean = synchronized(this) { dir(dir).files.keys.any { sameName(it, name) } }
 
     override fun createTemp(dir: DirRef, task: TransferId, index: Int): TempRef = synchronized(this) {
+        createTempFailure(dir, task, index)?.let { throw it }
         val ref = TempRef("mem:${pathOf(dir)}/.lantransfer-tmp/${task.value.toHex()}-$index.part")
         temps.getOrPut(ref) { MemoryTemp(dir, task, index, clock.wallMs()) }
         ref
@@ -236,6 +240,9 @@ class InMemorySourceFiles : SourceFiles {
 
         /** 非 null：读到该偏移时失败。 */
         var failAt: Long? = null
+
+        /** 非 null：打开时抛出该异常（模拟 SAF 授权被收回时端口直接抛出）。 */
+        var openThrows: Exception? = null
     }
 
     private val entries = LinkedHashMap<SourceRef, Entry>()
@@ -269,6 +276,7 @@ class InMemorySourceFiles : SourceFiles {
 
     override fun open(ref: SourceRef, offset: Long): ReadResult<ChunkReader> = synchronized(this) {
         val e = entries[ref] ?: return ReadResult.Failed("文件不存在")
+        e.openThrows?.let { throw it }
         if (e.isDirectory || !e.readable) return ReadResult.Failed("无法读取")
         val bytes = e.data.toByteArray()
         if (offset < 0 || offset > bytes.size) return ReadResult.Failed("offset $offset 超出文件长度 ${bytes.size}")

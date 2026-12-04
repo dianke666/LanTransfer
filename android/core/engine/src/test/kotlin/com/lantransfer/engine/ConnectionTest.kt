@@ -7,11 +7,16 @@ import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.FileChunk
 import com.lantransfer.protocol.Heartbeat
+import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageId
 import com.lantransfer.protocol.PairCancel
 import com.lantransfer.protocol.PairCancelReason
 import com.lantransfer.protocol.PairComplete
+import com.lantransfer.protocol.PairDecision
+import com.lantransfer.protocol.PairDecisionCode
 import com.lantransfer.protocol.PairRequest
+import com.lantransfer.protocol.QrPairResult
+import com.lantransfer.protocol.QrPairResultCode
 import com.lantransfer.protocol.Role
 import com.lantransfer.protocol.SessionClose
 import com.lantransfer.protocol.SessionCloseReason
@@ -70,16 +75,55 @@ class ConnectionTest : FunSpec({
             }
         }
 
-        test("接收方收到 PAIR_COMPLETE 时切换为 Active") {
+        test("接收方发出 PAIR_DECISION(ACCEPTED) 或 QR_PAIR_RESULT(OK) 之后收到 PAIR_COMPLETE 时切换为 Active") {
+            for (accept in listOf(PairDecision(PairDecisionCode.ACCEPTED), QrPairResult(QrPairResultCode.OK))) {
+                runTest {
+                    val clock = FakeClock(testScheduler)
+                    val t = connectionUnderTest(backgroundScope, clock)
+                    t.conn.enqueue(accept, Priority.CONTROL) shouldBe true
+                    t.peer.receive() shouldBe accept
+                    t.peer.send(PairComplete)
+                    t.peer.send(text(3))
+                    runCurrent()
+                    t.conn.state.value shouldBe ConnState.Active
+                    t.conn.incoming.receive() shouldBe PairComplete
+                    t.conn.incoming.receive() shouldBe text(3)
+                }
+            }
+        }
+
+        test("接收方尚未接受配对时收到 PAIR_COMPLETE：回复 NOT_TRUSTED 并以 PendingViolation 关闭，之后的帧不再进入 inbox") {
+            for (notAccepting in listOf(null, PairDecision(PairDecisionCode.REJECTED), QrPairResult(QrPairResultCode.TOKEN_INVALID))) {
+                runTest {
+                    val clock = FakeClock(testScheduler)
+                    val t = connectionUnderTest(backgroundScope, clock)
+                    if (notAccepting != null) {
+                        t.conn.enqueue(notAccepting, Priority.CONTROL)
+                        t.peer.receive() shouldBe notAccepting
+                    }
+                    val req = PairRequest(Bytes.of(ByteArray(32) { 7 }))
+                    t.peer.send(req)
+                    t.peer.send(PairComplete)
+                    t.peer.send(text(4))
+                    runCurrent()
+                    t.peer.receive() shouldBe SessionResult(SessionResultCode.NOT_TRUSTED)
+                    t.peer.receive().shouldBeNull()
+                    t.conn.state.value shouldBe ConnState.Closed(CloseReason.PendingViolation)
+                    t.conn.incoming.toList() shouldContainExactly listOf(req)
+                }
+            }
+        }
+
+        test("intent 为 PAIR 的发起方收到 SESSION_RESULT(ACCEPTED) 不切换为 Active，之后的应用消息仍是 Pending 违规") {
             runTest {
                 val clock = FakeClock(testScheduler)
-                val t = connectionUnderTest(backgroundScope, clock)
-                t.peer.send(PairComplete)
-                t.peer.send(text(3))
+                val t = connectionUnderTest(backgroundScope, clock, role = Role.INITIATOR, intent = Intent.PAIR)
+                t.peer.send(SessionResult(SessionResultCode.ACCEPTED))
+                t.peer.send(text(5))
                 runCurrent()
-                t.conn.state.value shouldBe ConnState.Active
-                t.conn.incoming.receive() shouldBe PairComplete
-                t.conn.incoming.receive() shouldBe text(3)
+                t.peer.receive() shouldBe SessionResult(SessionResultCode.NOT_TRUSTED)
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.PendingViolation)
+                t.conn.incoming.toList() shouldContainExactly listOf(SessionResult(SessionResultCode.ACCEPTED))
             }
         }
     }

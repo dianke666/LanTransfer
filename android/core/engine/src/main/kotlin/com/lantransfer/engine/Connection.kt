@@ -8,10 +8,15 @@ import com.lantransfer.protocol.EncodeResult
 import com.lantransfer.protocol.FrameDecoder
 import com.lantransfer.protocol.FrameEncoder
 import com.lantransfer.protocol.Heartbeat
+import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageType
 import com.lantransfer.protocol.PairComplete
+import com.lantransfer.protocol.PairDecision
+import com.lantransfer.protocol.PairDecisionCode
 import com.lantransfer.protocol.ProtocolMessage
 import com.lantransfer.protocol.ProtocolVersion
+import com.lantransfer.protocol.QrPairResult
+import com.lantransfer.protocol.QrPairResultCode
 import com.lantransfer.protocol.RecordCipher
 import com.lantransfer.protocol.RecordFeedResult
 import com.lantransfer.protocol.Role
@@ -70,6 +75,8 @@ class Connection internal constructor(
     private val clock: Clock,
     parentScope: CoroutineScope,
     private val timings: SessionTimings = SessionTimings(),
+    /** 握手 msg3 中的 intent；null 表示未知（不限制发起方按 SESSION_RESULT(ACCEPTED) 激活）。 */
+    private val intent: Intent? = null,
 ) {
     private val job = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + job)
@@ -93,6 +100,10 @@ class Connection internal constructor(
 
     @Volatile
     private var heartbeatQueued = false
+
+    /** 接收方已发出 PAIR_DECISION(ACCEPTED) 或 QR_PAIR_RESULT(OK)：此后收到的 PAIR_COMPLETE 才能使连接转为 Active。 */
+    @Volatile
+    private var completeArmed = false
 
     private class Outgoing(val message: ProtocolMessage?, val closeAfter: CloseReason?)
 
@@ -119,6 +130,8 @@ class Connection internal constructor(
     /** 入队一条消息；连接正在关闭或已关闭时返回 false。 */
     fun enqueue(msg: ProtocolMessage, priority: Priority): Boolean {
         if (closing.get()) return false
+        // 先置位再入队：对方收到接受结果后紧接着发来的 PAIR_COMPLETE 一定能看到它
+        if (role == Role.RESPONDER && acceptsPairing(msg)) completeArmed = true
         val ok = (if (priority == Priority.CONTROL) p0 else p1).trySend(Outgoing(msg, null)).isSuccess
         wake()
         return ok
@@ -226,9 +239,15 @@ class Connection internal constructor(
                 sendAndClose(SessionResult(SessionResultCode.NOT_TRUSTED), CloseReason.PendingViolation)
                 return false
             }
+            // 接收方尚未接受配对时收到 PAIR_COMPLETE：按 Pending 违规处理。否则未配对的对端可以让连接转为 Active，
+            // 而配对读取在 PAIR_COMPLETE 后已停止，之后的帧会无限堆积在 inbox 中
+            if (role == Role.RESPONDER && m === PairComplete && !completeArmed) {
+                sendAndClose(SessionResult(SessionResultCode.NOT_TRUSTED), CloseReason.PendingViolation)
+                return false
+            }
             // 由读循环原子地切换为 Active，使对方紧随其后的应用消息不会被当成 Pending 违规：
-            // 发起方收到 ACCEPTED；接收方收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
-            val activates = (role == Role.INITIATOR && m is SessionResult && m.result == SessionResultCode.ACCEPTED) ||
+            // 发起方（intent = SESSION）收到 ACCEPTED；接收方在接受配对后收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
+            val activates = (role == Role.INITIATOR && (intent == null || intent == Intent.SESSION) && m is SessionResult && m.result == SessionResultCode.ACCEPTED) ||
                 (role == Role.RESPONDER && m === PairComplete)
             if (activates) activate()
         }
@@ -323,6 +342,10 @@ class Connection internal constructor(
 
     internal companion object {
         const val READ_BUFFER = 64 * 1024
+
+        /** 接收方 / 显示方接受配对的消息：PAIR_DECISION(ACCEPTED) 或 QR_PAIR_RESULT(OK)。 */
+        private fun acceptsPairing(m: ProtocolMessage): Boolean =
+            (m is PairDecision && m.decision == PairDecisionCode.ACCEPTED) || (m is QrPairResult && m.result == QrPairResultCode.OK)
 
         /** Pending 阶段允许的消息（C1.11 白名单，另加 HEARTBEAT 与 SESSION_CLOSE）。 */
         val PENDING_ALLOWED: Set<MessageType> = setOf(
