@@ -43,10 +43,18 @@ public sealed class DpapiIdentityStore : IIdentityStore
             var existed = File.Exists(_identityPath);
             if (existed)
             {
-                if (TryReadIdentity(_identityPath, name) is { } loaded)
+                var read = TryReadIdentity(_identityPath, name);
+                if (read.Identity is { } loaded)
                 {
                     _cached = loaded;
                     return new IdentityLoad.Loaded(loaded);
+                }
+
+                if (read.Unavailable is { } detail)
+                {
+                    // 文件暂时读不出（被杀毒或备份软件占用、无权限）不等于损坏：不生成新身份，否则会覆盖原密钥、
+                    // 使全部配对失效。按无法保存处理，主界面显示错误和“重试”
+                    return new IdentityLoad.SaveFailed(detail, Corrupted: false);
                 }
             }
 
@@ -100,37 +108,52 @@ public sealed class DpapiIdentityStore : IIdentityStore
         return def;
     }
 
-    private static DeviceIdentity? TryReadIdentity(string path, string displayName)
+    /// <summary>读取结果：Identity 非空为成功；Unavailable 非空表示暂时读不出（原因）；两者都为空表示文件已损坏。</summary>
+    private readonly record struct ReadOutcome(DeviceIdentity? Identity, string? Unavailable);
+
+    private static ReadOutcome TryReadIdentity(string path, string displayName)
     {
+        byte[] data;
         try
         {
-            var data = File.ReadAllBytes(path);
-            if (data.Length <= HeaderSize || data[0] != FormatVersion)
-            {
-                return null;
-            }
-
-            var devId = new DeviceId(Bytes16.Of(data.AsSpan(1, 16)));
-            var pubKey = data.AsSpan(17, 32);
-            var protectedPriv = data[HeaderSize..];
-            var privKey = ProtectedData.Unprotect(protectedPriv, optionalEntropy: null, DataProtectionScope.CurrentUser);
-            if (privKey.Length != 32)
-            {
-                return null;
-            }
-
-            var kp = X25519KeyPair.FromPrivateKey(privKey);
-            if (!kp.PublicKey.Span.SequenceEqual(pubKey))
-            {
-                return null;
-            }
-
-            return new DeviceIdentity(devId, kp, displayName);
+            data = Settings.JsonSettingsStore.ReadAllBytesWithRetry(path);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return new ReadOutcome(null, ex.Message);
         }
+
+        if (data.Length <= HeaderSize || data[0] != FormatVersion)
+        {
+            return new ReadOutcome(null, null);
+        }
+
+        byte[] privKey;
+        try
+        {
+            privKey = ProtectedData.Unprotect(data[HeaderSize..], optionalEntropy: null, DataProtectionScope.CurrentUser);
+        }
+        catch (CryptographicException)
+        {
+            return new ReadOutcome(null, null); // 密文损坏或不属于当前用户
+        }
+        catch (Exception ex)
+        {
+            return new ReadOutcome(null, ex.Message); // DPAPI 暂时不可用等：不当作损坏
+        }
+
+        if (privKey.Length != 32)
+        {
+            return new ReadOutcome(null, null);
+        }
+
+        var kp = X25519KeyPair.FromPrivateKey(privKey);
+        if (!kp.PublicKey.Span.SequenceEqual(data.AsSpan(17, 32)))
+        {
+            return new ReadOutcome(null, null);
+        }
+
+        return new ReadOutcome(new DeviceIdentity(new DeviceId(Bytes16.Of(data.AsSpan(1, 16))), kp, displayName), null);
     }
 
     private static string? TrySaveIdentity(string path, DeviceIdentity identity)
@@ -159,7 +182,8 @@ public sealed class DpapiIdentityStore : IIdentityStore
 
             if (File.Exists(path))
             {
-                File.Replace(tmp, path, destinationBackupFileName: null);
+                // 只有判定原文件损坏时才会覆盖：保留原文件为 .bak，判定有误时还能手动恢复
+                File.Replace(tmp, path, path + ".bak");
             }
             else
             {

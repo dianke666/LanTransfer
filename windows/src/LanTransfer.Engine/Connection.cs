@@ -101,6 +101,9 @@ public sealed class Connection
     private long _lastReceivedMs;
     private int _heartbeatQueued;
 
+    // 接收方：本连接发出 PAIR_DECISION(ACCEPTED) 或 QR_PAIR_RESULT(OK) 之后，收到 PAIR_COMPLETE 才转为 Active
+    private int _completeArmed;
+
     // 测试观测点（只在测试中读取）：见 IsQuiescent
     private int _writerIdle;
     private long _framesReceived;
@@ -116,12 +119,14 @@ public sealed class Connection
         RecordCipher sendCipher,
         RecordCipher receiveCipher,
         IClock clock,
-        SessionTimings? timings = null)
+        SessionTimings? timings = null,
+        Intent? intent = null)
     {
         _sock = sock;
         _reader = reader;
         Role = role;
         Version = version;
+        Intent = intent;
         _sendCipher = sendCipher;
         _receiveStream = receiveCipher.OpenStream();
         _clock = clock;
@@ -135,6 +140,9 @@ public sealed class Connection
     public Role Role { get; }
 
     public ProtocolVersion Version { get; }
+
+    /// <summary>握手中约定的 intent；null 表示未知（只在测试中直接构造时出现），此时不限制按 intent 的激活。</summary>
+    public Intent? Intent { get; }
 
     public IObservableState<ConnState> State => _state;
 
@@ -189,6 +197,12 @@ public sealed class Connection
         if (Volatile.Read(ref _closing) == 1)
         {
             return false;
+        }
+
+        // 先登记再入队：对方的 PAIR_COMPLETE 只可能在这条消息写出之后到达，读循环一定能看到登记
+        if (Role == Role.Responder && msg is PairDecision { Decision: PairDecisionCode.Accepted } or QrPairResult { Result: QrPairResultCode.Ok })
+        {
+            Volatile.Write(ref _completeArmed, 1);
         }
 
         var ok = (priority == Priority.Control ? _p0 : _p1).Writer.TryWrite(new Outgoing(msg, null));
@@ -385,9 +399,17 @@ public sealed class Connection
                 return false;
             }
 
+            // 接收方只有在本连接已经接受配对之后才认 PAIR_COMPLETE：否则未配对的对端发送 PAIR_COMPLETE 就能让连接转为 Active，
+            // 而 PairingService 读到 PAIR_COMPLETE 后不再读取，之后的消息会一直堆积
+            if (Role == Role.Responder && m is PairComplete && Volatile.Read(ref _completeArmed) == 0)
+            {
+                SendAndClose(new SessionResult(SessionResultCode.NotTrusted), new CloseReason.PendingViolation());
+                return false;
+            }
+
             // 由读循环原子地切换为 Active，使对方紧随其后的应用消息不会被当成 Pending 违规：
-            // 发起方收到 ACCEPTED；接收方收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
-            var activates = (Role == Role.Initiator && m is SessionResult { Result: SessionResultCode.Accepted })
+            // 发起方（intent = SESSION）收到 ACCEPTED；接收方收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
+            var activates = (Role == Role.Initiator && m is SessionResult { Result: SessionResultCode.Accepted } && Intent is null or Protocol.Intent.Session)
                 || (Role == Role.Responder && m is PairComplete);
             if (activates)
             {

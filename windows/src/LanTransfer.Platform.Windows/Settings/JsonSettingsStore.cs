@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using LanTransfer.Domain;
 using LanTransfer.Engine;
@@ -19,7 +20,13 @@ public enum ThemeMode
 /// </summary>
 public sealed class JsonSettingsStore : ISettingsStore
 {
-    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+    // 中文等非 ASCII 字符按 UTF-8 原样写出（默认会转义成 \uXXXX，用户打开文件时看起来像乱码）；
+    // 文件只在本机读写、不嵌入 HTML，放宽转义没有注入风险
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     private readonly string _path;
     private readonly Lock _gate = new();
@@ -27,10 +34,14 @@ public sealed class JsonSettingsStore : ISettingsStore
     private readonly ObservableState<ThemeMode> _themeMode;
     private string? _displayName;
 
+    // 启动时 settings.json 存在但暂时读不出（被占用、无权限）：本次运行使用默认值，但不写文件，避免用默认值覆盖用户的设置
+    private readonly string? _readError;
+
     public JsonSettingsStore(string settingsPath)
     {
         _path = settingsPath;
-        var (settings, name, theme) = LoadFromDisk(settingsPath);
+        var (settings, name, theme, readError) = LoadFromDisk(settingsPath);
+        _readError = readError;
         _displayName = name;
         _changes = new ObservableState<Domain.Settings>(settings);
         _themeMode = new ObservableState<ThemeMode>(theme);
@@ -96,20 +107,31 @@ public sealed class JsonSettingsStore : ISettingsStore
         }
     }
 
-    private static (Domain.Settings Settings, string? DisplayName, ThemeMode Theme) LoadFromDisk(string path)
+    /// <summary>读取设置；ReadError 非空表示文件存在但读不出（此时其余各项为默认值）。内容不是合法 JSON 时按默认值处理，之后可以覆盖。</summary>
+    private static (Domain.Settings Settings, string? DisplayName, ThemeMode Theme, string? ReadError) LoadFromDisk(string path)
     {
         var def = new Domain.Settings();
         if (!File.Exists(path))
         {
-            return (def, null, ThemeMode.System);
+            return (def, null, ThemeMode.System, null);
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = ReadAllBytesWithRetry(path);
+        }
+        catch (Exception ex)
+        {
+            return (def, null, ThemeMode.System, ex.Message);
         }
 
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var doc = JsonDocument.Parse(bytes);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                return (def, null, ThemeMode.System);
+                return (def, null, ThemeMode.System, null);
             }
 
             var root = doc.RootElement;
@@ -135,16 +157,38 @@ public sealed class JsonSettingsStore : ISettingsStore
                 theme = parsedTheme;
             }
 
-            return (new Domain.Settings(dir, autoCopy, BackgroundReceive: false), name, theme);
+            return (new Domain.Settings(dir, autoCopy, BackgroundReceive: false), name, theme, null);
         }
         catch
         {
-            return (def, null, ThemeMode.System);
+            return (def, null, ThemeMode.System, null);
+        }
+    }
+
+    /// <summary>读取整个文件；被占用、无权限等 I/O 错误时短暂等待后重试，仍失败则抛出最后一次的异常。</summary>
+    internal static byte[] ReadAllBytesWithRetry(string path)
+    {
+        const int attempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllBytes(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && ex is not FileNotFoundException and not DirectoryNotFoundException && attempt < attempts)
+            {
+                Thread.Sleep(100);
+            }
         }
     }
 
     private string? SaveToDisk(Domain.Settings s, string? displayName, ThemeMode theme)
     {
+        if (_readError is { } readError)
+        {
+            return $"settings file could not be read at startup: {readError}";
+        }
+
         try
         {
             var dir = Path.GetDirectoryName(_path);

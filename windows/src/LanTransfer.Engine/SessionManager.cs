@@ -104,6 +104,12 @@ public sealed class SessionManager : IDisposable
     /// <summary>监听端口：42580 → 42590–42599 → 系统分配（5.7、5.9）。</summary>
     public static readonly IReadOnlyList<int> ListenPorts = [ProtocolConstants.DefaultPort, .. Enumerable.Range(42590, 10), 0];
 
+    /// <summary>同时进行中的入站握手上限：每个握手最多占用一个套接字和 64 KiB 缓冲 10 s，超过上限的新连接直接关闭。</summary>
+    internal const int MaxInboundHandshakes = 64;
+
+    /// <summary>加入同一对端进行中的出站尝试时，在本次预算之外最多再等的时间。</summary>
+    private const long JoinGraceMs = 1_000;
+
     private readonly ITransport _transport;
     private readonly INetworkMonitor _network;
     private readonly DeviceIdentity _identity;
@@ -127,6 +133,7 @@ public sealed class SessionManager : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly IDisposable _interfaceWatch;
     private ITcpListener? _listener;
+    private int _inboundHandshakes;
 
     public SessionManager(
         ITransport transport,
@@ -186,6 +193,9 @@ public sealed class SessionManager : IDisposable
 
     private DeviceId SelfId => _identity.DeviceId;
 
+    /// <summary>进行中的入站握手数（测试观测点）。</summary>
+    internal int InboundHandshakesInFlight => Volatile.Read(ref _inboundHandshakes);
+
     public Session? GetSession(DeviceId peer)
     {
         lock (_gate)
@@ -234,7 +244,26 @@ public sealed class SessionManager : IDisposable
                 {
                     while (await l.AcceptAsync(ct).ConfigureAwait(false) is { } c)
                     {
-                        _ = Task.Run(() => HandleInboundAsync(c, ct), CancellationToken.None);
+                        if (Interlocked.Increment(ref _inboundHandshakes) > MaxInboundHandshakes)
+                        {
+                            Interlocked.Decrement(ref _inboundHandshakes);
+                            c.Close();
+                            continue;
+                        }
+
+                        _ = Task.Run(
+                            async () =>
+                            {
+                                try
+                                {
+                                    await HandleInboundAsync(c, ct).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    Interlocked.Decrement(ref _inboundHandshakes);
+                                }
+                            },
+                            CancellationToken.None);
                     }
                 }
                 catch (OperationCanceledException)
@@ -323,6 +352,11 @@ public sealed class SessionManager : IDisposable
         }
         catch (OperationCanceledException)
         {
+            conn.Close();
+        }
+        catch (Exception)
+        {
+            // 兜底：入站处理在后台任务里运行，未预期的异常不能让套接字一直留着
             conn.Close();
         }
     }
@@ -495,7 +529,7 @@ public sealed class SessionManager : IDisposable
 
     private Connection NewConnection(ITcpConn conn, HandshakeOutcome.Done done, Role role)
     {
-        var c = new Connection(conn, done.Reader, role, done.Version, done.Send, done.Receive, _clock, _timings);
+        var c = new Connection(conn, done.Reader, role, done.Version, done.Send, done.Receive, _clock, _timings, done.Intent);
         var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entry = new Live(c, conn.Local.Ip, removed.Task);
         lock (_gate)
@@ -577,7 +611,7 @@ public sealed class SessionManager : IDisposable
             _ = Task.Run(
                 async () =>
                 {
-                    OpenResult r;
+                    OpenResult r = new OpenResult.Failed(new OpenFailure.Timeout());
                     try
                     {
                         r = address is { } addr
@@ -586,22 +620,52 @@ public sealed class SessionManager : IDisposable
                     }
                     catch (OperationCanceledException)
                     {
-                        r = new OpenResult.Failed(new OpenFailure.Timeout());
                     }
-
-                    attempt.Result.TrySetResult(r);
-                    lock (_gate)
+                    finally
                     {
-                        if (_outgoing.TryGetValue(id, out var cur) && ReferenceEquals(cur, attempt))
-                        {
-                            _outgoing.Remove(id);
-                        }
+                        Release(id, attempt, r);
                     }
                 },
                 CancellationToken.None);
         }
 
-        return await attempt.Result.Task.ConfigureAwait(false);
+        // 加入别的调用发起的尝试时设上限：那次尝试的截止时刻不晚于本次，正常情况下一定先给出结果；它迟迟没有结果时
+        // 本次在自己的预算之后再稍等 JoinGraceMs 即报超时，不会一直等下去。本次发起的尝试受同一截止时刻约束，直接等它的结果
+        var pending = attempt.Result.Task;
+        if (!fresh && !pending.IsCompleted)
+        {
+            try
+            {
+                var w = await Deadline.RunAsync(_clock, deadline + JoinGraceMs, t => pending.WaitAsync(t), _cts.Token).ConfigureAwait(false);
+                if (!w.Expired)
+                {
+                    return w.Value;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            if (!pending.IsCompleted)
+            {
+                return new OpenResult.Failed(new OpenFailure.Timeout());
+            }
+        }
+
+        return await pending.ConfigureAwait(false);
+    }
+
+    /// <summary>结束一次出站尝试：给出结果（已有结果时不变），并在登记的仍是它时注销。</summary>
+    private void Release(DeviceId peer, Attempt a, OpenResult r)
+    {
+        a.Result.TrySetResult(r);
+        lock (_gate)
+        {
+            if (_outgoing.TryGetValue(peer, out var cur) && ReferenceEquals(cur, a))
+            {
+                _outgoing.Remove(peer);
+            }
+        }
     }
 
     private async Task<OpenResult> OpenQrAsync(QrPayload p)
@@ -644,6 +708,39 @@ public sealed class SessionManager : IDisposable
     /// </summary>
     private async Task<OpenResult> ConnectToAsync(Ipv4 ip, int port, DeviceId? expected, Intent? pairIntent, QrPayload? qr, long deadline, Attempt? preset)
     {
+        if (preset is not null)
+        {
+            return await ConnectCoreAsync(ip, port, expected, pairIntent, qr, deadline, preset, null).ConfigureAwait(false);
+        }
+
+        // Address / Qr 目标：msg2 之后由 Decide 新登记的尝试归本次调用所有。任何出口都要给出结果并注销，
+        // 否则同一对端之后的 OpenDeviceAsync 会加入这个永远没有结果的尝试，入站 SESSION 也可能被判为 DUPLICATE
+        var owned = new Owned();
+        OpenResult result = new OpenResult.Failed(new OpenFailure.Timeout());
+        try
+        {
+            result = await ConnectCoreAsync(ip, port, expected, pairIntent, qr, deadline, null, owned).ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            if (owned.Attempt is { } a)
+            {
+                Release(owned.Peer, a, result);
+            }
+        }
+    }
+
+    /// <summary>ConnectToAsync 自己登记的尝试。</summary>
+    private sealed class Owned
+    {
+        public DeviceId Peer;
+
+        public Attempt? Attempt;
+    }
+
+    private async Task<OpenResult> ConnectCoreAsync(Ipv4 ip, int port, DeviceId? expected, Intent? pairIntent, QrPayload? qr, long deadline, Attempt? preset, Owned? owned)
+    {
         var ct = _cts.Token;
         var attempt = preset;
         var g = await _guard.ConnectAsync(ip, port, deadline - _clock.MonotonicMs(), ct).ConfigureAwait(false);
@@ -673,6 +770,12 @@ public sealed class SessionManager : IDisposable
             peer =>
             {
                 var (decision, a) = Decide(peer, expected, pairIntent, qr, attempt);
+                if (owned is not null && a is not null && !ReferenceEquals(a, attempt))
+                {
+                    owned.Peer = peer.DeviceId;
+                    owned.Attempt = a;
+                }
+
                 attempt = a;
                 return decision;
             },

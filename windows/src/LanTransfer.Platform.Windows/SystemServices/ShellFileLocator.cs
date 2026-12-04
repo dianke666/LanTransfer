@@ -13,6 +13,20 @@ namespace LanTransfer.Platform.Windows.SystemServices;
 /// </summary>
 public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLocator
 {
+    /// <summary>
+    /// 打开即会执行代码的扩展名（另加 PATHEXT 中的扩展名）。局域网内是可信设备，这类文件正常可以直接打开；
+    /// 只有文件名中含双向控制字符（如 “invoice” + U+202E + “fdp.exe” 会显示成 “invoiceexe.pdf”）时才视为伪装，
+    /// 不直接打开，按“没有可打开的应用”处理，由界面提供“在文件夹中显示”。
+    /// </summary>
+    private static readonly HashSet<string> HighRiskExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".com", ".pif", ".bat", ".cmd", ".scr", ".cpl", ".msi", ".msp", ".mst",
+        ".lnk", ".url", ".scf", ".hta", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".wsh",
+        ".ps1", ".psm1", ".jar", ".appref-ms", ".settingcontent-ms", ".library-ms", ".search-ms",
+        ".application", ".reg", ".inf", ".chm",
+        ".msc", ".vb", ".ws", ".wsc", ".sct", ".psd1", ".ps1xml", ".gadget", ".diagcab",
+    };
+
     public LocateResult OpenFile(StoredFileRef f, string mime)
     {
         var path = f.Value;
@@ -21,8 +35,9 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             return LocateResult.NotFound;
         }
 
-        var ext = Path.GetExtension(path);
-        if (string.IsNullOrEmpty(ext) || !HasAssociatedApp(ext))
+        // Windows 打开文件时忽略名称末尾的点和空格
+        var ext = Path.GetExtension(path.TrimEnd('.', ' '));
+        if (string.IsNullOrEmpty(ext) || IsDisguisedExecutable(Path.GetFileName(path), ext) || !HasAssociatedApp(ext))
         {
             return LocateResult.NoHandler;
         }
@@ -93,6 +108,27 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             return LocateResult.NoAccess;
         }
     }
+
+    /// <summary><paramref name="extension"/>（含点）是否属于打开即执行的类型：固定列表或当前 PATHEXT 中的扩展名。</summary>
+    internal static bool IsHighRiskExtension(string extension)
+    {
+        if (HighRiskExtensions.Contains(extension))
+        {
+            return true;
+        }
+
+        var pathExt = Environment.GetEnvironmentVariable("PATHEXT");
+        return !string.IsNullOrEmpty(pathExt)
+            && pathExt.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Any(e => string.Equals(e, extension, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>可执行类文件且文件名含双向控制字符（显示顺序与真实扩展名不一致）。</summary>
+    internal static bool IsDisguisedExecutable(string fileName, string extension) =>
+        IsHighRiskExtension(extension) && fileName.Any(IsBidiControl);
+
+    /// <summary>U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069：会改变文字显示方向的控制字符。</summary>
+    internal static bool IsBidiControl(char c) =>
+        c is '\u061C' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
 
     public static bool HasAssociatedApp(string extension)
     {

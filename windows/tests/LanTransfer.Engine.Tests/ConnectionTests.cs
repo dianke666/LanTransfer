@@ -39,14 +39,54 @@ public sealed class ConnectionTests
     }
 
     [Fact]
-    public async Task Responder_activates_on_pair_complete()
+    public async Task Responder_activates_on_pair_complete_after_it_accepted()
     {
-        var t = await ConnUnderTest.CreateAsync(new FakeClock());
-        await t.Peer.SendAsync(PairComplete.Instance);
-        await t.Peer.SendAsync(TextOf(3));
-        Assert.Equal(PairComplete.Instance, await t.Conn.Incoming.ReadAsync(Kit.Ct));
-        Assert.Equal(TextOf(3), await t.Conn.Incoming.ReadAsync(Kit.Ct));
-        Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+        foreach (ProtocolMessage accept in new ProtocolMessage[] { new PairDecision(PairDecisionCode.Accepted), new QrPairResult(QrPairResultCode.Ok) })
+        {
+            var t = await ConnUnderTest.CreateAsync(new FakeClock());
+            Assert.True(t.Conn.Enqueue(accept, Priority.Control));
+            Assert.Equal(accept, await t.Peer.ReceiveAsync());
+            await t.Peer.SendAsync(PairComplete.Instance);
+            await t.Peer.SendAsync(TextOf(3));
+            Assert.Equal(PairComplete.Instance, await t.Conn.Incoming.ReadAsync(Kit.Ct));
+            Assert.Equal(TextOf(3), await t.Conn.Incoming.ReadAsync(Kit.Ct));
+            Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+        }
+    }
+
+    [Fact]
+    public async Task Responder_pair_complete_without_its_acceptance_is_a_pending_violation()
+    {
+        // 未配对的对端发 PAIR_REQUEST 后直接发 PAIR_COMPLETE：不能转为 Active（否则之后的帧无人读取、一直堆积）
+        foreach (ProtocolMessage? sent in new ProtocolMessage?[] { null, new PairDecision(PairDecisionCode.Rejected), new QrPairResult(QrPairResultCode.TokenInvalid) })
+        {
+            var t = await ConnUnderTest.CreateAsync(new FakeClock());
+            if (sent is not null)
+            {
+                Assert.True(t.Conn.Enqueue(sent, Priority.Control));
+                Assert.Equal(sent, await t.Peer.ReceiveAsync());
+            }
+
+            var req = new PairRequest(Bytes.Of(Enumerable.Repeat((byte)7, 32).ToArray()));
+            await t.Peer.SendAsync(req);
+            await t.Peer.SendAsync(PairComplete.Instance);
+            await t.Peer.SendAsync(TextOf(4));
+            Assert.Equal(new SessionResult(SessionResultCode.NotTrusted), await t.Peer.ReceiveAsync());
+            Assert.Null(await t.Peer.ReceiveAsync());
+            Assert.Equal(new CloseReason.PendingViolation(), await Kit.Within(t.Conn.Closed));
+            Assert.Equal(new ProtocolMessage[] { req }, await t.DrainIncomingAsync());
+        }
+    }
+
+    [Fact]
+    public async Task Pairing_initiator_does_not_activate_on_session_result_accepted()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), Role.Initiator, intent: Intent.Pair);
+        await t.Peer.SendAsync(new SessionResult(SessionResultCode.Accepted));
+        await t.Peer.SendAsync(TextOf(5));
+        Assert.Equal(new SessionResult(SessionResultCode.NotTrusted), await t.Peer.ReceiveAsync());
+        Assert.Equal(new CloseReason.PendingViolation(), await Kit.Within(t.Conn.Closed));
+        Assert.Equal(new ProtocolMessage[] { new SessionResult(SessionResultCode.Accepted) }, await t.DrainIncomingAsync());
     }
 
     [Fact]

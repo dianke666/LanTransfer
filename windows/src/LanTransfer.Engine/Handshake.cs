@@ -187,7 +187,16 @@ internal static class Handshake
                 throw new InvalidOperationException("unknown decision");
         }
 
-        var msg3 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(local.DeviceId, local.DisplayName, local.DeviceType, intent)));
+        byte[] msg3;
+        try
+        {
+            msg3 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(local.DeviceId, local.DisplayName, local.DeviceType, intent)));
+        }
+        catch (HandshakeAuthException)
+        {
+            return new HandshakeOutcome.Failed(new OpenFailure.HandshakeAuthFailed());
+        }
+
         if (!await WriteHandshakeAsync(conn, msg3, ct).ConfigureAwait(false))
         {
             return new HandshakeOutcome.Failed(new OpenFailure.ProtocolError());
@@ -252,7 +261,17 @@ internal static class Handshake
             return new HandshakeOutcome.Failed(new OpenFailure.HandshakeAuthFailed());
         }
 
-        var msg2 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(local.DeviceId, local.DisplayName, local.DeviceType)));
+        byte[] msg2;
+        try
+        {
+            // 对方的临时公钥是低阶点时 ee 的 DH 结果无效，写 msg2 时才会发现
+            msg2 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(local.DeviceId, local.DisplayName, local.DeviceType)));
+        }
+        catch (HandshakeAuthException)
+        {
+            return new HandshakeOutcome.Failed(new OpenFailure.HandshakeAuthFailed());
+        }
+
         if (!await WriteHandshakeAsync(conn, msg2, ct).ConfigureAwait(false))
         {
             return new HandshakeOutcome.Failed(new OpenFailure.ProtocolError());

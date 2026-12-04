@@ -72,6 +72,17 @@ public sealed class NoiseTests
     }
 
     [Fact]
+    public void Low_order_ephemeral_fails_when_responder_writes_msg2_and_state_becomes_unusable()
+    {
+        var p = NoiseXX.Prologue(PreambleCodec.Encode(ProtocolVersion.V1_0), PreambleCodec.Encode(ProtocolVersion.V1_0));
+        var r = new NoiseXX(Role.Responder, X25519KeyPair.FromPrivateKey(Enumerable.Repeat((byte)2, 32).ToArray()), p, EphemeralKeySource.Secure);
+        Assert.Empty(r.ReadMessage(new byte[32])); // msg1 只有 e，本身可以读入
+        Assert.Throws<HandshakeAuthException>(() => r.WriteMessage([])); // ee 的 DH 结果全为 0
+        Assert.Throws<InvalidOperationException>(() => r.WriteMessage([]));
+        Assert.Null(r.RemoteStatic);
+    }
+
+    [Fact]
     public void Records_split_large_plaintext_and_reject_short_or_tampered_records()
     {
         var key = Enumerable.Repeat((byte)9, 32).ToArray();

@@ -212,8 +212,33 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
         }
     }
 
+    /// <summary>接受连接失败后的处理方式。</summary>
+    internal enum AcceptErrorAction
+    {
+        /// <summary>监听已关闭：结束接受循环。</summary>
+        Stop,
+
+        /// <summary>单个连接的问题（如对方在 accept 之前发送了 RST）：立即接受下一个。</summary>
+        Retry,
+
+        /// <summary>资源不足或原因不明：短暂等待后再接受，避免空转。</summary>
+        RetryAfterDelay,
+    }
+
+    /// <summary>对 accept 失败分类：只有监听本身已关闭时才停止，其余情况都继续接受，避免一次失败让入站连接永久停止。</summary>
+    internal static AcceptErrorAction ClassifyAcceptError(Exception ex, bool listenerClosed) => ex switch
+    {
+        _ when listenerClosed => AcceptErrorAction.Stop,
+        ObjectDisposedException => AcceptErrorAction.Stop,
+        SocketException { SocketErrorCode: SocketError.OperationAborted or SocketError.Interrupted or SocketError.NotSocket } => AcceptErrorAction.Stop,
+        SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.NetworkReset or SocketError.TimedOut or SocketError.HostUnreachable or SocketError.NetworkUnreachable } => AcceptErrorAction.Retry,
+        _ => AcceptErrorAction.RetryAfterDelay,
+    };
+
     private sealed class WindowsTcpListener : ITcpListener
     {
+        private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(100);
+
         private readonly Socket _sock;
         private int _closed;
 
@@ -225,21 +250,47 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
 
         public int Port { get; }
 
+        /// <summary>接受下一个连接；只有监听已关闭时返回 null。</summary>
         public async ValueTask<ITcpConn?> AcceptAsync(CancellationToken ct = default)
         {
-            try
+            while (Volatile.Read(ref _closed) == 0)
             {
-                var client = await _sock.AcceptAsync(ct).ConfigureAwait(false);
-                return new WindowsTcpConn(client);
+                Socket client;
+                try
+                {
+                    client = await _sock.AcceptAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    switch (ClassifyAcceptError(ex, Volatile.Read(ref _closed) != 0))
+                    {
+                        case AcceptErrorAction.Stop:
+                            return null;
+                        case AcceptErrorAction.RetryAfterDelay:
+                            // 如 NoBufferSpaceAvailable、TooManyOpenSockets：等资源释放后再试
+                            await Task.Delay(AcceptRetryDelay, ct).ConfigureAwait(false);
+                            break;
+                    }
+
+                    continue;
+                }
+
+                try
+                {
+                    return new WindowsTcpConn(client);
+                }
+                catch
+                {
+                    // 连接在 accept 之后立即被重置时读取端点地址会失败：丢弃这个连接，继续接受
+                    client.Dispose();
+                }
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                return null;
-            }
+
+            return null;
         }
 
         public void Close()
@@ -264,12 +315,18 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
         private readonly byte[] _recvBuf = new byte[2048];
         private int _closed;
 
+        // 接口索引 → 本地接口：每个数据报都枚举系统网卡开销太大。表按生成它的接口列表快照缓存，
+        // 接口集合变化（监视器发布新的列表）后的第一个数据报重建
+        private volatile ViaMap? _viaByIndex;
+
         public WindowsUdpEndpoint(Socket recv, INetworkMonitor network)
         {
             _recv = recv;
             _network = network;
             _ifaceSub = network.Interfaces.Subscribe(_ => RefreshMulticastMemberships());
         }
+
+        private sealed record ViaMap(ValueList<LocalInterface> Source, Dictionary<int, LocalInterface> ByIndex);
 
         public void RefreshMulticastMemberships()
         {
@@ -399,18 +456,40 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
 
         private LocalInterface? ResolveVia(int interfaceIndex, Ipv4 src)
         {
+            var current = _network.Interfaces.Value;
+            var map = _viaByIndex;
+            if (map is null || !ReferenceEquals(map.Source, current))
+            {
+                map = new ViaMap(current, BuildViaMap(current));
+                _viaByIndex = map;
+            }
+
+            if (map.ByIndex.TryGetValue(interfaceIndex, out var match))
+            {
+                return match;
+            }
+
+            return current.FirstOrDefault(i => AddressRules.AcceptsInbound(src, i, [i]));
+        }
+
+        /// <summary>按网卡名称把系统接口索引对应到 <paramref name="ifaces"/> 中的本地接口；枚举失败时返回空表（只按子网匹配）。</summary>
+        private static Dictionary<int, LocalInterface> BuildViaMap(IReadOnlyList<LocalInterface> ifaces)
+        {
+            var map = new Dictionary<int, LocalInterface>();
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     var v4 = ni.GetIPProperties().GetIPv4Properties();
-                    if (v4 is not null && v4.Index == interfaceIndex)
+                    if (v4 is null || map.ContainsKey(v4.Index))
                     {
-                        var match = _network.Interfaces.Value.FirstOrDefault(i => string.Equals(i.Name, ni.Name, StringComparison.OrdinalIgnoreCase));
-                        if (match is not null)
-                        {
-                            return match;
-                        }
+                        continue;
+                    }
+
+                    var match = ifaces.FirstOrDefault(i => string.Equals(i.Name, ni.Name, StringComparison.OrdinalIgnoreCase));
+                    if (match is not null)
+                    {
+                        map[v4.Index] = match;
                     }
                 }
             }
@@ -418,7 +497,7 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
             {
             }
 
-            return _network.Interfaces.Value.FirstOrDefault(i => AddressRules.AcceptsInbound(src, i, [i]));
+            return map;
         }
 
         private static int FindInterfaceIndex(IPAddress addr)

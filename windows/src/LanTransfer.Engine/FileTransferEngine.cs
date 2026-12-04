@@ -289,6 +289,13 @@ public sealed class FileTransferEngine : IDisposable
         /// <summary>接收方续传前预先计算的临时文件哈希：index → (长度, 哈希状态)。</summary>
         public IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> PrefixDigests { get; set; } = new Dictionary<int, (long, IncrementalHash)>();
 
+        /// <summary>上次发布的视图与生成它时的任务、“正在检查”标志（见 ViewOf）。</summary>
+        public TransferTaskView? LastView { get; set; }
+
+        public TransferTask? LastViewTask { get; set; }
+
+        public bool LastViewChecking { get; set; }
+
         /// <summary>后台进度通知（21.1）。</summary>
         public long ProgressNotifiedAt { get; set; } = long.MinValue / 2;
 
@@ -709,6 +716,14 @@ public sealed class FileTransferEngine : IDisposable
                     return;
                 }
 
+                if (rx.Expected + n > e.Task.Files[pos].Size)
+                {
+                    // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（规范第 14 节）：超出的数据不写盘，
+                    // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
+                    Step(e, new TransferEvent.ChunkWritten(index, rx.Expected + n, _clock.LocalNow(), _clock.WallMs()));
+                    return;
+                }
+
                 if (Interlocked.Read(ref rx.Queued) + n > _timings.WindowBytes)
                 {
                     Violation(session, "window exceeded");
@@ -821,8 +836,15 @@ public sealed class FileTransferEngine : IDisposable
         _ = Task.Run(
             async () =>
             {
-                var r = await _sessions.OpenAsync(new Target.Device(peer)).ConfigureAwait(false);
-                Post(new Cmd.ResumeOpened(id, attempt, r, done));
+                try
+                {
+                    var r = await _sessions.OpenAsync(new Target.Device(peer)).ConfigureAwait(false);
+                    Post(new Cmd.ResumeOpened(id, attempt, r, done));
+                }
+                finally
+                {
+                    job.Dispose();
+                }
             },
             CancellationToken.None);
     }
@@ -916,6 +938,8 @@ public sealed class FileTransferEngine : IDisposable
         _ = Task.Run(
             async () =>
             {
+                var digests = new Dictionary<int, (long, IncrementalHash)>();
+                var posted = false;
                 try
                 {
                     if (previous is not null)
@@ -924,7 +948,6 @@ public sealed class FileTransferEngine : IDisposable
                     }
 
                     var states = new List<ResumeFileState>(files.Count);
-                    var digests = new Dictionary<int, (long, IncrementalHash)>();
                     foreach (var f in files)
                     {
                         var u = (uint)f.Index;
@@ -947,22 +970,47 @@ public sealed class FileTransferEngine : IDisposable
                     }
 
                     Post(new Cmd.ResumeStateReady(id, attempt, session, new ValueList<ResumeFileState>(states), digests));
+                    posted = true;
                 }
                 catch (OperationCanceledException)
                 {
                 }
+                finally
+                {
+                    if (!posted)
+                    {
+                        DisposeDigests(digests);
+                    }
+
+                    job.Dispose();
+                }
             },
             CancellationToken.None);
+    }
+
+    /// <summary>释放续传前预先计算的哈希状态（交给写盘任务的那一份由写盘任务结束时释放）。</summary>
+    private static void DisposeDigests(IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> digests)
+    {
+        foreach (var (_, hash) in digests.Values)
+        {
+            hash.Dispose();
+        }
     }
 
     private void OnResumeStateReady(Cmd.ResumeStateReady cmd)
     {
         if (Find(cmd.Id) is not { } e || !ReferenceEquals(e.ResumeAttempt, cmd.Attempt) || e.Task.State != TaskState.Resuming)
         {
+            DisposeDigests(cmd.Digests);
             return;
         }
 
         e.CheckingPrefix = false;
+        if (!ReferenceEquals(e.PrefixDigests, cmd.Digests))
+        {
+            DisposeDigests(e.PrefixDigests);
+        }
+
         e.PrefixDigests = cmd.Digests;
         Publish();
         if (!cmd.Session.Send(new ResumeState(e.Id, cmd.States)))
@@ -1010,6 +1058,23 @@ public sealed class FileTransferEngine : IDisposable
         if (e.Task.Direction != Direction.Receive || e.Task.State != TaskState.Resuming || !ReferenceEquals(e.Session, session))
         {
             return;
+        }
+
+        // start、size 在转换为 long 之前检查范围：start ≤ size ≤ 单个文件大小上限，否则按协议错误关闭连接
+        foreach (var p in msg.Files)
+        {
+            var pos = p.FileIndex <= int.MaxValue ? IndexOfFile(e.Task, (int)p.FileIndex) : -1;
+            if (pos < 0)
+            {
+                continue; // 不属于本任务的条目由归约器忽略
+            }
+
+            var size = p.Size ?? (ulong)e.Task.Files[pos].Size;
+            if (size > ProtocolConstants.MaxFileSize || p.Start > size)
+            {
+                Violation(session, $"resume plan for file {p.FileIndex} out of range");
+                return;
+            }
         }
 
         CancelTimer(e.ResumeTimer);
@@ -1415,6 +1480,8 @@ public sealed class FileTransferEngine : IDisposable
         if (e.Task.State.IsTerminal())
         {
             CancelTimer(e.ResumeJob);
+            DisposeDigests(e.PrefixDigests);
+            e.PrefixDigests = new Dictionary<int, (long, IncrementalHash)>();
         }
 
         e.Sender?.Close();
@@ -1549,8 +1616,26 @@ public sealed class FileTransferEngine : IDisposable
     private void Publish()
     {
         var now = _clock.MonotonicMs();
-        _tasks.Value = new ValueList<TransferTaskView>(_entries.Values.Select(e => View(e, now)));
+        _tasks.Value = new ValueList<TransferTaskView>(_entries.Values.Select(e => ViewOf(e, now)));
         _unfinished.Value = _entries.Values.Count(e => !e.Task.State.IsTerminal());
+    }
+
+    /// <summary>
+    /// 任务的视图。每次发布都会为全部任务生成视图：不在 Running 的任务，视图只取决于任务本身和“正在检查”标志，
+    /// 二者都没变时直接复用上次的视图，避免历史中的多文件任务在每次发布时都重算。
+    /// </summary>
+    private static TransferTaskView ViewOf(Entry e, long now)
+    {
+        if (e.LastView is { } last && e.Task.State != TaskState.Running && ReferenceEquals(e.LastViewTask, e.Task) && e.LastViewChecking == e.CheckingPrefix)
+        {
+            return last;
+        }
+
+        var view = View(e, now);
+        e.LastView = view;
+        e.LastViewTask = e.Task;
+        e.LastViewChecking = e.CheckingPrefix;
+        return view;
     }
 
     private static TransferTaskView View(Entry e, long now)
@@ -1563,14 +1648,29 @@ public sealed class FileTransferEngine : IDisposable
         var percent = total == 0 ? (t.State == TaskState.Completed ? 100 : 0) : (int)(Math.Min(done, total) * 100 / total);
         var p = new Progress(percent, done, total, running ? snap.BytesPerSec : 0, running ? snap.EtaSec : null);
         int? current = running ? t.Files.FirstOrDefault(f => !f.State.IsTerminal())?.Index : null;
-        var files = t.Files.Select(f =>
+
+        // 不带速度的文件进度只取决于文件本身：文件未变（同一个实例）时沿用上次视图中的进度
+        var prevFiles = e.LastViewTask?.Files;
+        var prevProgress = e.LastView?.Files;
+        var files = new Progress[t.Files.Count];
+        for (var i = 0; i < files.Length; i++)
         {
+            var f = t.Files[i];
+            var withSpeed = f.Index == current && p.BytesPerSec > 0;
+            if (!withSpeed && prevFiles is not null && prevProgress is not null && i < prevFiles.Count && i < prevProgress.Count
+                && ReferenceEquals(prevFiles[i], f) && prevProgress[i].BytesPerSec == 0)
+            {
+                files[i] = prevProgress[i];
+                continue;
+            }
+
             var fileDone = f.State == FileState.Completed ? f.Size : f.Persisted;
             var filePercent = f.Size == 0 ? (f.State == FileState.Completed ? 100 : 0) : (int)(Math.Min(fileDone, f.Size) * 100 / f.Size);
-            return f.Index == current && p.BytesPerSec > 0
+            files[i] = withSpeed
                 ? new Progress(filePercent, fileDone, f.Size, p.BytesPerSec, Math.Max(0, f.Size - fileDone) / p.BytesPerSec)
                 : new Progress(filePercent, fileDone, f.Size, 0, null);
-        });
+        }
+
         return new TransferTaskView(t, p, new ValueList<Progress>(files), e.CheckingPrefix);
     }
 
@@ -1595,6 +1695,11 @@ public sealed class FileTransferEngine : IDisposable
                 }
                 catch (OperationCanceledException)
                 {
+                }
+                finally
+                {
+                    // 定时器结束后释放：链接到引擎 _cts 的注册不再累积（之后的 CancelTimer 忽略 ObjectDisposedException）
+                    cts.Dispose();
                 }
             },
             CancellationToken.None);
@@ -1728,7 +1833,19 @@ public sealed class FileTransferEngine : IDisposable
             var job = CancellationTokenSource.CreateLinkedTokenSource(_owner._cts.Token);
             _job = job;
             var ct = job.Token;
-            _ = Task.Run(() => RunAsync(g, index, r, offset, ct), CancellationToken.None);
+            _ = Task.Run(
+                async () =>
+                {
+                    try
+                    {
+                        await RunAsync(g, index, r, offset, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        job.Dispose(); // 读盘任务结束后释放（Stop 对已释放的源调用 CancelTimer 不受影响）
+                    }
+                },
+                CancellationToken.None);
         }
 
         public void Stop()
@@ -2005,6 +2122,7 @@ public sealed class FileTransferEngine : IDisposable
             finally
             {
                 CloseWriter();
+                DisposeDigests(_prefix); // 续传前预先计算的哈希归本写盘任务所有（使用时只取副本）
             }
         }
 
