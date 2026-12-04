@@ -216,14 +216,14 @@ class TextService(
     }
 
     /**
-     * “以 .txt 文件发送”（11.13）：把 [text] 的 UTF‑8 字节（不加 BOM 或其他任何字节）写入缓存目录下随机命名的子目录中的
+     * “以 .txt 文件发送”（11.13）：把 UTF‑8 BOM（EF BB BF）加 [text] 的 UTF‑8 字节写入缓存目录下随机命名的子目录中的
      * `文字_YYYYMMDD_HHMMSS.txt`；返回的 SourceRef 由调用方交给文件发送流程。前置条件：[text] 不含 Unpaired_Surrogate
-     * （调用方先按 12.6、12.10 处理）。
+     * （调用方先按 12.6、12.10 处理）。BOM 让中文 Windows 上按 GBK 猜测编码的程序（旧版记事本、Excel 等）也能正确识别为 UTF‑8，避免中文乱码。
      */
     fun writeTextFile(text: String): WriteResult<SourceRef> {
         require(!StrictUtf8.hasUnpairedSurrogate(text)) { "text must not contain unpaired surrogates" }
         val dir = Bytes.of(rng.nextBytes(16)).toHex()
-        return textCache.write(dir, textFileName(clock.localNow()), StrictUtf8.encode(text))
+        return textCache.write(dir, textFileName(clock.localNow()), UTF8_BOM + StrictUtf8.encode(text))
     }
 
     private suspend fun request(make: (CompletableDeferred<Unit>) -> Cmd) {
@@ -409,6 +409,9 @@ class TextService(
         trust.get(peer)?.displayName ?: sessions.sessions.value[peer]?.peer?.displayName ?: ""
 
     companion object {
+        /** “以 .txt 文件发送”文件开头的 UTF‑8 BOM。 */
+        private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+
         /** `文字_YYYYMMDD_HHMMSS.txt`（C1.12）。 */
         fun textFileName(now: LocalDateTime): String = String.format(
             Locale.ROOT, "文字_%04d%02d%02d_%02d%02d%02d.txt", now.year, now.monthValue, now.dayOfMonth, now.hour, now.minute, now.second,
