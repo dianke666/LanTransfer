@@ -22,7 +22,17 @@ class FileNamesTest : FunSpec({
         w("Nul.tar.gz") shouldBe "_Nul.tar.gz"
         w("COM1") shouldBe "_COM1"
         w("CON .txt") shouldBe "_CON .txt"
-        w("Com0.txt") shouldBe "Com0.txt"
+        w("Com0.txt") shouldBe "_Com0.txt"
+        w("lpt0") shouldBe "_lpt0"
+        w("COM\u00B9.txt") shouldBe "_COM\u00B9.txt"
+        w("lpt\u00B2 .log") shouldBe "_lpt\u00B2 .log"
+        w("LPT\u00B3") shouldBe "_LPT\u00B3"
+        w("conin$") shouldBe "_conin$"
+        w("CONOUT$.txt") shouldBe "_CONOUT$.txt"
+        a("COM0") shouldBe "COM0"
+        w("COM10.txt") shouldBe "COM10.txt"
+        w("COM\u2074") shouldBe "COM\u2074"
+        w("CONIN.txt") shouldBe "CONIN.txt"
         a("..") shouldBe "file_20250101_093005"
         w("a/../b") shouldBe "b"
         w("report.") shouldBe "report"
@@ -59,6 +69,8 @@ class FileNamesTest : FunSpec({
         steps shouldContainAll listOf("S0", "S1", "S2", "L1", "L2", "L3", "L4")
         vectors.mapNotNull { it["input"]?.jsonPrimitive?.content } shouldContainAll listOf(
             "con.txt", "Nul.tar.gz", "COM1", "CON .txt", "..", "a/../b", "report.", "中".repeat(85), "file_20250101_093005.txt",
+            // D1 补充的保留名
+            "COM0", "lpt0.log", "COM\u00B9.txt", "com\u00B2.log", "LPT\u00B3", "CONIN$", "conout$.txt",
         )
     }
 })

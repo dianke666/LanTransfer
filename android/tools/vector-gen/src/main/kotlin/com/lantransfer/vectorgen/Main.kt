@@ -438,7 +438,7 @@ private fun filenameSanitizer(): JsonObject {
         "保留名后跟空格 CON .txt" to "CON .txt",
         "保留名 aux .log" to "aux .log",
         "保留名 con." to "con.",
-        "非保留名 Com0.txt" to "Com0.txt",
+        "保留名 Com0.txt" to "Com0.txt",
         "保留名 lpt9.log" to "lpt9.log",
         "点点 .." to "..",
         "路径 a/../b" to "a/../b",
@@ -478,9 +478,27 @@ private fun filenameSanitizer(): JsonObject {
     val vectors = inputs.map { (n, s) -> vector(n, s, false) } +
         vector("单独的高代理", "a\uD800b.txt", true) +
         vector("单独的低代理", "\uDC00", true) +
-        vector("次序颠倒的代理对", "\uDE00\uD83D.txt", true)
+        vector("次序颠倒的代理对", "\uDE00\uD83D.txt", true) +
+        reservedNameVectors().map { (n, s) -> vector(n, s, false) }
     return doc("文件名处理（S0–S2、L1–L4）：android / windows 两套期望；input_utf16 为 UTF-16 码元（大端十六进制）", vectors)
 }
+
+/** D1 补充的 Windows 保留名（COM0、LPT0、上标数字 ¹ ² ³、CONIN$、CONOUT$）及相近的非保留名；追加在原有向量之后。 */
+private fun reservedNameVectors(): List<Pair<String, String>> = listOf(
+    "保留名 COM0" to "COM0",
+    "保留名 lpt0.log" to "lpt0.log",
+    "保留名 COM¹.txt（U+00B9）" to "COM\u00B9.txt",
+    "保留名 com².log（U+00B2）" to "com\u00B2.log",
+    "保留名 LPT³（U+00B3）" to "LPT\u00B3",
+    "保留名后跟空格 Lpt¹ .txt" to "Lpt\u00B9 .txt",
+    "保留名 CONIN$" to "CONIN$",
+    "保留名 conout$.txt" to "conout$.txt",
+    "保留名 CONIN$ 后跟点" to "CONIN$.",
+    "非保留名 COM10.txt" to "COM10.txt",
+    "非保留名 LPT⁴.txt（U+2074）" to "LPT\u2074.txt",
+    "非保留名 CONIN.txt" to "CONIN.txt",
+    "非保留名 CONOUT$1" to "CONOUT$1",
+)
 
 private fun write(dir: File, name: String, element: JsonElement) {
     val text = json.encodeToString(JsonElement.serializer(), element).replace("\r\n", "\n") + "\n"

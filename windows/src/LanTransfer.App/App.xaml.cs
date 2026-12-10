@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Markup;
+using System.Windows.Threading;
 using LanTransfer.App.Dialogs;
 using LanTransfer.App.Services;
 using LanTransfer.App.Themes;
@@ -22,10 +23,15 @@ namespace LanTransfer.App;
 /// 2. 处理 --repair-firewall / --remove-firewall 提权子进程参数；
 /// 3. 单实例互斥与管道唤醒；
 /// 4. 系统托盘图标与右键菜单（打开主窗口 / 退出 + 进行中传输退出确认）；
-/// 5. Windows 通知点击回调与注销/关机快速关闭。
+/// 5. Windows 通知点击回调与注销/关机快速关闭；
+/// 6. 全局未处理异常：写入 %LOCALAPPDATA%\LanTransfer\logs\app.log；界面线程异常标记为已处理并提示，程序继续运行。
 /// </summary>
 public partial class App : Application
 {
+    /// <summary>界面提示“意外错误”的最短间隔，避免连续异常时反复弹出。</summary>
+    private const long ErrorNoticeIntervalMs = 60_000;
+
+    private long _lastErrorNoticeMs = long.MinValue;
     private SingleInstance? _singleInstance;
     private AppController? _controller;
     private MainWindow? _mainWindow;
@@ -33,10 +39,49 @@ public partial class App : Application
     private Drawing.Icon? _trayIconHandle;
     private bool _exiting;
 
+    public App()
+    {
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+    }
+
+    /// <summary>应用诊断日志。</summary>
+    internal static RollingFileLog Log { get; } = RollingFileLog.CreateDefault();
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        try
+        {
+            await StartupCoreAsync(e);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("startup", "启动失败", ex);
+            if (_mainWindow is { IsVisible: true })
+            {
+                // 主窗口已显示（例如启动网络时出错）：保持运行，用户仍可查看记录或稍后重试
+                NotifyUnexpectedError();
+                return;
+            }
 
+            // async void 中的异常不会回到调用方：提示后退出，而不是留下一个没有窗口的进程
+            try
+            {
+                AppDialog.ShowDialog(null, UiText.AppName, UiText.DialogStartupFailed, UiText.BtnConfirm, tone: DialogTone.Danger);
+            }
+            catch
+            {
+            }
+
+            CleanupResources();
+            Shutdown(1);
+        }
+    }
+
+    private async Task StartupCoreAsync(StartupEventArgs e)
+    {
         // 需求 1.5 / 设计 C8.3：无论系统语言如何，全部界面固定简体中文
         var zhCn = CultureInfo.GetCultureInfo("zh-CN");
         CultureInfo.DefaultThreadCurrentCulture = zhCn;
@@ -123,6 +168,71 @@ public partial class App : Application
         CleanupResources();
     }
 
+    /// <summary>界面线程未处理异常（包括 AsyncRelayCommand 重新抛到界面线程的异常）：记录并保持程序运行。</summary>
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        Log.Write("dispatcher", "界面线程未处理异常", e.Exception);
+
+        // 内存耗尽等致命异常，以及短时间内反复出现的异常（布局、渲染或绑定每一轮都抛出）：不再吞掉，让进程按默认方式结束，
+        // 避免以半损坏的状态在高 CPU 下无限写日志
+        var now = Environment.TickCount64;
+        if (now - _dispatcherBurstStartMs > DispatcherBurstWindowMs)
+        {
+            _dispatcherBurstStartMs = now;
+            _dispatcherBurstCount = 0;
+        }
+
+        _dispatcherBurstCount++;
+        if (IsCritical(e.Exception) || _dispatcherBurstCount > DispatcherBurstLimit)
+        {
+            Log.Write("dispatcher", "致命或反复出现的异常，程序将退出", null);
+            return;
+        }
+
+        e.Handled = true;
+        NotifyUnexpectedError();
+    }
+
+    private const long DispatcherBurstWindowMs = 10_000;
+    private const int DispatcherBurstLimit = 20;
+    private long _dispatcherBurstStartMs = long.MinValue / 2;
+    private int _dispatcherBurstCount;
+
+    private static bool IsCritical(Exception ex) =>
+        ex is OutOfMemoryException or InsufficientExecutionStackException or AccessViolationException
+            or System.Runtime.InteropServices.SEHException or BadImageFormatException;
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        // 后台线程未处理异常无法挽回（进程即将终止），只记录日志
+        Log.Write("domain", e.IsTerminating ? "未处理异常，进程即将终止" : "未处理异常", e.ExceptionObject as Exception);
+    }
+
+    private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        Log.Write("task", "未观察到的任务异常", e.Exception);
+        e.SetObserved();
+    }
+
+    /// <summary>以短暂提示告知用户发生了意外错误；在 <see cref="ErrorNoticeIntervalMs"/> 内只提示一次。</summary>
+    private void NotifyUnexpectedError()
+    {
+        var now = Environment.TickCount64;
+        if (_lastErrorNoticeMs != long.MinValue && now - _lastErrorNoticeMs < ErrorNoticeIntervalMs)
+        {
+            return;
+        }
+
+        _lastErrorNoticeMs = now;
+        try
+        {
+            _mainWindow?.ViewModel.ShowToast(UiText.ToastUnexpectedError);
+        }
+        catch
+        {
+        }
+    }
+
     private void OnSecondInstanceMessage(string msg)
     {
         Dispatcher.BeginInvoke(() => _mainWindow?.BringToFront());
@@ -184,31 +294,56 @@ public partial class App : Application
         }
 
         _exiting = true;
-        if (_controller is not null)
+        try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try
+            if (_controller is not null)
             {
-                await _controller.ShutdownAsync(SessionCloseReason.AppExit).WaitAsync(cts.Token);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try
+                {
+                    await _controller.ShutdownAsync(SessionCloseReason.AppExit).WaitAsync(cts.Token);
+                }
+                catch
+                {
+                }
             }
-            catch
+
+            if (_mainWindow is not null)
             {
+                _mainWindow.AllowClose = true;
+                _mainWindow.Close();
             }
         }
-
-        if (_mainWindow is not null)
+        catch (Exception ex)
         {
-            _mainWindow.AllowClose = true;
-            _mainWindow.Close();
+            // 退出过程中的异常不能阻止退出
+            Log.Write("exit", "退出时出错", ex);
         }
-
-        CleanupResources();
-        Shutdown(0);
+        finally
+        {
+            CleanupResources();
+            Shutdown(0);
+        }
     }
 
     private void OnNotificationAction(NotificationAction action)
     {
         Dispatcher.BeginInvoke(async () =>
+        {
+            try
+            {
+                await HandleNotificationActionAsync(action);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("notification", $"处理通知操作 {action.Kind} 失败", ex);
+                NotifyUnexpectedError();
+            }
+        });
+    }
+
+    private async Task HandleNotificationActionAsync(NotificationAction action)
+    {
         {
             if (_controller is null || _mainWindow is null)
             {
@@ -280,7 +415,7 @@ public partial class App : Application
                     _mainWindow.ViewModel.OpenHistoryCommand.Execute(null);
                     break;
             }
-        });
+        }
     }
 
     private static bool TryParseBytes16(string? hex, out Bytes16 value)

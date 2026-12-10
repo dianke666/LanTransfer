@@ -78,6 +78,8 @@ List := count:u32 ‖ count × ( len:u32 ‖ Struct[len] )
 
 各元素必须恰好填满该字段的 value，否则为 `MalformedPayload`。
 
+FILE_OFFER、RESUME_STATE、RESUME_PLAN 的 `files` 列表最多 1000 个元素：`count` 超过 1000 时在解析任何元素之前即为 `MalformedPayload`（连接随之关闭），不分配与 `count` 成比例的内存。`count` 为 0 时按空列表解码，是否合法由该消息的语义校验决定。
+
 ### 2.4 严格 UTF‑8
 
 解码端按 Unicode 标准表 3‑7（Well-Formed UTF-8 Byte Sequences）校验。以下情况都不合法：截断的多字节序列、非最短形式编码、编码 U+D800–U+DFFF 的序列、解码值大于 U+10FFFF 的序列、没有前导字节的续字节、出现 `C0`、`C1`、`F5`–`FF` 字节。
@@ -346,7 +348,7 @@ FileEntry（Struct）：
 | 3 | mime | String | 是 | ≤ 255 字节，可打印 ASCII（20–7E） | 1.0 |
 | 4 | mtime | i64 | 否 | 源文件修改时间（UTC 毫秒），未知时不输出 | 1.0 |
 
-接收方先做语义校验：文件数在 1–1000 之间、每个文件 size ≤ 1 TiB、mime 满足约束。不通过时回复 FILE_OFFER_REPLY(INVALID_OFFER)，Session 保持不断开。这些是语义错误，不属于 `MalformedPayload`。
+文件数超过 1000 时解码即失败（`MalformedPayload`，见 2.3），连接关闭。解码成功后接收方再做语义校验：文件数至少为 1、每个文件 size ≤ 1 TiB、mime 满足约束。不通过时回复 FILE_OFFER_REPLY(INVALID_OFFER)，Session 保持不断开。这些是语义错误，不属于 `MalformedPayload`。
 
 **FILE_OFFER_REPLY（`31`）**
 

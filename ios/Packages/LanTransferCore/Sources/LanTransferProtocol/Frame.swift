@@ -50,18 +50,33 @@ public enum DecodeError: Error, Hashable, Sendable {
     case malformedPayload(type: Int, detail: String)
 }
 
+/// 一帧的帧头：消息类型与载荷长度。
+public struct FrameHeader: Hashable, Sendable {
+    public let type: MessageType
+    public let length: UInt32
+
+    public init(type: MessageType, length: UInt32) {
+        self.type = type
+        self.length = length
+    }
+}
+
 /// 一次流式输入解码得到的完整消息批次及可选错误。
+/// rejected 是被帧头检查拒绝的那一帧的帧头（其载荷没有缓存）；拒绝之前的消息照常给出。
 public struct DecodeBatch: Hashable, Sendable {
     public let messages: [ProtocolMessage]
     public let error: DecodeError?
+    public let rejected: FrameHeader?
 
-    public init(messages: [ProtocolMessage], error: DecodeError?) {
+    public init(messages: [ProtocolMessage], error: DecodeError?, rejected: FrameHeader? = nil) {
         self.messages = messages
         self.error = error
+        self.rejected = rejected
     }
 }
 
 /// 流式 Frame 解码器（帧头到齐即检查；出错或关闭后不再接受输入；内存有界）。
+/// 带 gate 的 feed 在每一帧缓存载荷之前先经 gate 检查；被拒绝后与出错一样不再接受输入。
 public final class FrameDecoder: @unchecked Sendable {
     private let lock = NSLock()
     private let version: ProtocolVersion
@@ -69,9 +84,11 @@ public final class FrameDecoder: @unchecked Sendable {
     private var header = [UInt8](repeating: 0, count: ProtocolConstants.frameHeaderSize)
     private var headerFill: Int = 0
     private var currentType: MessageType = .heartbeat
+    private var currentLength: UInt32 = 0
     private var payload: [UInt8]?
     private var payloadFill: Int = 0
     private var failedError: DecodeError?
+    private var rejectedHeader: FrameHeader?
     private var closed: Bool = false
 
     public init(version: ProtocolVersion = .current, maxPayload: Int = ProtocolConstants.maxPayload) {
@@ -87,6 +104,11 @@ public final class FrameDecoder: @unchecked Sendable {
         lock.withLock { closed }
     }
 
+    /// 被 gate 拒绝的帧头；未拒绝时为 nil。
+    public var rejected: FrameHeader? {
+        lock.withLock { rejectedHeader }
+    }
+
     public var bufferedBytes: Int {
         lock.withLock { headerFill + payloadFill }
     }
@@ -96,8 +118,15 @@ public final class FrameDecoder: @unchecked Sendable {
     }
 
     public func feed(_ bytes: [UInt8]) -> DecodeBatch {
+        feed(bytes) { _, _ in true }
+    }
+
+    /// 带帧头检查的输入：gate 在收齐帧头、magic / type / length 检查通过之后，分配载荷缓冲之前调用，
+    /// 第二个参数是本次输入中排在这一帧之前、尚未交给调用方的消息。gate 返回 false 时拒绝这一帧，解码器随即停止。
+    /// gate 在本方法返回之前同步调用，不会被保存。
+    public func feed(_ bytes: [UInt8], gate: (FrameHeader, [ProtocolMessage]) -> Bool) -> DecodeBatch {
         lock.withLock {
-            if failedError != nil || closed {
+            if failedError != nil || rejectedHeader != nil || closed {
                 return DecodeBatch(messages: [], error: nil)
             }
 
@@ -119,6 +148,14 @@ public final class FrameDecoder: @unchecked Sendable {
                     if let failure = startFrame() {
                         return fail(&output, failure)
                     }
+                    let frameHeader = FrameHeader(type: currentType, length: currentLength)
+                    if !gate(frameHeader, output) {
+                        rejectedHeader = frameHeader
+                        reset()
+                        return DecodeBatch(messages: output, error: nil, rejected: frameHeader)
+                    }
+                    payload = [UInt8](repeating: 0, count: Int(currentLength))
+                    payloadFill = 0
                 }
 
                 if payload != nil {
@@ -176,8 +213,7 @@ public final class FrameDecoder: @unchecked Sendable {
             return .payloadTooLarge(len)
         }
         currentType = msgType
-        payload = [UInt8](repeating: 0, count: Int(len))
-        payloadFill = 0
+        currentLength = len
         return nil
     }
 
@@ -189,6 +225,7 @@ public final class FrameDecoder: @unchecked Sendable {
 
     private func reset() {
         headerFill = 0
+        currentLength = 0
         payload = nil
         payloadFill = 0
     }

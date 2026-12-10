@@ -15,6 +15,24 @@ public sealed record TransferTaskView(TransferTask Task, Progress Progress, Valu
 
     /// <summary>Offering、AwaitingUser、Running、Resuming、Interrupted（20.11）。</summary>
     public bool Unfinished => !Task.State.IsTerminal();
+
+    /// <summary>
+    /// 不在引擎内存中的任务（例如上次运行中已结束、从 TaskStore 读出的任务）的静态快照，供会话界面显示历史文件任务。
+    /// 进度算法与引擎对非 Running 任务的快照一致，不含速度与剩余时间。
+    /// </summary>
+    public static TransferTaskView Settled(TransferTask task)
+    {
+        var total = task.Files.Sum(f => f.Size);
+        var done = task.Files.Sum(f => f.State.IsTerminal() ? f.Size : f.Persisted);
+        var percent = total == 0 ? (task.State == TaskState.Completed ? 100 : 0) : (int)(Math.Min(done, total) * 100 / total);
+        var files = task.Files.Select(f =>
+        {
+            var fileDone = f.State == FileState.Completed ? f.Size : f.Persisted;
+            var filePercent = f.Size == 0 ? (f.State == FileState.Completed ? 100 : 0) : (int)(Math.Min(fileDone, f.Size) * 100 / f.Size);
+            return new Progress(filePercent, fileDone, f.Size, 0, null);
+        });
+        return new TransferTaskView(task, new Progress(percent, done, total, 0, null), new ValueList<Progress>(files), false);
+    }
 }
 
 /// <summary><see cref="FileTransferEngine.SendAsync"/> 的结果。</summary>
@@ -82,7 +100,7 @@ public sealed record TransferTimings
     /// <summary>发送方等待 FILE_OFFER_REPLY 的保底时限（15.4）。</summary>
     public long SenderOfferMs { get; init; } = 65_000;
 
-    /// <summary>点击“继续”后进入 Running 的时限（17.10）。</summary>
+    /// <summary>点击“继续”后重新建立 Session 的时限（17.10）；Session 建立之后的续传消息交换不计入。</summary>
     public long ResumeMs { get; init; } = 10_000;
 
     /// <summary>FILE_CHUNK 的数据长度（C4.5）。</summary>
@@ -108,4 +126,13 @@ public sealed record TransferTimings
 
     /// <summary>TempFileJanitor 的运行周期（17.7）。</summary>
     public long JanitorIntervalMs { get; init; } = 60 * 60 * 1000L;
+
+    /// <summary>续传时 Session 已重新建立，等待对方下一条续传消息（RESUME_STATE / RESUME_PLAN）的时限；本机重算哈希期间不计时。</summary>
+    public long ResumeStepMs { get; init; } = 30_000;
+
+    /// <summary>发送方等待 RESUME_STATE 时按接收方待重算哈希的字节数延长时限，所按的最低重算速度（字节/秒）。</summary>
+    public long PrefixHashBytesPerSec { get; init; } = 16L * 1024 * 1024;
+
+    /// <summary>内存中保留的已结束任务数；更早结束的任务移出 FileTransferEngine.Tasks，界面从 TaskStore 读取。</summary>
+    public int SettledKept { get; init; } = 200;
 }

@@ -40,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -93,11 +94,21 @@ fun ConversationScreen(
     onCancelTask: (TransferId) -> Unit,
     onOpenFile: (StoredFileRef, String, String) -> Unit,
     onRevealFile: (StoredFileRef, String) -> Unit,
+    onConsumeShareDraft: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val colors = LocalLanColors.current
     val peerId = state.activePeerId
     var inputText by rememberSaveable { mutableStateOf("") }
+
+    // 系统分享的文字填入输入框，由用户确认后发送（需求 14.3）
+    val draft = state.shareDraft
+    LaunchedEffect(draft, peerId) {
+        if (draft != null && draft.peerId == peerId) {
+            inputText = draft.text
+            onConsumeShareDraft()
+        }
+    }
     val expandedKeys = remember { mutableStateMapOf<String, Boolean>() }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->

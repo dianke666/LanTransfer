@@ -83,15 +83,22 @@ public sealed class TextService : IDisposable
 
     // ---- 只在 actor 中访问 ----
 
-    /// <summary>
-    /// 本次运行中已显示过的收到的文字 → 是否已写入 History_Store（C1.12 的“已显示集合”）。写库失败时仍然显示，
-    /// 发送方因收不到 ACK 而重试时不再重复显示（20.8）；已保存的消息此后只回复 TEXT_ACK，即使记录已被删除也不重新保存。
-    /// </summary>
-    private readonly Dictionary<TextKey, bool> _shown = new();
+    // 本次运行中已显示过的收到的文字（C1.12 的“已显示集合”），分为未保存与已保存两部分。写库失败时仍然显示，
+    // 发送方因收不到 ACK 而重试时不再重复显示（20.8）；已保存的消息此后只回复 TEXT_ACK，即使记录已被删除也不重新保存。
+    // 已保存部分只保留最近使用的 ShownSavedLimit 条（S6）：更早的消息重发时由 History_Store 的 UNIQUE 去重（11.8）。
+
+    /// <summary>写库失败、只在内存中显示过的收到的文字（只在 History_Store 写入失败时出现）。</summary>
+    private readonly HashSet<TextKey> _shownUnsaved = [];
+
+    /// <summary>已写入 History_Store 的收到的文字，按最近使用排序。</summary>
+    private readonly RecentKeys _shownSaved = new(DefaultShownSavedLimit);
 
     /// <summary>每个对端一个发送队列，保证同一对端的文字按点击顺序入队。</summary>
-    private readonly Dictionary<DeviceId, Channel<Outgoing>> _outboxes = new();
+    private readonly Dictionary<DeviceId, OutboxEntry> _outboxes = new();
     private TextState _state = new();
+
+    /// <summary>已显示集合中已保存部分的默认上限（S6）。</summary>
+    public const int DefaultShownSavedLimit = 10_000;
 
     public TextService(
         SessionManager sessions,
@@ -134,12 +141,35 @@ public sealed class TextService : IDisposable
 
         /// <summary>Keys 为 null 表示全部。</summary>
         public sealed record Forget(IReadOnlySet<TextKey>? Keys, TaskCompletionSource Done) : Cmd;
+
+        public sealed record ForgetPeer(DeviceId Peer, TaskCompletionSource Done) : Cmd;
     }
 
     /// <summary>待发出的 TEXT 与它的 10 s 截止时刻（单调时钟）。</summary>
     private sealed record Outgoing(Text Msg, long Deadline);
 
+    /// <summary>一个对端的发送队列；Stopped 后（删除会话）队列中剩余的 TEXT 不再发出。</summary>
+    private sealed class OutboxEntry
+    {
+        public Channel<Outgoing> Queue { get; } = Channel.CreateUnbounded<Outgoing>(new UnboundedChannelOptions { SingleReader = true });
+
+        public volatile bool Stopped;
+    }
+
     public IObservable<TextNotice> Notices => _notices;
+
+    /// <summary>已显示集合中已保存部分的上限（测试可调小；只在 actor 空闲时设置）。</summary>
+    internal int ShownSavedLimit
+    {
+        get => _shownSaved.Capacity;
+        set => _shownSaved.Capacity = value;
+    }
+
+    /// <summary>已显示集合的当前大小（测试观测点，只在 actor 空闲时读取）。</summary>
+    internal int ShownCount => _shownSaved.Count + _shownUnsaved.Count;
+
+    /// <summary>内存中的发送状态条目数（测试观测点，只在 actor 空闲时读取）。</summary>
+    internal int OutgoingCount => _state.Outgoing.Count;
 
     public void Dispose() => _cts.Cancel();
 
@@ -192,6 +222,12 @@ public sealed class TextService : IDisposable
 
     /// <summary>清空记录（20.5）：在 IHistoryStore.ClearAll 之后调用，清掉内存中的全部会话条目。已显示集合保留。</summary>
     public Task ForgetAllAsync() => RequestAsync(d => new Cmd.Forget(null, d));
+
+    /// <summary>
+    /// 删除会话（D8）：清掉与 <paramref name="peer"/> 有关的全部内存状态——会话条目、发送状态、已显示集合中的条目与待发送队列，
+    /// 并撤下该对端的文字通知。History_Store 中的记录由调用方另行删除（DeletePeerRecords）。
+    /// </summary>
+    public Task ForgetPeerAsync(DeviceId peer) => RequestAsync(d => new Cmd.ForgetPeer(peer, d));
 
     /// <summary>
     /// 一条文字的完整原文（通知中的“复制”，13.2、21.6）：先取会话中的条目（包括写库失败、只在内存中的消息，20.8），再查 History_Store。
@@ -253,7 +289,17 @@ public sealed class TextService : IDisposable
         {
             await foreach (var s in _copies.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                if (await _clipboard.WriteTextAsync(s, ct).ConfigureAwait(false) is ClipWrite.Failed)
+                ClipWrite r;
+                try
+                {
+                    r = await _clipboard.WriteTextAsync(s, ct).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    r = new ClipWrite.Failed(); // 兜底：剪贴板端口抛出异常时按写入失败处理，不让复制队列停止
+                }
+
+                if (r is ClipWrite.Failed)
                 {
                     _notices.OnNext(new TextNotice.AutoCopyFailed());
                 }
@@ -272,11 +318,41 @@ public sealed class TextService : IDisposable
         {
             await foreach (var cmd in _inbox.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                Handle(cmd);
+                HandleSafely(cmd, ct);
             }
         }
         catch (OperationCanceledException)
         {
+        }
+    }
+
+    /// <summary>逐条处理命令：未预期的异常不让 actor 退出，等待该命令的调用方也会得到结果（S5）。</summary>
+    private void HandleSafely(Cmd cmd, CancellationToken ct)
+    {
+        try
+        {
+            Handle(cmd);
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            // 只有 actor 自己的令牌已取消时 OperationCanceledException 才表示关闭；端口抛出的按这一条命令失败处理（R8）
+            _notices.OnNext(new TextNotice.StoreFailed($"internal error: {e.GetType().Name}"));
+            switch (cmd)
+            {
+                case Cmd.Send s:
+                    // 端口抛出的 OperationCanceledException 包装后再交给调用方：否则调用方会当作自己被取消，不提示失败（R8）
+                    s.Done.TrySetException(e is OperationCanceledException ? new InvalidOperationException("port cancelled", e) : e);
+                    break;
+                case Cmd.Restore rs:
+                    rs.Done.TrySetResult();
+                    break;
+                case Cmd.Forget f:
+                    f.Done.TrySetResult();
+                    break;
+                case Cmd.ForgetPeer fp:
+                    fp.Done.TrySetResult();
+                    break;
+            }
         }
     }
 
@@ -343,6 +419,11 @@ public sealed class TextService : IDisposable
                 ForgetKeys(f.Keys);
                 f.Done.TrySetResult();
                 break;
+
+            case Cmd.ForgetPeer fp:
+                ForgetPeerState(fp.Peer);
+                fp.Done.TrySetResult();
+                break;
         }
     }
 
@@ -359,7 +440,7 @@ public sealed class TextService : IDisposable
         }
 
         var key = new TextKey(peer, m.MessageId);
-        bool? seen = _shown.TryGetValue(key, out var saved) ? saved : null;
+        var seen = ShownState(key);
         if (seen == true)
         {
             // 本次运行中已保存过：只回复 TEXT_ACK（11.8）
@@ -377,7 +458,7 @@ public sealed class TextService : IDisposable
             case StoreResult.Ok or StoreResult.Duplicate:
                 // 4. 已保存后才回复 TEXT_ACK（11.12），然后显示、通知、自动复制；重复消息只回复 ACK
                 session.Send(new TextAck(m.MessageId));
-                _shown[key] = true;
+                MarkSaved(key);
                 if (r is StoreResult.Ok && seen is null)
                 {
                     Show(key, name, body, m.SentAt, at);
@@ -391,19 +472,36 @@ public sealed class TextService : IDisposable
                 {
                     // 写入失败但记录已存在（此前已保存）：按重复消息处理（11.8）
                     session.Send(new TextAck(m.MessageId));
-                    _shown[key] = true;
+                    MarkSaved(key);
                     return;
                 }
 
                 // 写入失败：不回复 ACK，但仍然显示；发送方重试时由已显示集合挡住重复显示（20.8）
                 if (seen is null)
                 {
-                    _shown[key] = false;
+                    _shownUnsaved.Add(key);
                     Show(key, name, body, m.SentAt, at);
                 }
 
                 break;
         }
+    }
+
+    /// <summary>已显示集合中的状态：true 已保存，false 只显示、未保存，null 本次运行中未显示过（或已移出最近记录）。读取会刷新最近使用顺序。</summary>
+    private bool? ShownState(TextKey key)
+    {
+        if (_shownSaved.Touch(key))
+        {
+            return true;
+        }
+
+        return _shownUnsaved.Contains(key) ? false : null;
+    }
+
+    private void MarkSaved(TextKey key)
+    {
+        _shownUnsaved.Remove(key);
+        _shownSaved.Add(key);
     }
 
     /// <summary>显示一条新收到的文字；处于 Background_State 时发通知（21.6），开启“自动复制”时排队写剪贴板（13.8）。</summary>
@@ -492,10 +590,64 @@ public sealed class TextService : IDisposable
         }
     }
 
+    /// <summary>删除会话（D8）：该对端的会话条目、发送状态、已显示集合中的条目与待发送队列，并撤下它的文字通知。</summary>
+    private void ForgetPeerState(DeviceId peer)
+    {
+        ObservableState<ValueList<TextItem>>? conversation;
+        lock (_conversationsGate)
+        {
+            conversation = _conversations.GetValueOrDefault(peer);
+        }
+
+        var notified = new HashSet<MessageId>();
+        if (conversation is not null)
+        {
+            notified.UnionWith(conversation.Value.Where(i => i.Direction == Direction.Receive).Select(i => i.Key.MessageId));
+        }
+
+        var savedKeys = _shownSaved.Keys.Where(k => k.Peer == peer).ToList();
+        foreach (var k in savedKeys)
+        {
+            _shownSaved.Remove(k);
+        }
+
+        var unsavedKeys = _shownUnsaved.Where(k => k.Peer == peer).ToList();
+        _shownUnsaved.ExceptWith(unsavedKeys);
+        notified.UnionWith(savedKeys.Concat(unsavedKeys).Select(k => k.MessageId));
+        foreach (var id in notified)
+        {
+            _notifier.Cancel(new NotifyKey.Text(peer, id));
+        }
+
+        Step(new TextEvent.Forget(new ValueSet<TextKey>(_state.Outgoing.Keys.Where(k => k.Peer == peer))));
+        if (conversation is not null)
+        {
+            conversation.Value = ValueList<TextItem>.Empty;
+        }
+
+        // 丢弃尚未发出的 TEXT；发送任务随之结束
+        if (_outboxes.Remove(peer, out var outbox))
+        {
+            outbox.Stopped = true;
+            outbox.Queue.Writer.TryComplete();
+        }
+    }
+
     private void Step(TextEvent e)
     {
         var s = TextReducer.Reduce(_state, e);
         _state = s.State;
+
+        // Delivered 是终态（M3.1）：不再在内存中保留它的正文与状态（S6）。迟到的 TEXT_ACK / TEXT_CORRUPT 与重试
+        // 对不在表中的消息不起作用，与留在表中时相同
+        var delivered = e is TextEvent.Restored
+            ? _state.Outgoing.Values.Where(o => o.Status == TextStatus.Delivered).Select(o => o.Key).ToList()
+            : s.Effects.OfType<TextEffect.SaveStatus>().Where(f => f.Status == TextStatus.Delivered).Select(f => f.Key).ToList();
+        if (delivered.Count > 0)
+        {
+            _state = TextReducer.Reduce(_state, new TextEvent.Forget(new ValueSet<TextKey>(delivered))).State;
+        }
+
         foreach (var f in s.Effects)
         {
             Execute(f);
@@ -552,15 +704,15 @@ public sealed class TextService : IDisposable
 
     private Channel<Outgoing> Outbox(DeviceId peer)
     {
-        if (_outboxes.TryGetValue(peer, out var ch))
+        if (_outboxes.TryGetValue(peer, out var existing))
         {
-            return ch;
+            return existing.Queue;
         }
 
-        ch = Channel.CreateUnbounded<Outgoing>(new UnboundedChannelOptions { SingleReader = true });
-        _outboxes[peer] = ch;
+        var entry = new OutboxEntry();
+        _outboxes[peer] = entry;
         var ct = _cts.Token;
-        var reader = ch.Reader;
+        var reader = entry.Queue.Reader;
         _ = Task.Run(
             async () =>
             {
@@ -568,7 +720,20 @@ public sealed class TextService : IDisposable
                 {
                     await foreach (var o in reader.ReadAllAsync(ct).ConfigureAwait(false))
                     {
-                        await TransmitAsync(peer, o).ConfigureAwait(false);
+                        if (entry.Stopped)
+                        {
+                            break;
+                        }
+
+                        try
+                        {
+                            await TransmitAsync(peer, o).ConfigureAwait(false);
+                        }
+                        catch (Exception e) when (e is not OperationCanceledException)
+                        {
+                            // 兜底：这一条在 10 s 到期时标为“发送失败”，队列继续处理后面的消息（S5）
+                            _notices.OnNext(new TextNotice.StoreFailed($"internal error: {e.GetType().Name}"));
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -576,7 +741,7 @@ public sealed class TextService : IDisposable
                 }
             },
             CancellationToken.None);
-        return ch;
+        return entry.Queue;
     }
 
     private async Task TransmitAsync(DeviceId peer, Outgoing o)
@@ -613,6 +778,69 @@ public sealed class TextService : IDisposable
     /// <summary>记录中的对方名称快照（20.1）：可信设备名称，其次是当前 Session 中的名称。</summary>
     private string PeerName(DeviceId peer) =>
         _trust.Get(peer)?.DisplayName ?? (_sessions.Sessions.Value.TryGetValue(peer, out var info) ? info.Peer.DisplayName : string.Empty);
+}
+
+/// <summary>按最近使用排序、超过容量时淘汰最久未用者的键集合（TextService 的已显示集合用，只在 actor 中访问）。</summary>
+internal sealed class RecentKeys(int capacity)
+{
+    private readonly Dictionary<TextKey, LinkedListNode<TextKey>> _index = new();
+    private readonly LinkedList<TextKey> _order = new();
+    private int _capacity = capacity;
+
+    public int Capacity
+    {
+        get => _capacity;
+        set
+        {
+            _capacity = value;
+            Trim();
+        }
+    }
+
+    public int Count => _index.Count;
+
+    public IEnumerable<TextKey> Keys => _order;
+
+    /// <summary>键存在时移到最近使用的位置并返回 true。</summary>
+    public bool Touch(TextKey key)
+    {
+        if (!_index.TryGetValue(key, out var node))
+        {
+            return false;
+        }
+
+        _order.Remove(node);
+        _order.AddLast(node);
+        return true;
+    }
+
+    public void Add(TextKey key)
+    {
+        if (Touch(key))
+        {
+            return;
+        }
+
+        _index[key] = _order.AddLast(key);
+        Trim();
+    }
+
+    public void Remove(TextKey key)
+    {
+        if (_index.Remove(key, out var node))
+        {
+            _order.Remove(node);
+        }
+    }
+
+    private void Trim()
+    {
+        while (_index.Count > _capacity && _order.First is { } oldest)
+        {
+            _order.RemoveFirst();
+            _index.Remove(oldest.Value);
+        }
+    }
 }
 
 /// <summary>引擎内部的时钟小工具。</summary>

@@ -4,9 +4,11 @@ import android.app.Application
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.lantransfer.app.LanTransferApp
 import com.lantransfer.app.platform.ThemeMode
+import com.lantransfer.app.ui.screens.Routes
 import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.app.ui.text.UiTextMapper
 import com.lantransfer.domain.DirRef
@@ -21,6 +23,7 @@ import com.lantransfer.domain.SizeFormatter
 import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.StoredFileRef
 import com.lantransfer.domain.TaskState
+import com.lantransfer.domain.TextKey
 import com.lantransfer.domain.TextRules
 import com.lantransfer.domain.TrustedDevice
 import com.lantransfer.engine.DiscoveryStatus
@@ -46,11 +49,16 @@ import com.lantransfer.engine.ports.LocateResult
 import com.lantransfer.engine.ports.RecordId
 import com.lantransfer.engine.ports.StoreResult
 import com.lantransfer.engine.ports.WriteResult
+import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.TransferId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,10 +66,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 data class DeviceUiItem(
     val deviceId: DeviceId,
@@ -72,6 +84,9 @@ data class DeviceUiItem(
     val isConnected: Boolean,
     val isOnline: Boolean,
 )
+
+/** 通过系统分享传入、待填入会话输入框的文字（需求 14.3：只填入，不自动发送）。 */
+data class ShareDraft(val peerId: DeviceId, val text: String)
 
 data class PendingFileUi(
     val ref: SourceRef,
@@ -85,6 +100,7 @@ data class HistoryUiItem(
     val isText: Boolean,
     val seq: Long,
     val textRecordId: RecordId?,
+    val textKey: TextKey?,
     val transferId: TransferId?,
     val fileIndex: Int,
     val timeText: String,
@@ -117,6 +133,8 @@ sealed interface AppAlert {
     data class ConfirmClearHistory(val unfinishedCount: Int) : AppAlert
 
     data class ConfirmUnpair(val device: TrustedDevice) : AppAlert
+
+    data class ConfirmDeleteConversation(val peerId: DeviceId, val peerName: String) : AppAlert
 
     data class LocateFallback(val result: LocateResult, val file: StoredFileRef?, val dir: DirRef?, val pathHint: String) : AppAlert
 
@@ -154,10 +172,14 @@ data class MainUiState(
     val activeMessages: List<TextItem> = emptyList(),
     val activeTasks: List<TransferTaskView> = emptyList(),
     val pendingFiles: List<PendingFileUi> = emptyList(),
+    val shareDraft: ShareDraft? = null,
     val activeAlert: AppAlert? = null,
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel(
+    application: Application,
+    private val savedState: SavedStateHandle,
+) : AndroidViewModel(application) {
     val app: LanTransferApp = application as LanTransferApp
     private val ctx get() = app.applicationContext
 
@@ -175,17 +197,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
-    private val _openConversationEvents = MutableSharedFlow<DeviceId>(extraBufferCapacity = 8)
-    val openConversationEvents: SharedFlow<DeviceId> = _openConversationEvents.asSharedFlow()
+    // 导航事件用 Channel：界面尚未开始收集时（例如 onCreate 中处理通知 Intent）事件也不会丢失（A13）
+    private val _openConversationEvents = Channel<DeviceId>(Channel.BUFFERED)
+    val openConversationEvents: Flow<DeviceId> = _openConversationEvents.receiveAsFlow()
+
+    private val _tabEvents = Channel<String>(Channel.BUFFERED)
+
+    /** 切换到底部导航的某个标签页（取值为 Routes.HISTORY 等）。 */
+    val tabEvents: Flow<String> = _tabEvents.receiveAsFlow()
+
+    private val _storagePermissionRequests = Channel<Unit>(Channel.CONFLATED)
+
+    /** 需要请求 WRITE_EXTERNAL_STORAGE（API 26–28 接收到默认下载目录，A2）。 */
+    val storagePermissionRequests: Flow<Unit> = _storagePermissionRequests.receiveAsFlow()
+
+    /** 等待存储权限结果后再接受的文件请求。 */
+    @Volatile
+    private var acceptAfterPermission: TransferId? = null
 
     private var activeMessagesJob: Job? = null
     private var allHistoryCache: List<HistoryUiItem> = emptyList()
 
+    /** 传输记录重新读取请求：合并为至多一次排队，按顺序执行（A7）。 */
+    private val historyReloads = Channel<Unit>(Channel.CONFLATED)
+
+    /** 当前会话对端的已保存任务重新读取请求（D6：引擎移出任务后防抖重读）。 */
+    private val storedTaskReloads = Channel<DeviceId>(Channel.CONFLATED)
+    private val storedTasksGeneration = AtomicInteger(0)
+
+    /** 上一次任务快照中当前会话对端的任务 ID（只在主线程的任务收集协程中读写）。 */
+    private var lastLivePeer: DeviceId? = null
+    private var lastLiveIds: Set<TransferId> = emptySet()
+
+    /** 当前会话对端在 TaskStore 中的任务（含上次运行已结束的），与引擎内存中的任务合并后显示。 */
+    private class StoredTasks(val peer: DeviceId, val views: List<TransferTaskView>)
+
+    @Volatile
+    private var storedTasks: StoredTasks? = null
+
     init {
         app.ensureNetworkingStarted()
+        viewModelScope.launch {
+            historyReloads.receiveAsFlow().collect { loadHistory() }
+        }
+        viewModelScope.launch {
+            for (peer in storedTaskReloads) {
+                delay(STORED_RELOAD_DEBOUNCE_MS) // 期间的重复请求被合并
+                loadStoredTasks(peer)
+            }
+        }
         observeBaseStreams()
         observeEngineServices()
         reloadHistory()
+        // 进程被回收后恢复：导航栈仍停在会话页，重新打开上次的会话（A14）
+        savedState.get<String>(KEY_ACTIVE_PEER)?.let { hex ->
+            runCatching { DeviceId(Bytes16.ofHex(hex)) }.getOrNull()?.let { openConversation(it, navigate = false) }
+        }
+        viewModelScope.launch {
+            app.settingsStore.awaitLoaded()
+            if (app.receiveStorage.needsLegacyWritePermission(app.settingsStore.current().receiveDirectory)) {
+                _storagePermissionRequests.trySend(Unit)
+            }
+        }
     }
 
     fun showToast(msg: String) {
@@ -232,54 +305,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openConversation(peerId: DeviceId) {
-        val trusted = app.trustStore.get(peerId)
+    /**
+     * 打开与 [peerId] 的会话。可信设备信息从 Room 读取，在 IO 线程完成后补全（A5）；
+     * 服务尚未就绪时（冷启动、进程恢复）在服务就绪后再订阅会话消息。
+     */
+    fun openConversation(peerId: DeviceId, navigate: Boolean = true) {
         val disc = app.services?.discovery?.devices?.value?.firstOrNull { it.deviceId == peerId }
-        val resolvedName = trusted?.displayName ?: disc?.announcement?.displayName ?: peerId.value.toHex().take(8)
-        val resolvedType = trusted?.deviceType ?: disc?.announcement?.deviceType ?: DeviceType.ANDROID
-        val resolvedAddr = disc?.let { "${it.ip}:${it.announcement.port}" }
-            ?: trusted?.lastAddress?.let { ip -> trusted.lastPort?.let { "$ip:$it" } ?: ip.toString() }
-            ?: ""
+        val discAddr = disc?.let { "${it.ip}:${it.announcement.port}" }
         val connected = app.services?.sessions?.sessions?.value?.containsKey(peerId) == true
+        savedState[KEY_ACTIVE_PEER] = peerId.value.toHex()
 
         _state.update {
+            val same = it.activePeerId == peerId
             it.copy(
                 activePeerId = peerId,
-                activePeerName = resolvedName,
-                activePeerType = resolvedType,
-                activePeerAddress = resolvedAddr,
+                activePeerName = disc?.announcement?.displayName ?: it.activePeerName.takeIf { same } ?: peerId.value.toHex().take(8),
+                activePeerType = disc?.announcement?.deviceType ?: it.activePeerType.takeIf { same } ?: DeviceType.ANDROID,
+                activePeerAddress = discAddr ?: it.activePeerAddress.takeIf { same } ?: "",
                 activePeerConnected = connected,
-                activeTasks = app.services?.files?.tasks?.value?.filter { t -> t.task.peer == peerId }.orEmpty(),
+                activeMessages = if (same) it.activeMessages else emptyList(),
+                activeTasks = peerTasks(peerId, app.services?.files?.tasks?.value.orEmpty()),
             )
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            val trusted = app.trustStore.get(peerId) ?: return@launch
+            val trustedAddr = trusted.lastAddress?.let { ip -> trusted.lastPort?.let { "$ip:$it" } ?: ip.toString() }
+            _state.update { st ->
+                if (st.activePeerId != peerId) {
+                    st
+                } else {
+                    st.copy(
+                        activePeerName = trusted.displayName,
+                        activePeerType = trusted.deviceType,
+                        activePeerAddress = discAddr ?: trustedAddr ?: st.activePeerAddress,
+                    )
+                }
+            }
+        }
         refreshPendingFiles(peerId)
+        requestStoredTasks(peerId)
 
         activeMessagesJob?.cancel()
-        val textFlow = app.services?.text?.conversation(peerId)
-        if (textFlow != null) {
-            activeMessagesJob = viewModelScope.launch {
-                textFlow.collectLatest { items ->
+        activeMessagesJob = viewModelScope.launch {
+            app.engineHost.services.collectLatest { svc ->
+                if (svc == null) {
+                    _state.update { st -> if (st.activePeerId == peerId) st.copy(activeMessages = emptyList()) else st }
+                    return@collectLatest
+                }
+                svc.text.conversation(peerId).collect { items ->
                     _state.update { st ->
                         if (st.activePeerId == peerId) st.copy(activeMessages = items) else st
                     }
                 }
             }
-        } else {
-            _state.update { it.copy(activeMessages = emptyList()) }
         }
-        _openConversationEvents.tryEmit(peerId)
+        if (navigate) _openConversationEvents.trySend(peerId)
+    }
+
+    /** 系统分享的文字填入 [peerId] 会话的输入框（不发送，需求 14.3、A4）。 */
+    fun setShareDraft(peerId: DeviceId, text: String) {
+        _state.update { it.copy(shareDraft = ShareDraft(peerId, text)) }
+    }
+
+    fun consumeShareDraft() {
+        _state.update { it.copy(shareDraft = null) }
+    }
+
+    /** 通知栏“查看记录”等入口：切换到传输记录页。 */
+    fun openHistoryTab() {
+        reloadHistory()
+        _tabEvents.trySend(Routes.HISTORY)
     }
 
     fun sendText(peerId: DeviceId, text: String, onCleared: () -> Unit) {
         val svc = app.services ?: return
         viewModelScope.launch {
-            when (svc.text.send(peerId, text)) {
+            when (guarded { svc.text.send(peerId, text) }) {
                 is SendCheck.Sent -> onCleared()
-                SendCheck.Empty -> Unit
+                SendCheck.Empty, null -> Unit
                 SendCheck.HasUnpairedSurrogate -> _state.update { it.copy(activeAlert = AppAlert.ReplaceSurrogate(peerId, text)) }
                 is SendCheck.TooLong -> _state.update { it.copy(activeAlert = AppAlert.SendTextAsFile(peerId, text)) }
             }
         }
+    }
+
+    /**
+     * 执行一次引擎调用；遇到意外异常（取消除外）时不让应用崩溃，提示通用错误并返回 null。
+     * 引擎的服务协程处理命令出错时会把异常抛给调用方，而不是让调用方一直等待。
+     */
+    private suspend fun <T> guarded(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        showToast(UiText.toastSendUnexpectedError(ctx))
+        null
     }
 
     fun confirmReplaceSurrogateAndSend(peerId: DeviceId, text: String) {
@@ -292,15 +412,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dismissAlert()
         val svc = app.services ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            when (val wr = svc.text.writeTextFile(text)) {
+            when (val wr = guarded { svc.text.writeTextFile(text) }) {
                 is WriteResult.Ok -> {
-                    when (val sr = svc.files.send(peerId, listOf(wr.value))) {
+                    when (val sr = guarded { svc.files.send(peerId, listOf(wr.value)) }) {
                         is SendOfferResult.ConnectFailed -> handleOpenFailure(sr.failure, peerId, forSendFile = true)
                         is SendOfferResult.Unreadable -> showToast(UiText.errorFileSizeUnknown(ctx))
                         else -> Unit
                     }
                 }
                 is WriteResult.Failed -> showToast(wr.detail)
+                null -> Unit
             }
         }
     }
@@ -345,19 +466,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addPickedUris(peerId: DeviceId, uris: List<Uri>) {
         if (uris.isEmpty()) return
-        val current = app.getPendingFiles(peerId)
-        val picked = uris.map { uri ->
-            val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
-            PickedItem(SourceRef(uri.toString()), isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR)
+        viewModelScope.launch(Dispatchers.IO) {
+            val picked = uris.map { uri ->
+                val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+                PickedItem(SourceRef(uri.toString()), isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR)
+            }
+            val res = PendingListRules.add(app.getPendingFiles(peerId), picked)
+            if (res.foldersSkipped) showToast(UiText.errorFoldersNotSupported(ctx))
+            if (res.tooMany) {
+                showToast(UiText.errorTooManyFiles(ctx))
+                return@launch
+            }
+            app.setPendingFiles(peerId, res.list)
+            // 文件选择器返回的文档持久化读权限，离开应用后仍可发送和续传（A8）
+            app.persistSourceGrants(uris)
+            refreshPendingFiles(peerId)
         }
-        val res = PendingListRules.add(current, picked)
-        if (res.foldersSkipped) showToast(UiText.errorFoldersNotSupported(ctx))
-        if (res.tooMany) {
-            showToast(UiText.errorTooManyFiles(ctx))
-            return
-        }
-        app.setPendingFiles(peerId, res.list)
-        refreshPendingFiles(peerId)
     }
 
     fun removePendingFile(peerId: DeviceId, ref: SourceRef) {
@@ -376,7 +500,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val svc = app.services ?: return
         if (files.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            when (val res = svc.files.send(peerId, files)) {
+            when (val res = guarded { svc.files.send(peerId, files) }) {
                 is SendOfferResult.Sent -> {
                     app.setPendingFiles(peerId, emptyList())
                     refreshPendingFiles(peerId)
@@ -384,13 +508,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SendOfferResult.Unreadable -> showToast(UiText.errorFileSizeUnknown(ctx))
                 SendOfferResult.TooMany -> showToast(UiText.errorTooManyFiles(ctx))
                 is SendOfferResult.ConnectFailed -> handleOpenFailure(res.failure, peerId, forSendFile = true)
-                SendOfferResult.Empty -> Unit
+                SendOfferResult.Empty, null -> Unit
             }
         }
     }
 
     fun acceptOffer(id: TransferId) {
+        if (app.receiveStorage.needsLegacyWritePermission(app.settingsStore.current().receiveDirectory)) {
+            acceptAfterPermission = id
+            _storagePermissionRequests.trySend(Unit)
+            return
+        }
         app.services?.files?.accept(id)
+    }
+
+    /** 存储权限请求的结果（A2）：同意后接受排队的文件请求；拒绝时提示接收目录不可用。 */
+    fun onStoragePermissionResult(granted: Boolean) {
+        val pending = acceptAfterPermission
+        acceptAfterPermission = null
+        if (granted) {
+            pending?.let { app.services?.files?.accept(it) }
+        } else {
+            showToast(UiText.errorReceiveDirInaccessible(ctx))
+        }
     }
 
     fun rejectOffer(id: TransferId) {
@@ -404,7 +544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeTransfer(id: TransferId, peerId: DeviceId) {
         val svc = app.services ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            when (val r = svc.files.resume(id)) {
+            when (val r = guarded { svc.files.resume(id) }) {
                 is ResumeResult.ConnectFailed -> handleOpenFailure(r.failure, peerId, forResume = true)
                 else -> Unit
             }
@@ -491,8 +631,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        app.settingsStore.setTheme(mode)
         _state.update { it.copy(themeMode = mode) }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (app.settingsStore.setTheme(mode) is StoreResult.Failed) {
+                _state.update { it.copy(themeMode = app.settingsStore.theme.value) }
+                showToast(UiText.toastSettingsSaveFailed(ctx))
+            }
+        }
     }
 
     fun toggleQuickTheme() {
@@ -501,51 +646,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAutoCopy(on: Boolean) {
-        app.settingsStore.update { it.copy(autoCopy = on) }
+        updateSettings { it.copy(autoCopy = on) }
     }
 
     fun setBackgroundReceive(on: Boolean) {
-        app.settingsStore.update { it.copy(backgroundReceive = on) }
+        updateSettings { it.copy(backgroundReceive = on) }
         if (on && !app.settingsStore.backgroundGuideShown.value) {
             app.settingsStore.markBackgroundGuideShown()
             showBackgroundGuide()
         }
     }
 
+    /** 在 IO 线程写入设置（DataStore 写入会阻塞调用线程，A16）；失败时提示。 */
+    private fun updateSettings(transform: (com.lantransfer.domain.Settings) -> com.lantransfer.domain.Settings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (app.settingsStore.update(transform) is StoreResult.Failed) {
+                showToast(UiText.toastSettingsSaveFailed(ctx))
+            }
+        }
+    }
+
+    /** 校验名称并在后台保存；返回校验错误（同步），保存结果通过提示告知。 */
     fun saveDeviceName(input: String): String? = when (val check = DisplayNameRules.validateUserInput(input)) {
         is NameCheck.Ok -> {
-            app.identityStore.setDisplayName(check.cleaned)
-            _state.update { it.copy(localDeviceName = check.cleaned) }
-            showToast(if (check.removedAny) UiText.toastNameCharsRemoved(ctx) else UiText.toastNameSaved(ctx))
+            viewModelScope.launch(Dispatchers.IO) {
+                if (app.identityStore.setDisplayName(check.cleaned) is StoreResult.Ok) {
+                    _state.update { it.copy(localDeviceName = check.cleaned) }
+                    showToast(if (check.removedAny) UiText.toastNameCharsRemoved(ctx) else UiText.toastNameSaved(ctx))
+                } else {
+                    showToast(UiText.toastSettingsSaveFailed(ctx))
+                }
+            }
             null
         }
         else -> UiText.errorNameInvalid(ctx)
     }
 
-    fun setReceiveTreeUri(uri: Uri): String? {
-        val candidate = DirRef.Tree(uri.toString())
-        if (!app.receiveStorage.isWritable(candidate)) {
-            return UiText.errorDirNotWritable(ctx)
+    /**
+     * 选择 SAF 目录作为接收目录：持久化读写授权并探写（跨进程调用，在 IO 线程执行，A16），
+     * [onResult] 在主线程收到错误文字（成功时为 null）。
+     */
+    fun setReceiveTreeUri(uri: Uri, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                runCatching {
+                    val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    ctx.contentResolver.takePersistableUriPermission(uri, flags)
+                }
+                val candidate = DirRef.Tree(uri.toString())
+                when {
+                    !app.receiveStorage.isWritable(candidate) -> UiText.errorDirNotWritable(ctx)
+                    app.settingsStore.update { it.copy(receiveDirectory = candidate) } is StoreResult.Failed -> UiText.toastSettingsSaveFailed(ctx)
+                    else -> {
+                        _state.update { it.copy(receiveDirDisplay = app.receiveStorage.formatDirDisplay(candidate)) }
+                        null
+                    }
+                }
+            }
+            onResult(error)
         }
-        app.settingsStore.update { it.copy(receiveDirectory = candidate) }
-        _state.update { it.copy(receiveDirDisplay = app.receiveStorage.formatDirDisplay(candidate)) }
-        return null
     }
 
+    // 打开文件/目录前要跨进程检查文件是否存在（openAssetFileDescriptor），放到 IO 线程（A16）
     fun openReceiveDirectory() {
         val dir = app.settingsStore.current().receiveDirectory
-        val res = app.fileLocator.openDirectory(dir)
-        handleLocateResult(res, null, dir, app.receiveStorage.formatDirDisplay(dir))
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fileLocator.openDirectory(dir)
+            handleLocateResult(res, null, dir, app.receiveStorage.formatDirDisplay(dir))
+        }
     }
 
     fun openStoredFile(file: StoredFileRef, mime: String, pathHint: String) {
-        val res = app.fileLocator.openFile(file, mime)
-        handleLocateResult(res, file, null, pathHint)
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fileLocator.openFile(file, mime)
+            handleLocateResult(res, file, null, pathHint)
+        }
     }
 
     fun revealStoredFile(file: StoredFileRef, pathHint: String) {
-        val res = app.fileLocator.revealInFolder(file)
-        handleLocateResult(res, file, null, pathHint)
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fileLocator.revealInFolder(file)
+            handleLocateResult(res, file, null, pathHint)
+        }
     }
 
     fun setAutoAccept(peerId: DeviceId, on: Boolean) {
@@ -562,7 +744,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dismissAlert()
         viewModelScope.launch(Dispatchers.IO) {
             val svc = app.services
-            if (svc != null) svc.pairing.unpair(device.deviceId) else app.trustStore.delete(device.deviceId)
+            val r = if (svc != null) guarded { svc.pairing.unpair(device.deviceId) } else app.trustStore.delete(device.deviceId)
+            // 信任记录未能删除（写库失败）：显示存储失败横幅（R3）；guarded 已对异常提示
+            if (r is StoreResult.Failed) _state.update { it.copy(historyStoreFailed = true) }
         }
     }
 
@@ -576,8 +760,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyHistoryFilter()
     }
 
+    /** 请求重新读取传输记录；连续的请求合并，同一时间至多一次读取（A7）。 */
     fun reloadHistory() {
-        viewModelScope.launch(Dispatchers.IO) {
+        historyReloads.trySend(Unit)
+    }
+
+    private suspend fun loadHistory() {
+        withContext(Dispatchers.IO) {
             val liveStates = app.services?.files?.tasks?.value?.associate { it.id to it.task.state }.orEmpty()
             when (val res = app.historyStore.list()) {
                 is ListResult.Failed -> _state.update { it.copy(historyStoreFailed = true) }
@@ -591,6 +780,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     isText = true,
                                     seq = r.seq,
                                     textRecordId = RecordId(r.seq),
+                                    textKey = TextKey(r.peer, r.messageId),
                                     transferId = null,
                                     fileIndex = 0,
                                     timeText = UiTextMapper.formatRecordTime(r.recordedAt),
@@ -615,6 +805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     isText = false,
                                     seq = f.seq,
                                     textRecordId = null,
+                                    textKey = null,
                                     transferId = f.transferId,
                                     fileIndex = f.index,
                                     timeText = UiTextMapper.formatRecordTime(fr.recordedAt),
@@ -647,6 +838,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (app.historyStore.delete(rid) is StoreResult.Failed) {
                     _state.update { it.copy(historyStoreFailed = true) }
                 }
+                // 20.4：会话中不再显示已删除的消息
+                item.textKey?.let { key -> app.services?.text?.let { t -> guarded { t.forget(setOf(key)) } } }
                 reloadHistory()
             }
             return
@@ -683,6 +876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { it.copy(historyStoreFailed = true) }
             }
             reloadHistory()
+            reloadActiveStoredTasks()
         }
     }
 
@@ -693,11 +887,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmClearHistory() {
         dismissAlert()
         viewModelScope.launch(Dispatchers.IO) {
-            app.services?.files?.abandonAll()
+            app.services?.files?.let { f -> guarded { f.abandonAll() } }
             if (app.historyStore.clearAll() is StoreResult.Failed) {
                 _state.update { it.copy(historyStoreFailed = true) }
             }
+            // 20.5：清空记录后会话中也不再显示这些文字
+            app.services?.text?.let { t -> guarded { t.forgetAll() } }
             reloadHistory()
+            reloadActiveStoredTasks()
+        }
+    }
+
+    fun requestDeleteConversation(item: DeviceUiItem) {
+        if (!item.isTrusted) return
+        _state.update { it.copy(activeAlert = AppAlert.ConfirmDeleteConversation(item.deviceId, item.displayName)) }
+    }
+
+    /**
+     * 删除会话：解除配对（取消进行中的传输并关闭 Session），把该对端的任务移出引擎，删除与其的全部文字和文件记录，
+     * 并清空待发送列表。已接收的文件保留在磁盘上。
+     */
+    fun confirmDeleteConversation(peerId: DeviceId) {
+        dismissAlert()
+        viewModelScope.launch(Dispatchers.IO) {
+            val svc = app.services
+            // 顺序见 D8：解除配对 -> 移出引擎任务 -> 清除文字状态 -> 删除记录 -> 清空待发送列表与安全警告去抖
+            var stepFailed = false
+            if (svc != null) {
+                // 解除配对或移出引擎任务失败时不再继续：信任或任务可能仍在，引擎之后还会把任务写回存储。
+                // guarded 已提示错误，用户可以重试
+                val unpaired = guarded { svc.pairing.unpair(peerId) } ?: return@launch
+                // 信任记录未能删除（写库失败）时对方仍可自动重连：显示存储失败横幅，不删除记录，不提示“已删除”（R3）
+                if (unpaired is StoreResult.Failed) {
+                    _state.update { it.copy(historyStoreFailed = true) }
+                    return@launch
+                }
+                if (guarded { svc.files.forgetPeer(peerId) } == null) return@launch
+                if (guarded { svc.text.forgetPeer(peerId) } == null) stepFailed = true
+            } else if (app.trustStore.delete(peerId) is StoreResult.Failed) {
+                _state.update { it.copy(historyStoreFailed = true) }
+                return@launch
+            }
+            val failed = app.historyStore.deletePeerRecords(peerId) is StoreResult.Failed
+            app.setPendingFiles(peerId, emptyList())
+            app.clearSecurityWarnings(peerId)
+            storedTasksGeneration.incrementAndGet() // 作废进行中的读取
+            if (storedTasks?.peer == peerId) storedTasks = null
+            _state.update { st ->
+                val base = if (failed) st.copy(historyStoreFailed = true) else st
+                if (st.activePeerId == peerId) {
+                    base.copy(activeMessages = emptyList(), activeTasks = emptyList(), pendingFiles = emptyList())
+                } else {
+                    base
+                }
+            }
+            reloadHistory()
+            if (!failed && !stepFailed) showToast(UiText.toastConversationDeleted(ctx))
         }
     }
 
@@ -739,6 +984,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             else -> showToast(UiTextMapper.openFailureMessage(ctx, failure, forSendFile, forResume))
         }
+    }
+
+    /** 引擎内存中与 [peer] 的任务，加上 TaskStore 中引擎已不再持有的任务，按记录时间排序。 */
+    private fun peerTasks(peer: DeviceId, live: List<TransferTaskView>): List<TransferTaskView> {
+        val mine = live.filter { it.task.peer == peer }
+        val stored = storedTasks?.takeIf { it.peer == peer }?.views.orEmpty()
+        if (stored.isEmpty()) return mine
+        val liveIds = mine.mapTo(HashSet()) { it.id }
+        return (stored.filter { it.id !in liveIds } + mine).sortedBy { it.task.recordedAt.utcMs }
+    }
+
+    /** 立即在后台读取 [peer] 的已保存任务。 */
+    private fun requestStoredTasks(peer: DeviceId) {
+        viewModelScope.launch { loadStoredTasks(peer) }
+    }
+
+    private suspend fun loadStoredTasks(peer: DeviceId) {
+        val gen = storedTasksGeneration.incrementAndGet()
+        val views = withContext(Dispatchers.IO) {
+            app.taskStore.recentForPeer(peer, STORED_TASKS_LIMIT).map { TransferTaskView.settled(it) }
+        }
+        // 快速切换会话或连续重读时，较早发起的读取可能后完成：只保留最后一次、且仍是当前会话对端的结果
+        if (gen != storedTasksGeneration.get() || _state.value.activePeerId != peer) return
+        storedTasks = StoredTasks(peer, views)
+        val live = app.services?.files?.tasks?.value.orEmpty()
+        _state.update { st -> if (st.activePeerId == peer) st.copy(activeTasks = peerTasks(peer, live)) else st }
+    }
+
+    private fun reloadActiveStoredTasks() {
+        _state.value.activePeerId?.let { requestStoredTasks(it) }
+    }
+
+    /**
+     * D6：引擎会移出已结束的任务，会话中原来显示的任务从实时列表中消失时，防抖后从 TaskStore 重新读取，
+     * 已完成的卡片不会消失。只在主线程的任务收集协程中调用。
+     */
+    private fun trackLiveTasks(tasks: List<TransferTaskView>) {
+        val peer = _state.value.activePeerId
+        val ids = if (peer == null) emptySet() else tasks.filter { it.task.peer == peer }.mapTo(HashSet()) { it.id }
+        if (peer != null && peer == lastLivePeer && !ids.containsAll(lastLiveIds)) {
+            storedTaskReloads.trySend(peer)
+        }
+        lastLivePeer = peer
+        lastLiveIds = ids
     }
 
     private fun refreshPendingFiles(peerId: DeviceId) {
@@ -907,7 +1196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 launch {
                     svc.pairing.notices.collect { n ->
                         if (n is PairingNotice.Finished) {
-                            val name = app.trustStore.get(n.done.peer)?.displayName
+                            val name = withContext(Dispatchers.IO) { app.trustStore.get(n.done.peer)?.displayName }
                                 ?: svc.discovery.devices.value.firstOrNull { it.deviceId == n.done.peer }?.announcement?.displayName
                             showToast(UiTextMapper.pairingResultMessage(ctx, n.done.result, name, n.failure))
                         }
@@ -931,11 +1220,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     svc.files.tasks.collectLatest { tasks ->
                         val offers = tasks.filter { it.task.direction == Direction.RECEIVE && it.task.state == TaskState.AWAITING_USER }
                         _state.update { st ->
-                            val peerTasks = st.activePeerId?.let { pid -> tasks.filter { it.task.peer == pid } }.orEmpty()
-                            st.copy(incomingOffers = offers, activeTasks = peerTasks)
+                            val active = st.activePeerId?.let { pid -> peerTasks(pid, tasks) }.orEmpty()
+                            st.copy(incomingOffers = offers, activeTasks = active)
                         }
-                        reloadHistory()
+                        trackLiveTasks(tasks)
                     }
+                }
+                launch {
+                    // 只在任务集合或任务/文件状态变化时重读传输记录，进度刷新（每 250 ms）不触发（A7）
+                    svc.files.tasks
+                        .map { tasks -> tasks.map { t -> Triple(t.id, t.task.state, t.task.files.map { it.state }) } }
+                        .distinctUntilChanged()
+                        .collect { reloadHistory() }
                 }
                 launch {
                     svc.files.notices.collect { n ->
@@ -947,5 +1243,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private companion object {
+        /** 会话界面最多显示的历史文件任务数（每个对端）。 */
+        const val STORED_TASKS_LIMIT = 500
+
+        /** 实时列表中的任务消失后重读已保存任务前的等待时间。 */
+        const val STORED_RELOAD_DEBOUNCE_MS = 300L
+
+        /** SavedStateHandle 中保存当前会话对端 ID（十六进制）的键。 */
+        const val KEY_ACTIVE_PEER = "active_peer_hex"
     }
 }

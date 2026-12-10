@@ -30,6 +30,10 @@ class TransferForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastUpdateMs: Long = 0L
 
+    /** 最近一次的进度通知；有活跃传输时重新进入前台沿用它，避免用常驻通知覆盖进度（A6）。 */
+    @Volatile
+    private var lastProgress: Notification? = null
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(LocaleHelper.wrap(newBase))
     }
@@ -41,23 +45,35 @@ class TransferForegroundService : Service() {
             val now = System.currentTimeMillis()
             if (percent >= 100 || now - lastUpdateMs >= 900L) {
                 lastUpdateMs = now
-                updateNotification(buildProgressNotification(peerName, fileName, percent))
+                val n = buildProgressNotification(peerName, fileName, percent)
+                lastProgress = n
+                updateNotification(n)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as LanTransferApp
-        val notification = buildIdleBackgroundNotification()
+        val active = app.hasActiveTransfers()
+        if (!active) lastProgress = null
+        val notification = lastProgress?.takeIf { active } ?: buildIdleBackgroundNotification()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         } else {
             0
         }
-        runCatching {
+        try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } catch (_: Exception) {
+            // Android 12+ 不允许从后台进入前台（ForegroundServiceStartNotAllowedException）、缺少前台服务权限等：
+            // 不能静默继续（系统随后会因未调用 startForeground 而终止应用），停止服务并提示用户（A11）
+            releaseLocks()
+            stopSelf()
+            app.onForegroundServiceBlocked()
+            return START_NOT_STICKY
         }
-        if (app.hasActiveTransfers()) {
+        app.onForegroundServiceStarted()
+        if (active) {
             acquireLocks()
         } else {
             releaseLocks()
@@ -164,9 +180,18 @@ class TransferForegroundService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 42580
 
-        fun start(context: Context) {
+        /** 请求启动（或刷新）前台服务；系统不允许从后台启动前台服务时返回 false（A11）。 */
+        fun start(context: Context): Boolean {
             val intent = Intent(context, TransferForegroundService::class.java)
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (_: IllegalStateException) {
+                // ForegroundServiceStartNotAllowedException（API 31+）与更早版本的后台启动限制都是 IllegalStateException
+                false
+            } catch (_: SecurityException) {
+                false
+            }
         }
 
         fun stop(context: Context) {

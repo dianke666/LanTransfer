@@ -15,11 +15,17 @@ namespace LanTransfer.Engine;
 // - FileReceiver：每个接收任务一个写盘任务，按到达顺序处理该任务的 FILE_CHUNK / FILE_END / FILE_READ_FAILED 与校验、提交、删除。
 //   actor 在入队前检查 offset 连续性与 4 MiB 窗口（违反时按 PROTOCOL_ERROR 关闭连接，E3）；写盘结果按顺序回到 actor 再交给归约器。
 // - 读写盘在线程池上运行；计时一律用 IClock.Time。
+// - dispatcherReportsClose 为 true 时（EngineHost）不直接订阅 SessionEvent.Closed，由分发器在该 Session 已收到的消息全部
+//   交给 OnMessage 之后调用 OnSessionClosed：关闭不会越过它之前收到的 FILE_END、FILE_RESULT 等消息（S3）。
+// - 内存中只保留全部未结束的任务与最近结束的 TransferTimings.SettledKept 个任务；更早结束的任务移出 Tasks，界面从 TaskStore 读取。
 
 public sealed class FileTransferEngine : IDisposable
 {
     /// <summary>FileSender 的缓冲容量（C4.5）。</summary>
     private const int BufferCapacity = 2;
+
+    /// <summary>每个对端记下的通知键数上限（R7）。</summary>
+    internal const int NotifiedKeysPerPeer = 500;
 
     private readonly SessionManager _sessions;
     private readonly IReceiveStorage _storage;
@@ -45,6 +51,12 @@ public sealed class FileTransferEngine : IDisposable
 
     /// <summary>按创建顺序。</summary>
     private readonly OrderedDictionary<TransferId, Entry> _entries = new();
+
+    /// <summary>已结束的任务，按结束的先后顺序（T6：超过 SettledKept 时移出最早结束的）。</summary>
+    private readonly OrderedDictionary<TransferId, bool> _settled = new();
+
+    /// <summary>每个对端最近发出过的任务 / 文件通知（R7）：任务移出内存时不清除，删除会话时全部撤销。</summary>
+    private readonly Dictionary<DeviceId, OrderedDictionary<NotifyKey, bool>> _notifiedKeys = new();
     private bool _publishScheduled;
     private bool _janitorStarted;
 
@@ -61,7 +73,8 @@ public sealed class FileTransferEngine : IDisposable
         IClock clock,
         IRng rng,
         FsProfile profile,
-        TransferTimings? timings = null)
+        TransferTimings? timings = null,
+        bool dispatcherReportsClose = false)
     {
         _sessions = sessions;
         _storage = storage;
@@ -85,7 +98,7 @@ public sealed class FileTransferEngine : IDisposable
                 case SessionEvent.Opened o:
                     Post(new Cmd.SessionOpened(o.Session));
                     break;
-                case SessionEvent.Closed c:
+                case SessionEvent.Closed c when !dispatcherReportsClose:
                     Post(new Cmd.SessionClosed(c.Session, c.Reason));
                     break;
             }
@@ -142,7 +155,15 @@ public sealed class FileTransferEngine : IDisposable
 
         var done = new TaskCompletionSource<TransferId>(TaskCreationOptions.RunContinuationsAsynchronously);
         Post(new Cmd.StartSend(session, [.. metas.Select(m => (m.Ref, m.Meta!))], done));
-        return new SendOfferResult.Sent(await done.Task.ConfigureAwait(false));
+        try
+        {
+            return new SendOfferResult.Sent(await done.Task.ConfigureAwait(false));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // 创建任务时出现未预期的异常（已发出 StoreFailed 提示）：按未发出 Offer 处理，调用方保留待发送列表（T8）
+            return new SendOfferResult.ConnectFailed(new OpenFailure.ProtocolError());
+        }
     }
 
     /// <summary>接收方点击“接收”（15.6）：固定当前接收目录（16.3），写第一个字节之前创建目录（16.14）。</summary>
@@ -154,7 +175,10 @@ public sealed class FileTransferEngine : IDisposable
     /// <summary>取消（18.2、18.3、18.9）。</summary>
     public void Cancel(TransferId id) => Post(new Cmd.Cancel(id));
 
-    /// <summary>“继续”（17.4、17.10）：10 s 内重新建立 Session 并交换 RESUME_STATE / RESUME_PLAN。</summary>
+    /// <summary>
+    /// “继续”（17.4、17.10）：10 s 内重新建立 Session，之后交换 RESUME_STATE / RESUME_PLAN（接收方重算临时文件哈希不计入 10 s）。
+    /// Session 建立后返回 Started；连接阶段被取消或中止时返回 NotResumable。
+    /// </summary>
     public Task<ResumeResult> ResumeAsync(TransferId id)
     {
         var d = new TaskCompletionSource<ResumeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -174,6 +198,13 @@ public sealed class FileTransferEngine : IDisposable
     /// <summary>解除配对（Q7）：对该对端全部未结束的任务按本机取消处理，并发送 TRANSFER_CANCEL(UNPAIRED)。供 PairingService.UnpairAsync 使用。</summary>
     public Task CancelPeerAsync(DeviceId peer) => RequestAsync(d => new Cmd.CancelPeer(peer, d));
 
+    /// <summary>
+    /// 删除与该对端的会话（设备列表“删除会话”，D8）：对该对端未结束的任务按本机取消处理，然后把该对端的全部任务移出 Tasks，
+    /// 删除这些任务的临时文件与“以 .txt 文件发送”的缓存，并撤销它们的系统通知；已收到的文件保留。
+    /// 调用方随后删除 History_Store 中该对端的记录。
+    /// </summary>
+    public Task ForgetPeerAsync(DeviceId peer) => RequestAsync(d => new Cmd.ForgetPeer(peer, d));
+
     /// <summary>立即运行一次 TempFileJanitor（测试与宿主使用）。</summary>
     public Task RunJanitorAsync() => RequestAsync(d => new Cmd.Janitor(d));
 
@@ -190,6 +221,18 @@ public sealed class FileTransferEngine : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// 分发器在 session 已收到的消息全部交给 OnMessage 之后调用（S3）：此后才把该 Session 上进行中的任务按断开处理。
+    /// 与构造参数 dispatcherReportsClose 配合使用；重复调用无副作用。
+    /// </summary>
+    public void OnSessionClosed(Session session) => _ = PostClosedAsync(session);
+
+    private async Task PostClosedAsync(Session session)
+    {
+        var reason = await session.Closed.ConfigureAwait(false);
+        Post(new Cmd.SessionClosed(session, reason));
+    }
+
     private async Task RequestAsync(Func<TaskCompletionSource, Cmd> make)
     {
         var d = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -203,7 +246,11 @@ public sealed class FileTransferEngine : IDisposable
 
     private abstract record Cmd
     {
-        public sealed record StartSend(Session Session, IReadOnlyList<(SourceRef Ref, SourceMeta Meta)> Files, TaskCompletionSource<TransferId> Done) : Cmd;
+        public sealed record StartSend(Session Session, IReadOnlyList<(SourceRef Ref, SourceMeta Meta)> Files, TaskCompletionSource<TransferId> Done) : Cmd
+        {
+            /// <summary>已创建的任务（处理中途出现异常时仍把它交给调用方，T8）。</summary>
+            public TransferId? Created { get; set; }
+        }
 
         public sealed record Accept(TransferId Id) : Cmd;
 
@@ -215,7 +262,10 @@ public sealed class FileTransferEngine : IDisposable
 
         public sealed record ResumeOpened(TransferId Id, object Attempt, OpenResult Result, TaskCompletionSource<ResumeResult>? Done) : Cmd;
 
-        public sealed record ResumeStateReady(TransferId Id, object Attempt, Session Session, ValueList<ResumeFileState> States, IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> Digests) : Cmd;
+        /// <summary>接收方：上一次的写盘任务已结束、它的结果都已回到 actor，可以读取文件列表并重算哈希（T5）。</summary>
+        public sealed record ResumeCapture(TransferId Id, object Attempt, Session Session) : Cmd;
+
+        public sealed record ResumeStateReady(TransferId Id, object Attempt, Session Session, ValueList<ResumeFileState> States, IReadOnlyDictionary<int, PrefixDigest> Digests) : Cmd;
 
         public sealed record ResumeTimeout(TransferId Id, object Attempt) : Cmd;
 
@@ -226,6 +276,8 @@ public sealed class FileTransferEngine : IDisposable
         public sealed record Abandon(TransferId Id, TaskCompletionSource Done) : Cmd;
 
         public sealed record CancelPeer(DeviceId Peer, TaskCompletionSource Done) : Cmd;
+
+        public sealed record ForgetPeer(DeviceId Peer, TaskCompletionSource Done) : Cmd;
 
         public sealed record Janitor(TaskCompletionSource? Done) : Cmd;
 
@@ -247,8 +299,14 @@ public sealed class FileTransferEngine : IDisposable
 
         public sealed record TempReady(Receiver Receiver, int Index, TempRef Ref) : Cmd;
 
+        /// <summary>写盘任务结束时当前文件的哈希状态（与临时文件 Length 字节对应），供下次续传复用（T1）。</summary>
+        public sealed record DigestKept(Receiver Receiver, int Index, PrefixDigest Digest) : Cmd;
+
         public sealed record Publish : Cmd;
     }
+
+    /// <summary>临时文件 Ref 前 Length 字节的哈希状态；只读，使用时先 Clone。</summary>
+    private sealed record PrefixDigest(TempRef Ref, long Length, IncrementalHash Hash);
 
     /// <summary>一个任务的运行期状态。</summary>
     private sealed class Entry(TransferTask task)
@@ -277,22 +335,38 @@ public sealed class FileTransferEngine : IDisposable
 
         public long LastSavedAt { get; set; } = long.MinValue / 2;
 
-        /// <summary>当前这次续传尝试的标识（过期的结果按它丢弃）与续传前的中断原因（10 s 内未完成时恢复，17.10）。</summary>
+        /// <summary>当前这次续传尝试的标识（过期的结果按它丢弃）与续传前的中断原因（续传未完成时恢复，17.10）。</summary>
         public object? ResumeAttempt { get; set; }
 
+        /// <summary>接收方准备 RESUME_STATE 的任务（等待旧写盘任务、重算哈希）；续传被中止时取消。</summary>
         public CancellationTokenSource? ResumeJob { get; set; }
 
+        /// <summary>续传计时：连接阶段 10 s（17.10），Session 建立后为等待对方下一条续传消息的时限；本机重算哈希期间不计时（T1）。</summary>
         public CancellationTokenSource? ResumeTimer { get; set; }
 
         public InterruptReason? ResumeReason { get; set; }
 
-        /// <summary>接收方续传前预先计算的临时文件哈希：index → (长度, 哈希状态)。</summary>
-        public IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> PrefixDigests { get; set; } = new Dictionary<int, (long, IncrementalHash)>();
+        /// <summary>用户点击“继续”的调用方在等的结果；连接阶段结束或续传被中止时完成（T7）。</summary>
+        public TaskCompletionSource<ResumeResult>? ResumeDone { get; set; }
+
+        /// <summary>接收方正在为这条 Session 准备 RESUME_STATE；同一 Session 上重复的 RESUME_REQUEST 等它准备好后一并回复。</summary>
+        public Session? PreparingOn { get; set; }
+
+        /// <summary>已知的临时文件前缀哈希（index → 哈希状态）：临时文件长度不变时续传不再从头重算（T1）。</summary>
+        public Dictionary<int, PrefixDigest> Digests { get; } = [];
 
         /// <summary>后台进度通知（21.1）。</summary>
         public long ProgressNotifiedAt { get; set; } = long.MinValue / 2;
 
         public bool ProgressShown { get; set; }
+
+        /// <summary>已发出的任务级通知（中断提示）与文件级通知（完成、失败）；删除会话时撤销（D8）。</summary>
+        public bool TransferNotified { get; set; }
+
+        public HashSet<int> FilesNotified { get; } = [];
+
+        /// <summary>已结束任务的快照（不再变化，发布时复用，T6）。</summary>
+        public TransferTaskView? SettledView { get; set; }
 
         public TransferId Id => Task.TransferId;
 
@@ -310,16 +384,62 @@ public sealed class FileTransferEngine : IDisposable
                 try
                 {
                     Dispatch(cmd);
+                    TrimSettled();
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
-                    // 兜底（设计“处理原则”）：未预期的异常不让 actor 退出
+                    // 只有 actor 自己的令牌已取消时 OperationCanceledException 才表示关闭；端口抛出的按这一条命令失败处理（R8）
+                    // 兜底（设计“处理原则”）：未预期的异常不让 actor 退出，并完成该命令的等待方（T8）
                     _notices.OnNext(new TransferNotice.StoreFailed($"internal error: {e.GetType().Name}"));
+                    Release(cmd);
                 }
             }
         }
         catch (OperationCanceledException)
         {
+        }
+    }
+
+    /// <summary>处理命令时出现异常：完成该命令的等待方，调用方（含在互斥锁内等待恢复的 EngineHost.StartNetworkingAsync）不会一直等待。</summary>
+    private static void Release(Cmd cmd)
+    {
+        switch (cmd)
+        {
+            case Cmd.StartSend s:
+                if (s.Created is { } id)
+                {
+                    s.Done.TrySetResult(id);
+                }
+                else
+                {
+                    s.Done.TrySetException(new InvalidOperationException("start send failed"));
+                }
+
+                break;
+            case Cmd.Resume r:
+                r.Done.TrySetResult(new ResumeResult.NotResumable());
+                break;
+            case Cmd.ResumeOpened ro:
+                ro.Done?.TrySetResult(new ResumeResult.NotResumable());
+                break;
+            case Cmd.Restore re:
+                re.Done.TrySetResult();
+                break;
+            case Cmd.AbandonAll aa:
+                aa.Done.TrySetResult();
+                break;
+            case Cmd.Abandon ab:
+                ab.Done.TrySetResult();
+                break;
+            case Cmd.CancelPeer cp:
+                cp.Done.TrySetResult();
+                break;
+            case Cmd.ForgetPeer fp:
+                fp.Done.TrySetResult();
+                break;
+            case Cmd.Janitor j:
+                j.Done?.TrySetResult();
+                break;
         }
     }
 
@@ -359,13 +479,24 @@ public sealed class FileTransferEngine : IDisposable
             case Cmd.ResumeOpened ro:
                 OnResumeOpened(ro);
                 break;
+            case Cmd.ResumeCapture rc:
+                OnResumeCapture(rc);
+                break;
             case Cmd.ResumeStateReady rr:
                 OnResumeStateReady(rr);
                 break;
             case Cmd.ResumeTimeout rt:
                 if (Find(rt.Id) is { } et && ReferenceEquals(et.ResumeAttempt, rt.Attempt) && et.Task.State == TaskState.Resuming)
                 {
+                    // 连接阶段到期：10 s 内未能重新建立 Session，调用方显示无法连接的提示（17.10）；
+                    // Session 建立之后到期：对方没有回应续传消息。两种情况都回到“已中断”并保留临时文件
+                    var timedOut = et.ResumeDone;
+                    et.ResumeDone = null;
+                    et.ResumeAttempt = null;
                     Step(et, new TransferEvent.ResumeFailed(et.ResumeReason ?? InterruptReason.PeerUnresponsive));
+
+                    // 先更新状态再完成：调用方拿到结果时任务已是“已中断”
+                    timedOut?.TrySetResult(new ResumeResult.ConnectFailed(new OpenFailure.Timeout()));
                 }
 
                 break;
@@ -388,6 +519,7 @@ public sealed class FileTransferEngine : IDisposable
                 }
 
                 _entries.Clear();
+                _settled.Clear();
                 Publish();
                 aa.Done.TrySetResult();
                 break;
@@ -406,6 +538,10 @@ public sealed class FileTransferEngine : IDisposable
                 }
 
                 cp.Done.TrySetResult();
+                break;
+            case Cmd.ForgetPeer fp:
+                ForgetPeerNow(fp.Peer);
+                fp.Done.TrySetResult();
                 break;
             case Cmd.Janitor j:
                 RunJanitor();
@@ -467,6 +603,14 @@ public sealed class FileTransferEngine : IDisposable
                 }
 
                 break;
+            case Cmd.DigestKept dk:
+                if (Find(dk.Receiver.Id) is { } edk && !edk.Task.State.IsTerminal()
+                    && IndexOfFile(edk.Task, dk.Index) is var dpos and >= 0 && !edk.Task.Files[dpos].State.IsTerminal())
+                {
+                    edk.Digests[dk.Index] = dk.Digest;
+                }
+
+                break;
             case Cmd.Publish:
                 _publishScheduled = false;
                 Publish();
@@ -511,6 +655,7 @@ public sealed class FileTransferEngine : IDisposable
         var task = new TransferTask(id, peer, PeerName(peer, cmd.Session), Direction.Send, TaskState.Offering, null, null, _clock.RecordNow(), _clock.WallMs(), files);
         var e = new Entry(task) { Session = cmd.Session };
         _entries[id] = e;
+        cmd.Created = id;
         Save(e, force: true);
         var offer = new FileOffer(id, new ValueList<FileEntry>(files.Select(f => new FileEntry(f.OriginalName, (ulong)f.Size, f.Mime, f.Mtime))));
         e.OfferTimer = StartTimer(_timings.SenderOfferMs, () => new Cmd.OfferTimeout(id));
@@ -529,7 +674,12 @@ public sealed class FileTransferEngine : IDisposable
     {
         if (msg is FileOffer offer)
         {
-            OnOffer(session, offer);
+            // S3：Session 关闭之后才分发到的 Offer 不创建任务（发送方已按“连接已断开”结束）
+            if (session.IsOpen)
+            {
+                OnOffer(session, offer);
+            }
+
             return;
         }
 
@@ -558,6 +708,13 @@ public sealed class FileTransferEngine : IDisposable
 
         if (e is null)
         {
+            // R6：已移出内存（T6）或应用重启过的已结束任务，按 TaskStore 中的记录回复续传请求，与内存中已结束的任务相同
+            if (msg is ResumeRequest && _store.Get(id) is { } stored && stored.Peer == session.Peer.DeviceId && stored.State.IsTerminal())
+            {
+                AnswerSettled(session, stored, msg);
+                return;
+            }
+
             // E3：未知任务的 FILE_*、RESUME_* 回复 UNKNOWN_TRANSFER；TRANSFER_CANCEL、FILE_ACK、FILE_RESULT、FILE_OFFER_REPLY 忽略
             if (msg is FileChunk or FileEnd or FileReadFailed or ResumeRequest or ResumeState or ResumePlan)
             {
@@ -569,18 +726,7 @@ public sealed class FileTransferEngine : IDisposable
 
         if (e.Task.State.IsTerminal())
         {
-            // 迟到的消息忽略。已结束的任务被请求续传时：本机作为接收方已完成（对方没收到最后的 FILE_RESULT）→ 回复全部已结束的
-            // RESUME_STATE，对方据此全部 SKIP 并完成；其他情况告知对方已取消。
-            if (msg is ResumeRequest && e.Task.Direction == Direction.Receive && e.Task.State == TaskState.Completed)
-            {
-                session.Send(new ResumeState(id, new ValueList<ResumeFileState>(e.Task.Files.Select(f =>
-                    new ResumeFileState((uint)f.Index, f.State == FileState.Completed ? ResumeFileStatus.Completed : ResumeFileStatus.Terminal, 0)))));
-            }
-            else if (msg is ResumeRequest or ResumeState)
-            {
-                session.Send(new TransferCancel(id, TransferCancelReason.User));
-            }
-
+            AnswerSettled(session, e.Task, msg);
             return;
         }
 
@@ -603,10 +749,11 @@ public sealed class FileTransferEngine : IDisposable
             case FileChunk or FileEnd or FileReadFailed when same:
                 OnWireFileMessage(e, session, msg);
                 break;
-            case ResumeRequest:
+            // 已关闭的 Session 上的续传请求不再开始交换（回复无法送达）
+            case ResumeRequest when session.IsOpen:
                 OnResumeRequest(e, session);
                 break;
-            case ResumeState m:
+            case ResumeState m when session.IsOpen:
                 OnResumeState(e, session, m);
                 break;
             case ResumePlan m:
@@ -640,6 +787,11 @@ public sealed class FileTransferEngine : IDisposable
         var task = new TransferTask(offer.TransferId, peer, PeerName(peer, session), Direction.Receive, state, null, null, _clock.RecordNow(), _clock.WallMs(), files);
         var e = new Entry(task) { Session = session };
         _entries[offer.TransferId] = e;
+        if (state.IsTerminal())
+        {
+            _settled[offer.TransferId] = true;
+        }
+
         Save(e, force: true);
         switch (decision)
         {
@@ -654,6 +806,7 @@ public sealed class FileTransferEngine : IDisposable
                 if (_lifecycle.Background.Value)
                 {
                     _notifier.Request(new NotifyKey.Transfer(offer.TransferId), task.PeerName, RequestKind.FileOffer, files.Count);
+                    RememberNotified(task.Peer, new NotifyKey.Transfer(offer.TransferId));
                     e.RequestShown = true;
                 }
 
@@ -755,30 +908,42 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
-        // 断开后写盘任务仍可能完成提交：文件已经以最终名称保存，按已完成记录（否则续传会重复接收）
-        if (cmd.Event is TransferEvent.VerifyDone { Outcome: VerifyOutcome.Committed o } vd && e.Task.State == TaskState.Interrupted)
+        if (e.Task.State == TaskState.Running)
         {
-            var pos = IndexOfFile(e.Task, vd.Index);
-            if (pos >= 0 && e.Task.Files[pos].State == FileState.Verifying)
+            // 传输中只接受当前写盘任务的结果（续传前已等旧的写盘任务结束，见 PrepareResumeState）
+            if (ReferenceEquals(e.Receiver, cmd.Receiver))
             {
-                var f = e.Task.Files[pos];
-                e.Task = WithFile(e.Task, pos, f with { State = FileState.Completed, Persisted = f.Size, FinalName = o.FinalName, FullPath = o.FullPath, StoredRef = o.StoredRef });
-                Save(e, force: true);
-                Publish();
+                Step(e, cmd.Event);
             }
 
             return;
         }
 
-        if (!ReferenceEquals(e.Receiver, cmd.Receiver))
+        // 写盘任务的提交结果晚于断开、取消或新一轮续传到达（T5）：文件已经以最终名称保存，只要它在当前任务中尚未结束，
+        // 就按已完成记录（否则续传会把它再收一遍，取消后文件也会留在记录之外）
+        if (cmd.Event is not TransferEvent.VerifyDone { Outcome: VerifyOutcome.Committed o } vd)
         {
             return;
         }
 
-        Step(e, cmd.Event);
+        var pos = IndexOfFile(e.Task, vd.Index);
+        if (pos < 0 || e.Task.Files[pos].State.IsTerminal())
+        {
+            return;
+        }
+
+        var before = e.Task;
+        var f = before.Files[pos];
+        e.Task = WithFile(before, pos, f with { State = FileState.Completed, Persisted = f.Size, FinalName = o.FinalName, FullPath = o.FullPath, StoredRef = o.StoredRef });
+        e.Digests.Remove(vd.Index);
+        AfterStep(e, before, vd);
     }
 
     // ---- 续传 ----
+    //
+    // 计时（T1）：用户点击“继续”后 10 s 内必须重新建立 Session（17.10）；Session 建立之后，等待对方下一条续传消息
+    // （RESUME_STATE / RESUME_PLAN）的时限为 ResumeStepMs，发送方等待 RESUME_STATE 时按接收方待重算哈希的字节数延长；
+    // 接收方本机重算临时文件哈希期间不计时，续传被中止时取消重算。
 
     private void StartResumeByUser(Cmd.Resume cmd)
     {
@@ -807,24 +972,51 @@ public sealed class FileTransferEngine : IDisposable
         }
     }
 
-    /// <summary>用户点击“继续”：在 10 s 预算内重新建立 Session。</summary>
+    /// <summary>用户点击“继续”：在 10 s 预算内重新建立 Session。连接任务不随续传中止而取消，它的结果按 attempt 丢弃。</summary>
     private void OpenForResume(Entry e, TaskCompletionSource<ResumeResult>? done)
     {
         var attempt = new object();
         var id = e.Id;
         var peer = e.Peer;
         e.ResumeAttempt = attempt;
-        CancelTimer(e.ResumeTimer);
-        e.ResumeTimer = StartTimer(_timings.ResumeMs, () => new Cmd.ResumeTimeout(id, attempt));
-        var job = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-        e.ResumeJob = job;
+        e.ResumeDone = done;
+        ArmResumeTimer(e, attempt, _timings.ResumeMs);
         _ = Task.Run(
             async () =>
             {
-                var r = await _sessions.OpenAsync(new Target.Device(peer)).ConfigureAwait(false);
+                OpenResult r;
+                try
+                {
+                    r = await _sessions.OpenAsync(new Target.Device(peer)).ConfigureAwait(false);
+                }
+                catch (Exception x) when (x is not OperationCanceledException)
+                {
+                    r = new OpenResult.Failed(new OpenFailure.Unreachable());
+                }
+
                 Post(new Cmd.ResumeOpened(id, attempt, r, done));
             },
             CancellationToken.None);
+    }
+
+    private void ArmResumeTimer(Entry e, object attempt, long ms)
+    {
+        CancelTimer(e.ResumeTimer);
+        var id = e.Id;
+        e.ResumeTimer = StartTimer(ms, () => new Cmd.ResumeTimeout(id, attempt));
+    }
+
+    private static void StopResumeTimer(Entry e)
+    {
+        CancelTimer(e.ResumeTimer);
+        e.ResumeTimer = null;
+    }
+
+    /// <summary>发送方等待 RESUME_STATE 的时限：接收方先要重算未完成文件的临时文件哈希（长度最多为已确认字节数加一个窗口）。</summary>
+    private long StateWaitMs(Entry e)
+    {
+        var bytes = e.Task.Files.Where(f => !f.State.IsTerminal()).Sum(f => Math.Min(f.Size, f.Persisted + _timings.WindowBytes));
+        return _timings.ResumeStepMs + (bytes / Math.Max(1, _timings.PrefixHashBytesPerSec) * 1000);
     }
 
     private void OnResumeOpened(Cmd.ResumeOpened cmd)
@@ -837,15 +1029,22 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
+        e.ResumeDone = null;
         switch (cmd.Result)
         {
             case OpenResult.Ok ok:
+                // Session 已重新建立：10 s 预算到此为止（17.10）
+                StopResumeTimer(e);
                 e.Session = ok.Session;
                 if (e.Task.Direction == Direction.Send)
                 {
                     if (!ok.Session.Send(new ResumeRequest(e.Id)))
                     {
                         Step(e, new TransferEvent.Disconnected(InterruptReason.PeerClosed));
+                    }
+                    else
+                    {
+                        ArmResumeTimer(e, cmd.Attempt, StateWaitMs(e));
                     }
                 }
                 else
@@ -867,6 +1066,18 @@ public sealed class FileTransferEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// 任务仍按“传输中”绑定在已关闭的旧 Session 上，而对方已在新的 Session 上发来续传消息（旧 Session 的关闭还没处理到）：
+    /// 先按断开处理，再按“已中断”响应。
+    /// </summary>
+    private void DetachStale(Entry e, Session session)
+    {
+        if (e.Task.State == TaskState.Running && !ReferenceEquals(e.Session, session) && e.Session is not { IsOpen: true })
+        {
+            Step(e, new TransferEvent.Disconnected(InterruptReason.PeerClosed));
+        }
+    }
+
     /// <summary>对方发来 RESUME_REQUEST：本机是接收方，回复 RESUME_STATE（17.4，不需要再次确认）。</summary>
     private void OnResumeRequest(Entry e, Session session)
     {
@@ -875,11 +1086,11 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
+        DetachStale(e, session);
         if (e.Task.State == TaskState.Interrupted)
         {
             e.ResumeReason = e.Task.Interrupt?.Reason;
             var attempt = new object();
-            var id = e.Id;
             e.ResumeAttempt = attempt;
             e.Session = session;
             StepWith(e, new TransferEvent.ResumeRequested(), f =>
@@ -889,27 +1100,39 @@ public sealed class FileTransferEngine : IDisposable
                     Execute(e, f);
                 }
             });
-            e.ResumeTimer = StartTimer(_timings.ResumeMs, () => new Cmd.ResumeTimeout(id, attempt));
             PrepareResumeState(e, session, attempt);
         }
         else if (e.Task.State == TaskState.Resuming)
         {
-            // 双方同时点击“继续”：用对方的这条 Session 回复
+            // 正在为这条 Session 准备 RESUME_STATE：准备好后一并回复
+            if (ReferenceEquals(e.PreparingOn, session))
+            {
+                return;
+            }
+
+            // 双方同时点击“继续”，或对方重发了请求：用对方的这条 Session 回复
             var attempt = new object();
             e.ResumeAttempt = attempt;
             e.Session = session;
+            e.ResumeDone?.TrySetResult(new ResumeResult.Started());
+            e.ResumeDone = null;
             PrepareResumeState(e, session, attempt);
         }
     }
 
-    /// <summary>接收方：在线程池上读取临时文件长度并预先计算其哈希（之后续传从这里接着计算），再回到 actor 发送 RESUME_STATE。</summary>
+    /// <summary>
+    /// 接收方准备 RESUME_STATE：先等上一次的写盘任务写完已收到的数据、它的结果（如迟到的提交）回到 actor（T5），
+    /// 再读取文件列表并在线程池上重算临时文件哈希。本机计算期间不计时。
+    /// </summary>
     private void PrepareResumeState(Entry e, Session session, object attempt)
     {
+        StopResumeTimer(e);
+        CancelTimer(e.ResumeJob);
         e.CheckingPrefix = true;
+        e.PreparingOn = session;
         Publish();
-        var files = e.Task.Files;
-        var id = e.Id;
         var previous = e.Receiver?.Job;
+        var id = e.Id;
         var job = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         e.ResumeJob = job;
         var ct = job.Token;
@@ -920,11 +1143,42 @@ public sealed class FileTransferEngine : IDisposable
                 {
                     if (previous is not null)
                     {
-                        await previous.WaitAsync(ct).ConfigureAwait(false); // 先等上一次的写盘任务写完已收到的数据
+                        // 旧写盘任务出错结束也不影响续传（T2）
+                        await previous.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     }
 
+                    if (!ct.IsCancellationRequested)
+                    {
+                        Post(new Cmd.ResumeCapture(id, attempt, session));
+                    }
+                }
+                finally
+                {
+                    job.Dispose();
+                }
+            },
+            CancellationToken.None);
+    }
+
+    private void OnResumeCapture(Cmd.ResumeCapture cmd)
+    {
+        if (Find(cmd.Id) is not { } e || !ReferenceEquals(e.ResumeAttempt, cmd.Attempt) || e.Task.State != TaskState.Resuming)
+        {
+            return;
+        }
+
+        var files = e.Task.Files;
+        var known = new Dictionary<int, PrefixDigest>(e.Digests);
+        var job = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        e.ResumeJob = job;
+        var ct = job.Token;
+        _ = Task.Run(
+            () =>
+            {
+                try
+                {
                     var states = new List<ResumeFileState>(files.Count);
-                    var digests = new Dictionary<int, (long, IncrementalHash)>();
+                    var digests = new Dictionary<int, PrefixDigest>();
                     foreach (var f in files)
                     {
                         var u = (uint)f.Index;
@@ -934,25 +1188,53 @@ public sealed class FileTransferEngine : IDisposable
                             continue;
                         }
 
-                        var hashed = f.TempRef is { } temp ? HashTemp(temp, null) : null;
-                        if (hashed is not { } h)
+                        var d = f.TempRef is { } temp ? PrefixOf(temp, known.GetValueOrDefault(f.Index), ct) : null;
+                        if (d is null)
                         {
                             states.Add(new ResumeFileState(u, ResumeFileStatus.None, 0));
                         }
                         else
                         {
-                            digests[f.Index] = h;
-                            states.Add(new ResumeFileState(u, ResumeFileStatus.Partial, (ulong)h.Length));
+                            digests[f.Index] = d;
+                            states.Add(new ResumeFileState(u, ResumeFileStatus.Partial, (ulong)d.Length));
                         }
                     }
 
-                    Post(new Cmd.ResumeStateReady(id, attempt, session, new ValueList<ResumeFileState>(states), digests));
+                    Post(new Cmd.ResumeStateReady(cmd.Id, cmd.Attempt, cmd.Session, new ValueList<ResumeFileState>(states), digests));
                 }
                 catch (OperationCanceledException)
                 {
                 }
+                finally
+                {
+                    job.Dispose();
+                }
             },
             CancellationToken.None);
+    }
+
+    /// <summary>临时文件 r 全部内容的哈希：长度与已知的哈希状态一致时直接复用，否则从头重算；读不出时为 null（E4：按 None 处理）。</summary>
+    private PrefixDigest? PrefixOf(TempRef r, PrefixDigest? known, CancellationToken ct)
+    {
+        if (known is not null && known.Ref == r)
+        {
+            long? length;
+            try
+            {
+                length = _storage.Length(r);
+            }
+            catch (Exception x) when (x is not OperationCanceledException)
+            {
+                length = null;
+            }
+
+            if (length == known.Length)
+            {
+                return known;
+            }
+        }
+
+        return HashTemp(r, null, ct) is { } h ? new PrefixDigest(r, h.Length, h.Hash) : null;
     }
 
     private void OnResumeStateReady(Cmd.ResumeStateReady cmd)
@@ -963,11 +1245,21 @@ public sealed class FileTransferEngine : IDisposable
         }
 
         e.CheckingPrefix = false;
-        e.PrefixDigests = cmd.Digests;
+        e.PreparingOn = null;
+        e.Digests.Clear();
+        foreach (var (index, d) in cmd.Digests)
+        {
+            e.Digests[index] = d;
+        }
+
         Publish();
         if (!cmd.Session.Send(new ResumeState(e.Id, cmd.States)))
         {
             Step(e, new TransferEvent.Disconnected(InterruptReason.PeerClosed));
+        }
+        else
+        {
+            ArmResumeTimer(e, cmd.Attempt, _timings.ResumeStepMs);
         }
     }
 
@@ -979,9 +1271,10 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
+        DetachStale(e, session);
         if (e.Task.State == TaskState.Interrupted)
         {
-            // 接收方点击了“继续”
+            // 接收方点击了“继续”（或本机等待超时之后 RESUME_STATE 才到达）
             e.ResumeReason = e.Task.Interrupt?.Reason;
             StepWith(e, new TransferEvent.ResumeRequested(), f =>
             {
@@ -997,8 +1290,10 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
-        CancelTimer(e.ResumeTimer);
+        StopResumeTimer(e);
         e.ResumeAttempt = null;
+        e.ResumeDone?.TrySetResult(new ResumeResult.Started());
+        e.ResumeDone = null;
         e.Session = session;
         var stats = e.Task.Files.Select(f => f.SourceRef is { } r ? _sources.Stat(r) : null).ToList();
         Step(e, new TransferEvent.ResumePlanned(new ValueList<ResumePlanEntry>(ResumePlanner.Plan(e.Task, msg.Files, stats))));
@@ -1007,14 +1302,37 @@ public sealed class FileTransferEngine : IDisposable
     /// <summary>本机是接收方：收到 RESUME_PLAN。</summary>
     private void OnResumePlan(Entry e, Session session, ResumePlan msg)
     {
-        if (e.Task.Direction != Direction.Receive || e.Task.State != TaskState.Resuming || !ReferenceEquals(e.Session, session))
+        if (e.Task.Direction != Direction.Receive || !ReferenceEquals(e.Session, session))
         {
             return;
         }
 
-        CancelTimer(e.ResumeTimer);
+        if (e.Task.State == TaskState.Interrupted && session.IsOpen)
+        {
+            // 本机等待 RESUME_PLAN 超时之后计划才到达（对方已按计划开始发送）：接着续传
+            e.ResumeReason = e.Task.Interrupt?.Reason;
+            StepWith(e, new TransferEvent.ResumeRequested(), f =>
+            {
+                if (f is not TransferEffect.StartResume)
+                {
+                    Execute(e, f);
+                }
+            });
+        }
+
+        if (e.Task.State != TaskState.Resuming)
+        {
+            return;
+        }
+
+        StopResumeTimer(e);
         e.ResumeAttempt = null;
+        CancelTimer(e.ResumeJob);
+        e.ResumeJob = null;
+        e.PreparingOn = null;
         e.CheckingPrefix = false;
+        e.ResumeDone?.TrySetResult(new ResumeResult.Started());
+        e.ResumeDone = null;
         var plan = msg.Files.Select(p => new ResumePlanEntry((int)p.FileIndex, p.Action, (long)p.Start, p.Size is { } s ? (long)s : null, p.Mtime)).ToList();
         Step(e, new TransferEvent.ResumePlanned(new ValueList<ResumePlanEntry>(plan)));
         if (e.Receiver is not { } rx)
@@ -1202,6 +1520,7 @@ public sealed class FileTransferEngine : IDisposable
                 var rx = e.Receiver;
                 var pos = IndexOfFile(e.Task, d.Index);
                 TempRef? r = pos >= 0 ? e.Task.Files[pos].TempRef : null;
+                e.Digests.Remove(d.Index);
                 if (rx is { IsOpen: true })
                 {
                     rx.Dropped[d.Index] = true;
@@ -1217,16 +1536,7 @@ public sealed class FileTransferEngine : IDisposable
                 }
                 else if (r is { } dr)
                 {
-                    var previous = rx?.Job;
-                    _ = Task.Run(async () =>
-                    {
-                        if (previous is not null)
-                        {
-                            await previous.ConfigureAwait(false);
-                        }
-
-                        _storage.Delete(dr);
-                    });
+                    DeleteAfter(rx, [(d.Index, dr)]);
                 }
 
                 break;
@@ -1252,13 +1562,48 @@ public sealed class FileTransferEngine : IDisposable
             case TransferEffect.AbortResume:
                 e.ResumeAttempt = null;
                 CancelTimer(e.ResumeJob);
-                CancelTimer(e.ResumeTimer);
+                e.ResumeJob = null;
+                StopResumeTimer(e);
+                e.PreparingOn = null;
                 e.CheckingPrefix = false;
+
+                // 连接阶段被中止：调用方不再等待连接结果（T7）
+                e.ResumeDone?.TrySetResult(new ResumeResult.NotResumable());
+                e.ResumeDone = null;
                 break;
             case TransferEffect.ProtocolViolation:
                 e.Session?.Connection.Close(new CloseReason.ProtocolError($"transfer {e.Id}"));
                 break;
         }
+    }
+
+    /// <summary>等 rx 的写盘任务结束后删除这些临时文件；它已经提交的文件不删（临时文件可能就是最终文件，T5）。删除失败由 TempFileJanitor 兜底。</summary>
+    private void DeleteAfter(Receiver? rx, IReadOnlyList<(int Index, TempRef Ref)> temps)
+    {
+        var previous = rx?.Job;
+        _ = Task.Run(async () =>
+        {
+            if (previous is not null)
+            {
+                await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+
+            foreach (var (index, r) in temps)
+            {
+                if (rx is not null && rx.Committed.ContainsKey(index))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _storage.Delete(r);
+                }
+                catch (Exception x) when (x is not OperationCanceledException)
+                {
+                }
+            }
+        });
     }
 
     private void AddPendingCancel(Entry e)
@@ -1318,7 +1663,7 @@ public sealed class FileTransferEngine : IDisposable
                 {
                     var previous = e.Receiver;
                     previous?.Close();
-                    var rx = new Receiver(this, e.Id, session, dir, e.PrefixDigests, previous?.Job);
+                    var rx = new Receiver(this, e.Id, session, dir, new Dictionary<int, PrefixDigest>(e.Digests), previous?.Job);
                     e.Receiver = rx;
                     foreach (var (index, r) in e.PendingDeletes)
                     {
@@ -1326,7 +1671,6 @@ public sealed class FileTransferEngine : IDisposable
                     }
 
                     e.PendingDeletes.Clear();
-                    e.PrefixDigests = new Dictionary<int, (long, IncrementalHash)>();
                     AdvanceWire(e, rx, 0);
                 }
             }
@@ -1340,6 +1684,11 @@ public sealed class FileTransferEngine : IDisposable
             if (t.State.IsTerminal() || t.State == TaskState.Interrupted)
             {
                 StopRuntime(e);
+            }
+
+            if (t.State.IsTerminal())
+            {
+                _settled[t.TransferId] = true;
             }
 
             if (t.State.IsTerminal() && t.Direction == Direction.Send)
@@ -1411,16 +1760,21 @@ public sealed class FileTransferEngine : IDisposable
     {
         CancelTimer(e.OfferTimer);
         e.OfferTimer = null;
-        CancelTimer(e.ResumeTimer);
-        if (e.Task.State.IsTerminal())
-        {
-            CancelTimer(e.ResumeJob);
-        }
-
+        StopResumeTimer(e);
+        CancelTimer(e.ResumeJob);
+        e.ResumeJob = null;
+        e.PreparingOn = null;
+        e.ResumeDone?.TrySetResult(new ResumeResult.NotResumable());
+        e.ResumeDone = null;
         e.Sender?.Close();
         e.Sender = null;
         e.Receiver?.Close();
         e.CheckingPrefix = false;
+        if (e.Task.State.IsTerminal())
+        {
+            e.Digests.Clear();
+        }
+
         if (e.ProgressShown)
         {
             _notifier.Cancel(new NotifyKey.Transfer(e.Id));
@@ -1429,10 +1783,137 @@ public sealed class FileTransferEngine : IDisposable
     }
 
     /// <summary>释放一个将被移出内存的任务。</summary>
-    private void Dispose(Entry e)
+    private void Dispose(Entry e) => StopRuntime(e);
+
+    /// <summary>
+    /// 已结束的任务 <paramref name="t"/>（在内存中，或 R6 从 TaskStore 读出）收到的消息：迟到的消息忽略。被请求续传时：本机作为接收方已完成
+    /// （对方没收到最后的 FILE_RESULT）→ 回复全部已结束的 RESUME_STATE，对方据此全部 SKIP 并完成；其他情况告知对方已取消。
+    /// </summary>
+    private static void AnswerSettled(Session session, TransferTask t, ProtocolMessage msg)
     {
-        StopRuntime(e);
-        CancelTimer(e.ResumeJob);
+        if (msg is ResumeRequest && t.Direction == Direction.Receive && t.State == TaskState.Completed)
+        {
+            session.Send(new ResumeState(t.TransferId, new ValueList<ResumeFileState>(t.Files.Select(f =>
+                new ResumeFileState((uint)f.Index, f.State == FileState.Completed ? ResumeFileStatus.Completed : ResumeFileStatus.Terminal, 0)))));
+        }
+        else if (msg is ResumeRequest or ResumeState)
+        {
+            session.Send(new TransferCancel(t.TransferId, TransferCancelReason.User));
+        }
+    }
+
+    /// <summary>记下发给 <paramref name="peer"/> 的任务 / 文件通知（R7）；每个对端只保留最近 <see cref="NotifiedKeysPerPeer"/> 个。</summary>
+    private void RememberNotified(DeviceId peer, NotifyKey key)
+    {
+        if (!_notifiedKeys.TryGetValue(peer, out var keys))
+        {
+            keys = new OrderedDictionary<NotifyKey, bool>();
+            _notifiedKeys[peer] = keys;
+        }
+
+        keys.Remove(key);
+        keys[key] = true;
+        if (keys.Count > NotifiedKeysPerPeer)
+        {
+            keys.RemoveAt(0);
+        }
+    }
+
+    /// <summary>
+    /// 删除会话（D8）：取消该对端未结束的任务，把它的全部任务移出内存，删除这些任务未完成文件的临时文件和
+    /// 不再被其他未结束任务引用的 .txt 缓存，撤销它们的系统通知。已收到的文件保留。
+    /// </summary>
+    private void ForgetPeerNow(DeviceId peer)
+    {
+        var mine = _entries.Values.Where(x => x.Peer == peer).ToList();
+        foreach (var e in mine)
+        {
+            if (!e.Task.State.IsTerminal())
+            {
+                LocalCancel(e, TransferCancelReason.User);
+            }
+        }
+
+        foreach (var e in mine)
+        {
+            Dispose(e);
+            _entries.Remove(e.Id);
+            _settled.Remove(e.Id);
+        }
+
+        var inUse = _entries.Values.Where(x => x.Task.Direction == Direction.Send && !x.Task.State.IsTerminal())
+            .SelectMany(x => x.Task.Files.Where(f => f.SourceRef is not null).Select(f => f.SourceRef!.Value)).ToHashSet();
+        foreach (var e in mine)
+        {
+            var t = e.Task;
+            if (t.Direction == Direction.Send)
+            {
+                foreach (var f in t.Files)
+                {
+                    if (f.SourceRef is { } r && !inUse.Contains(r) && _textCache.Owns(r))
+                    {
+                        _textCache.Delete(r);
+                    }
+                }
+            }
+            else
+            {
+                // 取消时已删除的临时文件再删一次没有副作用
+                var temps = t.Files.Where(f => f.State != FileState.Completed && f.TempRef is not null).Select(f => (f.Index, f.TempRef!.Value)).ToList();
+                if (temps.Count > 0)
+                {
+                    DeleteAfter(e.Receiver, temps);
+                }
+            }
+        }
+
+        // 撤销通知：内存中任务记下的，加上按对端记下的（含已移出内存的任务，R7）
+        var cancel = new List<NotifyKey>();
+        if (_notifiedKeys.Remove(peer, out var remembered))
+        {
+            cancel.AddRange(remembered.Keys);
+        }
+
+        foreach (var e in mine)
+        {
+            if (e.TransferNotified || e.RequestShown)
+            {
+                cancel.Add(new NotifyKey.Transfer(e.Id));
+            }
+
+            foreach (var i in e.FilesNotified)
+            {
+                cancel.Add(new NotifyKey.File(e.Id, i));
+            }
+        }
+
+        foreach (var k in cancel.Distinct())
+        {
+            _notifier.Cancel(k);
+        }
+
+        Publish();
+    }
+
+    /// <summary>T6：内存中只保留全部未结束的任务和最近结束的 SettledKept 个任务；更早结束的移出 Tasks（界面从 TaskStore 读取）。</summary>
+    private void TrimSettled()
+    {
+        if (_settled.Count <= _timings.SettledKept)
+        {
+            return;
+        }
+
+        while (_settled.Count > _timings.SettledKept)
+        {
+            var id = _settled.GetAt(0).Key;
+            _settled.RemoveAt(0);
+            if (_entries.Remove(id, out var e))
+            {
+                Dispose(e);
+            }
+        }
+
+        Publish();
     }
 
     private static long Transferred(TransferTask t) => t.Files.Sum(f => f.State.IsTerminal() ? f.Size : f.Persisted);
@@ -1483,9 +1964,13 @@ public sealed class FileTransferEngine : IDisposable
             {
                 case FileState.Completed when t.Direction == Direction.Receive && f.StoredRef is { } stored:
                     _notifier.FileCompleted(new NotifyKey.File(t.TransferId, f.Index), name, f.FinalName ?? f.OriginalName, stored);
+                    RememberNotified(t.Peer, new NotifyKey.File(t.TransferId, f.Index));
+                    e.FilesNotified.Add(f.Index);
                     break;
                 case FileState.ReadFailed or FileState.ChecksumFailed or FileState.WriteFailed:
                     _notifier.Problem(new NotifyKey.File(t.TransferId, f.Index), name, f.OriginalName, StateName(f.State));
+                    RememberNotified(t.Peer, new NotifyKey.File(t.TransferId, f.Index));
+                    e.FilesNotified.Add(f.Index);
                     break;
             }
         }
@@ -1494,6 +1979,8 @@ public sealed class FileTransferEngine : IDisposable
         {
             var file = t.Files.FirstOrDefault(f => !f.State.IsTerminal())?.OriginalName;
             _notifier.Problem(new NotifyKey.Transfer(t.TransferId), name, file, $"INTERRUPTED:{ReasonName(t.Interrupt?.Reason)}");
+            RememberNotified(t.Peer, new NotifyKey.Transfer(t.TransferId));
+            e.TransferNotified = true;
         }
 
         if (t.State == TaskState.Running)
@@ -1556,6 +2043,13 @@ public sealed class FileTransferEngine : IDisposable
     private static TransferTaskView View(Entry e, long now)
     {
         var t = e.Task;
+
+        // 已结束的任务快照不再变化：复用，发布的开销只随未结束的任务增长（T6）
+        if (t.State.IsTerminal() && e.SettledView is { } cached && ReferenceEquals(cached.Task, t))
+        {
+            return cached;
+        }
+
         var total = t.Files.Sum(f => f.Size);
         var done = Transferred(t);
         var running = t.State == TaskState.Running;
@@ -1571,7 +2065,13 @@ public sealed class FileTransferEngine : IDisposable
                 ? new Progress(filePercent, fileDone, f.Size, p.BytesPerSec, Math.Max(0, f.Size - fileDone) / p.BytesPerSec)
                 : new Progress(filePercent, fileDone, f.Size, 0, null);
         });
-        return new TransferTaskView(t, p, new ValueList<Progress>(files), e.CheckingPrefix);
+        var view = new TransferTaskView(t, p, new ValueList<Progress>(files), e.CheckingPrefix);
+        if (t.State.IsTerminal())
+        {
+            e.SettledView = view;
+        }
+
+        return view;
     }
 
     /// <summary>在单调时钟到达“现在 + ms”时投递 make()；到期时刻在调用时确定，与任务何时开始运行无关。</summary>
@@ -1596,6 +2096,11 @@ public sealed class FileTransferEngine : IDisposable
                 catch (OperationCanceledException)
                 {
                 }
+                finally
+                {
+                    // 计时结束（到期或被取消）即释放（T4）；之后的 CancelTimer 忽略 ObjectDisposedException
+                    cts.Dispose();
+                }
             },
             CancellationToken.None);
         return cts;
@@ -1615,26 +2120,39 @@ public sealed class FileTransferEngine : IDisposable
     private string PeerName(DeviceId peer, Session? session) =>
         _trust.Get(peer)?.DisplayName ?? session?.Peer.DisplayName ?? string.Empty;
 
-    /// <summary>读出临时文件 [0, upTo)（null 表示全部）的哈希；读不出或长度不足时返回 null（E4：按 None 处理）。</summary>
-    private (long Length, IncrementalHash Hash)? HashTemp(TempRef r, long? upTo)
+    /// <summary>
+    /// 读出临时文件 [0, upTo)（null 表示全部）的哈希；读不出、端口抛出异常或长度不足时返回 null（E4：按 None 处理）。
+    /// 每读一块检查一次 ct：续传被中止时抛出 OperationCanceledException，尽快停止（T1）。
+    /// </summary>
+    private (long Length, IncrementalHash Hash)? HashTemp(TempRef r, long? upTo, CancellationToken ct = default)
     {
-        if (_storage.OpenRead(r) is not ReadResult<IChunkReader>.Ok ok)
+        IChunkReader reader;
+        try
+        {
+            if (_storage.OpenRead(r) is not ReadResult<IChunkReader>.Ok ok)
+            {
+                return null;
+            }
+
+            reader = ok.Value;
+        }
+        catch (Exception x) when (x is not OperationCanceledException)
         {
             return null;
         }
 
-        var reader = ok.Value;
+        var md = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var done = false;
         try
         {
-            var md = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var buf = new byte[_timings.ChunkBytes];
             long total = 0;
             while (upTo is null || total < upTo)
             {
+                ct.ThrowIfCancellationRequested();
                 var want = upTo is { } u ? (int)Math.Min(buf.Length, u - total) : buf.Length;
                 if (reader.Read(buf.AsSpan(0, want)) is not ReadResult<int>.Ok n)
                 {
-                    md.Dispose();
                     return null;
                 }
 
@@ -1649,15 +2167,30 @@ public sealed class FileTransferEngine : IDisposable
 
             if (upTo is { } need && total < need)
             {
-                md.Dispose();
                 return null;
             }
 
+            done = true;
             return (total, md);
+        }
+        catch (Exception x) when (x is not OperationCanceledException)
+        {
+            return null;
         }
         finally
         {
-            reader.Close();
+            if (!done)
+            {
+                md.Dispose();
+            }
+
+            try
+            {
+                reader.Close();
+            }
+            catch (Exception x) when (x is not OperationCanceledException)
+            {
+            }
         }
     }
 
@@ -1728,7 +2261,34 @@ public sealed class FileTransferEngine : IDisposable
             var job = CancellationTokenSource.CreateLinkedTokenSource(_owner._cts.Token);
             _job = job;
             var ct = job.Token;
-            _ = Task.Run(() => RunAsync(g, index, r, offset, ct), CancellationToken.None);
+            _ = Task.Run(
+                async () =>
+                {
+                    try
+                    {
+                        await RunAsync(g, index, r, offset, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception x) when (x is not OperationCanceledException)
+                    {
+                        // 源文件端口抛出异常：按读取失败处理（14.7）
+                        bool current;
+                        lock (_buffer)
+                        {
+                            current = _gen == g;
+                        }
+
+                        if (current)
+                        {
+                            Post(new TransferEvent.SourceReadFailed(index));
+                        }
+                    }
+                    finally
+                    {
+                        // 读盘任务结束即释放（T4）
+                        job.Dispose();
+                    }
+                },
+                CancellationToken.None);
         }
 
         public void Stop()
@@ -1863,7 +2423,13 @@ public sealed class FileTransferEngine : IDisposable
             }
             finally
             {
-                reader.Close();
+                try
+                {
+                    reader.Close();
+                }
+                catch (Exception x) when (x is not OperationCanceledException)
+                {
+                }
             }
         }
     }
@@ -1889,7 +2455,9 @@ public sealed class FileTransferEngine : IDisposable
     {
         private readonly FileTransferEngine _owner;
         private readonly DirRef _dir;
-        private readonly IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> _prefix;
+
+        /// <summary>续传前得到的临时文件哈希状态（index → 状态），长度与续传起点一致时接着计算。</summary>
+        private readonly IReadOnlyDictionary<int, PrefixDigest> _prefix;
         private readonly Channel<WriteCmd> _queue = Channel.CreateUnbounded<WriteCmd>(new UnboundedChannelOptions { SingleReader = true });
 
         /// <summary>已入队、尚未写盘的数据字节数（窗口检查用）。</summary>
@@ -1906,7 +2474,7 @@ public sealed class FileTransferEngine : IDisposable
         private bool _failed;
         private volatile bool _isOpen = true;
 
-        public Receiver(FileTransferEngine owner, TransferId id, Session session, DirRef dir, IReadOnlyDictionary<int, (long Length, IncrementalHash Hash)> prefix, Task? previous)
+        public Receiver(FileTransferEngine owner, TransferId id, Session session, DirRef dir, IReadOnlyDictionary<int, PrefixDigest> prefix, Task? previous)
         {
             _owner = owner;
             Id = id;
@@ -1926,6 +2494,9 @@ public sealed class FileTransferEngine : IDisposable
 
         /// <summary>已判定结束的文件：队列中它的数据直接丢弃。</summary>
         public ConcurrentDictionary<int, bool> Dropped { get; } = new();
+
+        /// <summary>已提交为最终文件的文件：之后的删除命令不再删除它的临时文件引用（可能就是最终文件，T5）。</summary>
+        public ConcurrentDictionary<int, bool> Committed { get; } = new();
 
         // ---- 以下三项只在 actor 中访问 ----
 
@@ -1964,7 +2535,8 @@ public sealed class FileTransferEngine : IDisposable
             {
                 if (previous is not null)
                 {
-                    await previous.ConfigureAwait(false);
+                    // 上一次的写盘任务出错结束不影响本次（T2）
+                    await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 }
 
                 while (true)
@@ -1995,7 +2567,14 @@ public sealed class FileTransferEngine : IDisposable
 
                     while (_queue.Reader.TryRead(out var cmd))
                     {
-                        Process(cmd);
+                        try
+                        {
+                            Process(cmd);
+                        }
+                        catch (Exception x) when (x is not OperationCanceledException)
+                        {
+                            Fail(cmd, x);
+                        }
                     }
                 }
             }
@@ -2004,8 +2583,66 @@ public sealed class FileTransferEngine : IDisposable
             }
             finally
             {
+                KeepDigest();
+                try
+                {
+                    CloseWriter();
+                }
+                catch (Exception x) when (x is not OperationCanceledException)
+                {
+                }
+            }
+        }
+
+        /// <summary>
+        /// 处理一条命令时存储端口抛出异常（T2）：数据、结束与校验命令按该文件写入失败上报（任务进入“已中断”，保留临时文件），
+        /// 其余命令忽略（删除失败由 TempFileJanitor 兜底）。
+        /// </summary>
+        private void Fail(WriteCmd c, Exception x)
+        {
+            var index = c switch
+            {
+                WriteCmd.Chunk ch => ch.Index,
+                WriteCmd.End end => end.Index,
+                WriteCmd.Verify v => v.Index,
+                _ => -1,
+            };
+            if (index < 0 || _failed)
+            {
+                return;
+            }
+
+            _failed = true;
+            try
+            {
                 CloseWriter();
             }
+            catch (Exception y) when (y is not OperationCanceledException)
+            {
+            }
+
+            Post(new TransferEvent.WriteFailed(index, string.IsNullOrEmpty(x.Message) ? x.GetType().Name : x.Message));
+        }
+
+        /// <summary>结束时把当前文件的哈希状态交回 actor：临时文件长度不变时，下次续传不必从头重算（T1）。</summary>
+        private void KeepDigest()
+        {
+            if (_writer is null || _md is null || _temp is not { } t || _cur < 0)
+            {
+                return;
+            }
+
+            IncrementalHash copy;
+            try
+            {
+                copy = _md.Clone();
+            }
+            catch (Exception x) when (x is not OperationCanceledException)
+            {
+                return;
+            }
+
+            _owner.Post(new Cmd.DigestKept(this, _cur, new PrefixDigest(t, _persisted, copy)));
         }
 
         private void Process(WriteCmd c)
@@ -2061,6 +2698,11 @@ public sealed class FileTransferEngine : IDisposable
                     break;
                 case WriteCmd.Delete d:
                 {
+                    if (Committed.ContainsKey(d.Index))
+                    {
+                        return;
+                    }
+
                     var r = d.Ref ?? (_cur == d.Index ? _temp : null);
                     if (_cur == d.Index)
                     {
@@ -2093,7 +2735,7 @@ public sealed class FileTransferEngine : IDisposable
             {
                 digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             }
-            else if (_prefix.TryGetValue(index, out var p) && p.Length == offset)
+            else if (_prefix.TryGetValue(index, out var p) && p.Ref == r && p.Length == offset)
             {
                 digest = p.Hash.Clone();
             }
@@ -2172,6 +2814,11 @@ public sealed class FileTransferEngine : IDisposable
                     CommitResult.Failed c => new VerifyOutcome.CommitFailed(c.Detail),
                     _ => new VerifyOutcome.CommitFailed("unknown"),
                 };
+            if (outcome is VerifyOutcome.Committed)
+            {
+                Committed[v.Index] = true;
+            }
+
             Post(new TransferEvent.VerifyDone(v.Index, outcome));
         }
 

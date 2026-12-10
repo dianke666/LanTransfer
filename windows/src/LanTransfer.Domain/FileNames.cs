@@ -15,8 +15,11 @@ internal static class NameText
 {
     public const int MaxLength = 255;
 
+    private static readonly string[] ReservedDigits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00B9", "\u00B2", "\u00B3"];
+
+    /// <summary>Windows 保留设备名（D1）：COM0–COM9、LPT0–LPT9 与上标数字 ¹ ² ³（U+00B9、U+00B2、U+00B3）、CONIN$、CONOUT$。</summary>
     private static readonly HashSet<string> Reserved =
-        ["CON", "PRN", "AUX", "NUL", .. Enumerable.Range(1, 9).Select(i => $"COM{i}"), .. Enumerable.Range(1, 9).Select(i => $"LPT{i}")];
+        ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", .. ReservedDigits.Select(d => "COM" + d), .. ReservedDigits.Select(d => "LPT" + d)];
 
     /// <summary>按 profile 计量的长度（前提：不含 Unpaired_Surrogate）。</summary>
     public static int Length(string s, FsProfile profile) => profile == FsProfile.Windows ? s.Length : Encoding.UTF8.GetByteCount(s);
@@ -62,9 +65,18 @@ internal static class NameText
     {
         var dot = s.IndexOf('.', StringComparison.Ordinal);
         var head = (dot < 0 ? s : s[..dot]).TrimEnd(' ');
-        // 保留名都是 ASCII；只做 ASCII 大小写折叠，保证两端结果一致
-        return head.All(char.IsAscii) && Reserved.Contains(head.ToUpperInvariant());
+        // 只做 ASCII 大小写折叠（上标数字没有大小写），保证各端结果一致
+        return Reserved.Contains(AsciiUpper(head));
     }
+
+    private static string AsciiUpper(string s) => string.Create(s.Length, s, static (dst, src) =>
+    {
+        for (var i = 0; i < src.Length; i++)
+        {
+            var c = src[i];
+            dst[i] = c is >= 'a' and <= 'z' ? (char)(c - ('a' - 'A')) : c;
+        }
+    });
 }
 
 /// <summary>文件名处理（需求 16.4–16.10，设计 C3.1 的 S0–S2 与 L1–L4），与 Kotlin 侧 <c>FileNameSanitizer</c> 对应。</summary>

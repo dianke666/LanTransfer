@@ -83,8 +83,15 @@ public sealed class WindowsOutgoingTextCache : IOutgoingTextCache
 
         try
         {
+            // 只删除缓存根目录的直接子目录：引用直接位于根目录或更深层时拒绝，避免递归删掉整个缓存或其上级目录
             var dir = Path.GetDirectoryName(Path.GetFullPath(@ref.Value));
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            {
+                return false;
+            }
+
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(dir));
+            if (parent is null || !string.Equals(Path.TrimEndingDirectorySeparator(parent), Path.TrimEndingDirectorySeparator(_root), StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }

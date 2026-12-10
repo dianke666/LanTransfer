@@ -29,8 +29,10 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; 安装到 Program Files 与配置 Windows 防火墙规则均需要管理员权限（C7.4）
 PrivilegesRequired=admin
-; 关联单实例互斥体并在升级/卸载时自动关闭正在运行的实例
-AppMutex=Local\LanTransfer.SingleInstance
+; 关联单实例互斥体并在升级/卸载时自动关闭正在运行的实例。
+; Local\ 只能检测到当前会话中的实例；程序另外创建同名的 Global\ 标记互斥体（允许所有用户 SYNCHRONIZE），
+; 使其他用户会话中正在运行的实例也能被检测到。
+AppMutex=Local\LanTransfer.SingleInstance,Global\LanTransfer.SingleInstance
 CloseApplications=yes
 RestartApplications=no
 ; 仅简体中文，不弹出语言选择框（需求 1.5、C7.4）
@@ -51,6 +53,10 @@ Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 WinVersionTooLowError=局域网传输需要 Windows 10 版本 1809 及以上的 64 位（x64）系统。
 OnlyOnTheseArchitectures=局域网传输需要 Windows 10 版本 1809 及以上的 64 位（x64）系统。
 
+[CustomMessages]
+chinesesimplified.FirewallConfiguring=正在配置 Windows 防火墙规则...
+chinesesimplified.FirewallRepairFailed=未能配置 Windows 防火墙规则，其他设备可能无法发现或连接本机。%n%n安装已完成，可以稍后在程序主界面点击“修复防火墙规则”重试。
+
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -60,10 +66,28 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-; 安装完成后自动配置局域网 TCP / UDP 入站允许防火墙规则（需求 3.5、C7.3）
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--repair-firewall"; StatusMsg: "正在配置 Windows 防火墙规则..."; Flags: runhidden waituntilterminated
+; 防火墙规则在 [Code] 的 ssPostInstall 中配置并检查退出码（[Run] 条目无法检查退出码）
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; 卸载时删除本程序防火墙规则，保留 %LOCALAPPDATA%\LanTransfer 中的身份、信任列表、记录与接收文件（需求 3.5、C7.4）
+; 卸载时删除本程序防火墙规则，保留 %LOCALAPPDATA%\LanTransfer 中的身份、信任列表、记录与接收文件（需求 3.5、C7.4）。
+; --remove-firewall 删除 LanTransfer 规则组中的规则，以及系统“安全警报”弹窗为本程序生成的规则
+; （无分组、程序路径为本程序、名称为本程序的文件说明或文件名）；用户自己为本程序建立的其他规则保留不动。
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--remove-firewall"; RunOnceId: "LanTransferRemoveFirewall"; Flags: runhidden waituntilterminated
+
+[Code]
+{ 安装完成后自动配置局域网 TCP / UDP 入站允许防火墙规则（需求 3.5、C7.3）；失败时提示用户稍后在程序中修复 }
+procedure ConfigureFirewall();
+var
+  ResultCode: Integer;
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage('FirewallConfiguring');
+  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--repair-firewall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    SuppressibleMsgBox(CustomMessage('FirewallRepairFailed'), mbError, MB_OK, IDOK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    ConfigureFirewall();
+end;

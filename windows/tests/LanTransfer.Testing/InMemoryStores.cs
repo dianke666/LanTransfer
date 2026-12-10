@@ -120,12 +120,19 @@ public sealed class InMemoryTrustStore : ITrustStore
         }
     }
 
+    /// <summary>每次 <see cref="Get"/> 读取之后调用（测试用：在读取之后改动信任，模拟并发的解除配对）。</summary>
+    public Action<DeviceId> AfterGet { get; set; } = _ => { };
+
     public TrustedDevice? Get(DeviceId id)
     {
+        TrustedDevice? d;
         lock (_gate)
         {
-            return _devices.GetValueOrDefault(id);
+            d = _devices.GetValueOrDefault(id);
         }
+
+        AfterGet(id);
+        return d;
     }
 
     public StoreResult Upsert(TrustedDevice d) => Write("upsert", () => _devices[d.DeviceId] = d);
@@ -259,7 +266,8 @@ public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
                 all.AddRange(t.Files.Select(f => new HistoryRecord.File(new FileRecord(f, t.Peer, t.PeerName, t.Direction, t.RecordedAt, t.State, t.Interrupt))));
             }
 
-            return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(all.OrderBy(r => r.RecordedAt.UtcMs).ThenBy(r => r.Seq).Take(limit)));
+            // 与正式存储一致（D5）：取最新的 limit 条，按记录时间、再按插入顺序升序返回
+            return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(all.OrderBy(r => r.RecordedAt.UtcMs).ThenBy(r => r.Seq).TakeLast(limit)));
         }
     }
 
@@ -295,6 +303,27 @@ public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
     {
         db.Texts.Clear();
         db.Tasks.Clear();
+        return new StoreResult.Ok();
+    });
+
+    /// <summary>删除会话（D8）：该对端的全部文字、任务与文件行，以及它的 pending_cancel 行；与正式存储的同名方法一致。</summary>
+    public StoreResult DeletePeerRecords(DeviceId peer) => Write("deletePeerRecords", () =>
+    {
+        foreach (var key in db.Texts.Keys.Where(k => k.Peer == peer).ToList())
+        {
+            db.Texts.Remove(key);
+        }
+
+        foreach (var id in db.Tasks.Where(kv => kv.Value.Peer == peer).Select(kv => kv.Key).ToList())
+        {
+            db.Tasks.Remove(id);
+        }
+
+        foreach (var key in db.PendingCancelRows.Keys.Where(k => k.Peer == peer).ToList())
+        {
+            db.PendingCancelRows.Remove(key);
+        }
+
         return new StoreResult.Ok();
     });
 }

@@ -279,7 +279,7 @@ internal sealed class GatedConn(ITcpConn inner) : ITcpConn
 /// <summary>被测 Connection 与对面的 RawPeer，经内存网络上的一条 TCP 连接相连。</summary>
 internal sealed record ConnUnderTest(Connection Conn, RawPeer Peer, ITcpConn Wire)
 {
-    public static async Task<ConnUnderTest> CreateAsync(IClock clock, Role role = Role.Responder, SessionTimings? timings = null, Func<ITcpConn, ITcpConn>? wrap = null)
+    public static async Task<ConnUnderTest> CreateAsync(IClock clock, Role role = Role.Responder, SessionTimings? timings = null, Func<ITcpConn, ITcpConn>? wrap = null, Intent intent = Intent.Session)
     {
         var net = new InMemoryNetwork(clock.Time);
         var ia = Kit.Iface("wlan0", 192, 168, 1, 2);
@@ -293,7 +293,7 @@ internal sealed record ConnUnderTest(Connection Conn, RawPeer Peer, ITcpConn Wir
         var localSock = wrap is null ? raw : wrap(raw);
         var q = Kit.CipherQuad();
         var (mySend, myRecv, peerSend, peerRecv) = role == Role.Responder ? (q[2], q[3], q[0], q[1]) : (q[0], q[1], q[2], q[3]);
-        var conn = new Connection(localSock, new ConnReader(localSock), role, ProtocolVersion.Current, mySend, myRecv, clock, timings);
+        var conn = new Connection(localSock, new ConnReader(localSock), role, ProtocolVersion.Current, mySend, myRecv, clock, timings, intent);
         conn.Start();
         return new ConnUnderTest(conn, new RawPeer(peerSock, peerSend, peerRecv), localSock);
     }

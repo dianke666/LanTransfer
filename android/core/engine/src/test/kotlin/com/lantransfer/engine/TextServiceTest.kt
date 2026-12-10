@@ -22,6 +22,7 @@ import com.lantransfer.protocol.TextAck
 import com.lantransfer.protocol.TextCorrupt
 import com.lantransfer.testing.Gens
 import com.lantransfer.testing.Pbt
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContain
@@ -33,10 +34,12 @@ import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldMatch
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.property.checkAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
 private fun TestScope.moveTo(t: Long) {
     val dt = t - testScheduler.currentTime
@@ -357,6 +360,171 @@ class TextServiceTest : FunSpec({
         }
     }
 
+    context("内存上限（S6）") {
+        test("已送达的消息不再保留在发送状态表中；迟到的 TEXT_ACK / TEXT_CORRUPT 与重试都不起作用") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val ids = (1..5).map { sentId(w.a.service.send(w.b.d.id, "第 $it 条")) }
+                runCurrent()
+                ids.forEach { w.a.statusOf(w.b.d, it) shouldBe TextStatus.DELIVERED }
+                w.a.service.outgoingCount shouldBe 0
+                val sb = w.b.d.manager.session(w.a.d.id).shouldNotBeNull()
+                sb.send(TextCorrupt(ids[0]))
+                sb.send(TextAck(ids[1]))
+                w.a.service.retry(ids[2])
+                runCurrent()
+                ids.forEach {
+                    w.a.statusOf(w.b.d, it) shouldBe TextStatus.DELIVERED
+                    w.a.history.findText(w.b.d.id, it).shouldNotBeNull().status shouldBe TextStatus.DELIVERED
+                }
+                w.b.items(w.a.d) shouldHaveSize 5
+            }
+        }
+
+        test("启动恢复时已送达的记录不进入发送状态表，发送失败的仍可重试") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val failed = TextRecord(0, w.b.d.id, "B", messageIdOf(5), Direction.SEND, Bytes.of(utf8("失败的")), 1_000, RecordTime(1_000, 480), TextStatus.FAILED)
+                w.a.history.appendText(failed)
+                w.a.history.appendText(failed.copy(messageId = messageIdOf(6), status = TextStatus.DELIVERED))
+                w.a.service.restoreOnStartup()
+                w.a.service.outgoingCount shouldBe 1
+                w.a.items(w.b.d).map { it.status } shouldBe listOf(TextStatus.FAILED, TextStatus.DELIVERED)
+                w.a.service.retry(messageIdOf(5))
+                runCurrent()
+                w.a.statusOf(w.b.d, messageIdOf(5)) shouldBe TextStatus.DELIVERED
+                w.a.service.outgoingCount shouldBe 0
+            }
+        }
+
+        test("已显示集合只保留最近的已保存条目；移出的消息重发时由 History_Store 去重，只回复 TEXT_ACK、不重复显示（11.8）") {
+            runTest {
+                val w = TextWorld(this, aDispatch = false)
+                runCurrent()
+                w.b.service.shownSavedLimit = 3
+                val s = w.openAB()
+                for (n in 1..5) {
+                    s.send(rawText(n, utf8("m$n")))
+                    runCurrent()
+                    s.incoming.receive() shouldBe TextAck(messageIdOf(n))
+                }
+                w.b.service.shownCount shouldBe 3
+                s.send(rawText(1, utf8("m1")))
+                s.send(rawText(5, utf8("m5")))
+                runCurrent()
+                s.incoming.receive() shouldBe TextAck(messageIdOf(1))
+                s.incoming.receive() shouldBe TextAck(messageIdOf(5))
+                w.b.items(w.a.d).map { it.text } shouldBe listOf("m1", "m2", "m3", "m4", "m5")
+                w.b.textRecords() shouldHaveSize 5
+                w.b.service.shownCount shouldBe 3
+            }
+        }
+
+        test("写库失败、只显示过的消息不受上限影响，重发时不重复显示（20.8）") {
+            runTest {
+                val w = TextWorld(this, aDispatch = false)
+                runCurrent()
+                w.b.service.shownSavedLimit = 1
+                val s = w.openAB()
+                w.b.db.failWrites = { it == "appendText" }
+                s.send(rawText(1, utf8("存不下")))
+                runCurrent()
+                w.b.db.failWrites = { false }
+                for (n in 2..4) {
+                    s.send(rawText(n, utf8("m$n")))
+                    runCurrent()
+                    s.incoming.receive() shouldBe TextAck(messageIdOf(n))
+                }
+                w.b.service.shownCount shouldBe 2
+                w.b.db.failWrites = { it == "appendText" }
+                s.send(rawText(1, utf8("存不下")))
+                runCurrent()
+                w.b.items(w.a.d).count { it.key.messageId == messageIdOf(1) } shouldBe 1
+            }
+        }
+    }
+
+    context("actor 兜底（S5）") {
+        test("处理命令时抛出异常：调用方得到异常而不是无限等待，actor 继续处理后面的命令") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                w.a.db.failWrites = { if (it == "appendText") throw IllegalStateException("boom") else false }
+                shouldThrow<IllegalStateException> { w.a.service.send(w.b.d.id, "x") }
+                runCurrent()
+                w.a.notices shouldContain TextNotice.StoreFailed("internal error: IllegalStateException")
+                w.a.db.failWrites = { false }
+                val id = sentId(w.a.service.send(w.b.d.id, "恢复后"))
+                runCurrent()
+                w.a.statusOf(w.b.d, id) shouldBe TextStatus.DELIVERED
+            }
+        }
+
+        test("R8：scope 仍在运行时端口抛出 CancellationException：按这一条命令失败处理，actor 继续处理后面的命令") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val sending = TextRecord(0, w.b.d.id, "B", messageIdOf(6), Direction.SEND, Bytes.of(utf8("x")), 1_000, RecordTime(1_000, 480), TextStatus.SENDING)
+                w.a.history.appendText(sending)
+                w.a.db.failWrites = { if (it == "updateTextStatus") throw CancellationException("port") else false }
+                withTimeout(5_000) { w.a.service.restoreOnStartup() }
+                w.a.db.failWrites = { false }
+                val id = sentId(withTimeout(5_000) { w.a.service.send(w.b.d.id, "之后") })
+                runCurrent()
+                w.a.statusOf(w.b.d, id) shouldBe TextStatus.DELIVERED
+            }
+        }
+
+        test("R8：发送时端口抛出 CancellationException：调用方得到普通异常（不会被当作自己被取消），之后照常发送") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                w.a.db.failWrites = { if (it == "appendText") throw CancellationException("port") else false }
+                val e = shouldThrow<IllegalStateException> { w.a.service.send(w.b.d.id, "x") }
+                // CancellationException 本身也是 IllegalStateException：确认交给调用方的不是取消异常
+                (e is CancellationException) shouldBe false
+                w.a.db.failWrites = { false }
+                val id = sentId(w.a.service.send(w.b.d.id, "之后"))
+                runCurrent()
+                w.a.statusOf(w.b.d, id) shouldBe TextStatus.DELIVERED
+            }
+        }
+
+        test("启动恢复中抛出异常：restoreOnStartup 仍然返回；之后的 forget 照常完成") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val sending = TextRecord(0, w.b.d.id, "B", messageIdOf(5), Direction.SEND, Bytes.of(utf8("x")), 1_000, RecordTime(1_000, 480), TextStatus.SENDING)
+                w.a.history.appendText(sending)
+                w.a.db.failWrites = { if (it == "updateTextStatus") throw IllegalStateException("boom") else false }
+                w.a.service.restoreOnStartup()
+                w.a.db.failWrites = { false }
+                w.a.service.forget(setOf(TextKey(w.b.d.id, messageIdOf(5))))
+                runCurrent()
+                w.a.notices shouldContain TextNotice.StoreFailed("internal error: IllegalStateException")
+            }
+        }
+
+        test("剪贴板端口抛出异常时按自动复制失败处理，之后的复制照常进行") {
+            runTest {
+                val w = TextWorld(this, aDispatch = false)
+                runCurrent()
+                w.b.settings.update { it.copy(autoCopy = true) }
+                val s = w.openAB()
+                w.b.clipboard.throwOnWrite = true
+                s.send(rawText(1, utf8("一")))
+                runCurrent()
+                w.b.notices shouldContain TextNotice.AutoCopyFailed
+                w.b.clipboard.throwOnWrite = false
+                s.send(rawText(2, utf8("二")))
+                runCurrent()
+                w.b.clipboard.content shouldBe "二"
+            }
+        }
+    }
+
     context("启动恢复与清空（M3.1、20.5）") {
         test("发送中的记录恢复为发送失败并可重试；清空后迟到的应答不再创建记录") {
             runTest {
@@ -383,6 +551,47 @@ class TextServiceTest : FunSpec({
                 runCurrent()
                 w.a.items(w.b.d).shouldBeEmpty()
                 w.a.history.findText(w.b.d.id, id).shouldBeNull()
+            }
+        }
+
+        test("forgetPeer（D8）：清掉该对端的会话条目、发送状态、已显示集合与待发送队列，撤下它的文字通知；其他对端不受影响") {
+            runTest {
+                val w = TextWorld(this, bDispatch = false)
+                runCurrent()
+                w.a.lifecycle.setBackground(true)
+                val sb = w.openAB().let { w.b.d.manager.session(w.a.d.id).shouldNotBeNull() }
+                val pending = sentId(w.a.service.send(w.b.d.id, "等待应答"))
+                runCurrent()
+                sb.incoming.receive().shouldBeInstanceOf<Text>().messageId shouldBe pending
+                sb.send(rawText(1, utf8("来自 B")))
+                runCurrent()
+                sb.incoming.receive() shouldBe TextAck(messageIdOf(1))
+                val stranger = deviceIdOf(9)
+                val other = sentId(w.a.service.send(stranger, "给别人"))
+                runCurrent()
+                w.a.items(w.b.d) shouldHaveSize 2
+                w.a.notifier.active.keys shouldContain NotifyKey.Text(w.b.d.id, messageIdOf(1))
+
+                w.a.service.forgetPeer(w.b.d.id)
+                w.a.items(w.b.d).shouldBeEmpty()
+                w.a.notifier.active.keys.filterIsInstance<NotifyKey.Text>().none { it.peer == w.b.d.id } shouldBe true
+                w.a.service.outgoingCount shouldBe 1 // 只剩发给 stranger 的
+                w.a.service.shownCount shouldBe 0
+                // 迟到的应答不再影响任何状态；记录由调用方另行删除
+                sb.send(TextAck(pending))
+                runCurrent()
+                w.a.items(w.b.d).shouldBeEmpty()
+                w.a.service.conversation(stranger).value.single().key.messageId shouldBe other
+                // 删除记录后对方重发同一条消息：按新消息显示
+                w.a.history.deletePeerRecords(w.b.d.id)
+                sb.send(rawText(1, utf8("来自 B")))
+                runCurrent()
+                sb.incoming.receive() shouldBe TextAck(messageIdOf(1))
+                w.a.items(w.b.d).single().text shouldBe "来自 B"
+                // 会话可以继续使用
+                val again = sentId(w.a.service.send(w.b.d.id, "再来一条"))
+                runCurrent()
+                sb.incoming.receive().shouldBeInstanceOf<Text>().messageId shouldBe again
             }
         }
 

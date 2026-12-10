@@ -87,7 +87,12 @@ public enum TextReducer: Sendable {
             ])
 
         case .ackReceived(let key):
-            return transition(s, key: key, to: .delivered) { $0 == .sending || $0 == .failed }
+            // 已送达是终态：写入状态后从内存移除，不再保留正文（之后迟到的 ACK / CORRUPT 找不到条目，按无操作处理）
+            guard let item = s.outgoing[key], item.status == .sending || item.status == .failed else {
+                return Step(state: s)
+            }
+            s.outgoing.removeValue(forKey: key)
+            return Step(state: s, effects: [.saveStatus(key: key, status: .delivered)])
 
         case .corruptReceived(let key):
             return transition(s, key: key, to: .failed) { $0 == .sending }
@@ -111,6 +116,10 @@ public enum TextReducer: Sendable {
                 let nextStatus: TextStatus = (r.status == .sending) ? .failed : r.status
                 if nextStatus != r.status {
                     effects.append(.saveStatus(key: key, status: nextStatus))
+                }
+                // 已送达的消息不再需要发送状态，也不保留正文
+                if nextStatus == .delivered {
+                    continue
                 }
                 s.outgoing[key] = OutgoingText(
                     key: key,

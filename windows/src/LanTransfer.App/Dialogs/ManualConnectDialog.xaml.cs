@@ -96,6 +96,13 @@ public partial class ManualConnectDialog : Window
                     break;
             }
         }
+        catch (Exception ex)
+        {
+            // async void 事件处理：异常不能抛出到界面线程之外，记录后在对话框内提示
+            App.Log.Write("manual-connect", "手动连接失败", ex);
+            ResultBannerText.Text = UiText.ToastUnexpectedError;
+            ResultBanner.Visibility = Visibility.Visible;
+        }
         finally
         {
             ConnectBtn.IsEnabled = true;

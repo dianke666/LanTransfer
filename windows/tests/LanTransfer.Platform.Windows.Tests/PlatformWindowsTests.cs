@@ -109,6 +109,53 @@ public sealed class PlatformWindowsTests : IDisposable
         }
     }
 
+    [Fact]
+    public void DeletePeerRecords_removes_only_that_peer_and_RecentForPeer_keeps_finished_tasks()
+    {
+        using var db = new SqliteDatabase(Path.Combine(_tempDir, "peer.db"), new FakeClock());
+        var history = new SqliteHistoryStore(db);
+        var tasks = new SqliteTaskStore(db);
+        var peerA = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x01, 16).ToArray()));
+        var peerB = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x02, 16).ToArray()));
+
+        TextRecord Text(DeviceId peer, byte b) =>
+            new(0, peer, "p", new MessageId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray())), Direction.Send, Bytes.Of(StrictUtf8.Encode("hi")), 1, new RecordTime(1, 0), TextStatus.Delivered);
+
+        TransferTask Task(DeviceId peer, byte b, long at)
+        {
+            var tid = new TransferId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray()));
+            var f = new TransferFile(tid, 0, 0, $"f{b}.bin", 8, "application/octet-stream", null, FileState.Completed, 8);
+            return new TransferTask(tid, peer, "p", Direction.Receive, TaskState.Completed, null, DirRef.Default.Instance, new RecordTime(at, 0), at, new ValueList<TransferFile>([f]));
+        }
+
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Text(peerA, 10)));
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Text(peerB, 11)));
+        var a1 = Task(peerA, 20, 100);
+        var a2 = Task(peerA, 21, 200);
+        var b1 = Task(peerB, 22, 150);
+        foreach (var t in new[] { a1, a2, b1 })
+        {
+            Assert.IsType<StoreResult.Ok>(tasks.Save(t));
+        }
+
+        // 已结束的任务也能按对端取出，按记录时间升序，limit 取最近的
+        Assert.Equal([a1.TransferId, a2.TransferId], tasks.RecentForPeer(peerA, 10).Select(t => t.TransferId).ToArray());
+        Assert.Equal([a2.TransferId], tasks.RecentForPeer(peerA, 1).Select(t => t.TransferId).ToArray());
+        Assert.Single(tasks.RecentForPeer(peerA, 10)[0].Files);
+
+        Assert.IsType<StoreResult.Ok>(history.DeletePeerRecords(peerA));
+        Assert.Empty(tasks.RecentForPeer(peerA, 10));
+        var left = Assert.IsType<ListResult<HistoryRecord>.Ok>(history.List()).Items;
+        Assert.Equal(2, left.Count);
+        Assert.All(left, r => Assert.Equal(peerB, r switch
+        {
+            HistoryRecord.Text t => t.Record.Peer,
+            HistoryRecord.File f => f.Record.Peer,
+            _ => default,
+        }));
+        Assert.NotNull(tasks.Get(b1.TransferId));
+    }
+
     // Feature: lan-file-transfer, Property 49: 信任列表存储
     // Validates: Requirements 9.1, 9.3, 9.9
     [Fact]

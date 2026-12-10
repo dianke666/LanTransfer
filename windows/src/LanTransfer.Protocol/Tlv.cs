@@ -119,19 +119,23 @@ internal sealed class TlvWriter
 /// <summary>
 /// 已解析的 TLV Struct：构造时检查 tag 严格递增、每个字段不越界、字段恰好填满缓冲区（规范 2.2 第 1、5 条）。
 /// 读取已知字段时检查类型长度；未知 tag 不会被读取，因而被跳过（第 4 条）。
+/// 字段表的大小等于实际字段数（第一遍校验并计数，第二遍记录位置），按 tag 二分查找；不按 256 个 tag 预分配。
 /// </summary>
 internal sealed class TlvStruct
 {
     private readonly byte[] _buf;
-    private readonly int[] _starts = new int[256];
-    private readonly int[] _lengths = new int[256];
+
+    // 各字段的 tag（严格递增）、值的起点与长度，下标一一对应
+    private readonly int[] _tags;
+    private readonly int[] _starts;
+    private readonly int[] _lengths;
 
     public TlvStruct(byte[] buf, int offset, int length)
     {
         _buf = buf;
-        Array.Fill(_starts, -1);
-        var pos = offset;
         var end = offset + length;
+        var count = 0;
+        var pos = offset;
         var lastTag = -1;
         while (pos < end)
         {
@@ -153,28 +157,66 @@ internal sealed class TlvStruct
             }
 
             lastTag = tag;
-            _starts[tag] = pos + 5;
-            _lengths[tag] = (int)len;
+            count++;
             pos += 5 + (int)len;
+        }
+
+        if (count == 0)
+        {
+            _tags = [];
+            _starts = [];
+            _lengths = [];
+            return;
+        }
+
+        _tags = new int[count];
+        _starts = new int[count];
+        _lengths = new int[count];
+
+        // 第一遍已校验全部字段头，这里只记录位置
+        pos = offset;
+        for (var i = 0; i < count; i++)
+        {
+            _tags[i] = buf[pos];
+            _lengths[i] = (int)BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(pos + 1, 4));
+            _starts[i] = pos + 5;
+            pos += 5 + _lengths[i];
         }
     }
 
-    public bool Has(int tag) => _starts[tag] >= 0;
+    public bool Has(int tag) => IndexOf(tag) >= 0;
 
-    public int Length(int tag) => _lengths[tag];
+    /// <summary>字段值的长度；字段不存在时为 0。</summary>
+    public int Length(int tag)
+    {
+        var i = IndexOf(tag);
+        return i >= 0 ? _lengths[i] : 0;
+    }
 
-    private int StartOf(int tag, string name) =>
-        Has(tag) ? _starts[tag] : throw new MalformedException($"missing field {tag} ({name})");
+    /// <summary>字段在表中的下标；不存在时为负数。</summary>
+    private int IndexOf(int tag) => Array.BinarySearch(_tags, tag);
+
+    private int IndexOrThrow(int tag, string name)
+    {
+        var i = IndexOf(tag);
+        return i >= 0 ? i : throw new MalformedException($"missing field {tag} ({name})");
+    }
 
     private ReadOnlySpan<byte> Fixed(int tag, string name, int size)
     {
-        var start = StartOf(tag, name);
-        if (_lengths[tag] != size)
+        var i = IndexOrThrow(tag, name);
+        if (_lengths[i] != size)
         {
-            throw new MalformedException($"field {tag} ({name}) must be {size} bytes, got {_lengths[tag]}");
+            throw new MalformedException($"field {tag} ({name}) must be {size} bytes, got {_lengths[i]}");
         }
 
-        return _buf.AsSpan(start, size);
+        return _buf.AsSpan(_starts[i], size);
+    }
+
+    private ReadOnlySpan<byte> Value(int tag, string name)
+    {
+        var i = IndexOrThrow(tag, name);
+        return _buf.AsSpan(_starts[i], _lengths[i]);
     }
 
     public byte U8(int tag, string name) => Fixed(tag, name, 1)[0];
@@ -191,14 +233,14 @@ internal sealed class TlvStruct
 
     public long? OptI64(int tag, string name) => Has(tag) ? I64(tag, name) : null;
 
-    public Bytes Bytes(int tag, string name) => Protocol.Bytes.Of(_buf.AsSpan(StartOf(tag, name), _lengths[tag]));
+    public Bytes Bytes(int tag, string name) => Protocol.Bytes.Of(Value(tag, name));
 
     public Bytes BytesFixed(int tag, string name, int size) => Protocol.Bytes.Of(Fixed(tag, name, size));
 
     public Bytes16 Bytes16(int tag, string name) => Protocol.Bytes16.Of(Fixed(tag, name, Protocol.Bytes16.Size));
 
     public string String(int tag, string name) =>
-        StrictUtf8.Decode(_buf.AsSpan(StartOf(tag, name), _lengths[tag])) ?? throw new MalformedException($"field {tag} ({name}) is not valid UTF-8");
+        StrictUtf8.Decode(Value(tag, name)) ?? throw new MalformedException($"field {tag} ({name}) is not valid UTF-8");
 
     public string? OptString(int tag, string name) => Has(tag) ? String(tag, name) : null;
 
@@ -211,18 +253,34 @@ internal sealed class TlvStruct
             : throw new MalformedException($"field {tag} ({name}) has undefined value {code}");
     }
 
-    public List<TlvStruct> List(int tag, string name)
+    /// <summary>
+    /// List&lt;Struct&gt;（规范 2.3）。元素数超过 <paramref name="maxCount"/> 时在解析任何元素之前报错（D2：每条消息解码的元素数有上限）；
+    /// 每个元素至少占 4 字节的长度头，count 超过剩余字节能容纳的个数时同样直接报错。
+    /// </summary>
+    public List<TlvStruct> List(int tag, string name, int maxCount)
     {
-        var p = StartOf(tag, name);
-        var end = p + _lengths[tag];
-        if (_lengths[tag] < 4)
+        var idx = IndexOrThrow(tag, name);
+        var p = _starts[idx];
+        var size = _lengths[idx];
+        var end = p + size;
+        if (size < 4)
         {
             throw new MalformedException($"list {tag} ({name}) truncated");
         }
 
         var count = BinaryPrimitives.ReadUInt32BigEndian(_buf.AsSpan(p, 4));
+        if (count > (uint)maxCount)
+        {
+            throw new MalformedException($"list {tag} ({name}) has {count} elements, limit {maxCount}");
+        }
+
+        if (count > (uint)(size - 4) / 4)
+        {
+            throw new MalformedException($"list {tag} ({name}) element header truncated");
+        }
+
         var pos = p + 4;
-        var items = new List<TlvStruct>();
+        var items = new List<TlvStruct>((int)count);
         for (var i = 0L; i < count; i++)
         {
             if (end - pos < 4)

@@ -61,7 +61,6 @@ object Routes {
 @Composable
 fun MainShell(
     viewModel: MainViewModel,
-    initialTabRoute: String? = null,
 ) {
     val ctx = LocalContext.current
     val state by viewModel.state.collectAsState()
@@ -83,10 +82,13 @@ fun MainShell(
         }
     }
 
-    LaunchedEffect(initialTabRoute) {
-        if (initialTabRoute != null) {
-            navController.navigate(initialTabRoute) {
+    // 通知等入口要求切换标签页（A13：每次都生效，onNewIntent 送达的也一样）
+    LaunchedEffect(Unit) {
+        viewModel.tabEvents.collect { route ->
+            navController.navigate(route) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                 launchSingleTop = true
+                restoreState = true
             }
         }
     }
@@ -165,6 +167,7 @@ fun MainShell(
                     DevicesScreen(
                         state = state,
                         onSelectDevice = viewModel::selectDevice,
+                        onDeleteConversation = viewModel::requestDeleteConversation,
                         onCopyAddress = viewModel::copyText,
                         onOpenScanQr = { navController.navigate(Routes.QR_SCAN) },
                         onOpenShowQr = { navController.navigate(Routes.QR_SHOW) },
@@ -200,6 +203,10 @@ fun MainShell(
                     )
                 }
                 composable(Routes.CONVERSATION) {
+                    // 没有会话对端（不应出现）时回到设备列表，不显示空白的禁用页面（A14）
+                    LaunchedEffect(state.activePeerId) {
+                        if (state.activePeerId == null) navController.popBackStack()
+                    }
                     ConversationScreen(
                         state = state,
                         onBack = { navController.popBackStack() },
@@ -216,6 +223,7 @@ fun MainShell(
                         onCancelTask = viewModel::cancelTransfer,
                         onOpenFile = viewModel::openStoredFile,
                         onRevealFile = viewModel::revealStoredFile,
+                        onConsumeShareDraft = viewModel::consumeShareDraft,
                     )
                 }
                 composable(Routes.QR_SHOW) {
@@ -411,6 +419,20 @@ private fun GlobalAlertDialog(alert: AppAlert, viewModel: MainViewModel) {
                     onClick = { viewModel.confirmUnpair(alert.device) },
                     colors = ButtonDefaults.buttonColors(containerColor = colors.danger),
                 ) { Text(UiText.btnUnpair(ctx)) }
+            },
+            dismissButton = { TextButton(onClick = viewModel::dismissAlert) { Text(UiText.btnCancel(ctx)) } },
+        )
+
+        is AppAlert.ConfirmDeleteConversation -> AlertDialog(
+            onDismissRequest = viewModel::dismissAlert,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text(UiText.dialogDeleteConversationTitle(ctx)) },
+            text = { Text(UiText.dialogDeleteConversationDesc(ctx, alert.peerName)) },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmDeleteConversation(alert.peerId) },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger),
+                ) { Text(UiText.btnDelete(ctx)) }
             },
             dismissButton = { TextButton(onClick = viewModel::dismissAlert) { Text(UiText.btnCancel(ctx)) } },
         )

@@ -36,6 +36,7 @@ import com.lantransfer.protocol.StrictUtf8
 import com.lantransfer.protocol.Text
 import com.lantransfer.protocol.TextAck
 import com.lantransfer.protocol.TextCorrupt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import java.time.ZoneOffset
@@ -125,11 +127,28 @@ class TextService(
 
     private var state = TextState()
 
-    /**
-     * 本次运行中已显示过的收到的文字 → 是否已写入 History_Store（C1.12 的“已显示集合”）。写库失败时仍然显示，
+    /*
+     * 本次运行中已显示过的收到的文字（C1.12 的“已显示集合”），分为未保存与已保存两部分。写库失败时仍然显示，
      * 发送方因收不到 ACK 而重试时不再重复显示（20.8）；已保存的消息此后只回复 TEXT_ACK，即使记录已被删除也不重新保存。
+     * 已保存部分只保留最近使用的 shownSavedLimit 条（S6）：更早的消息重发时由 History_Store 的 UNIQUE 去重（11.8）。
      */
-    private val shown = HashMap<TextKey, Boolean>()
+
+    /** 写库失败、只在内存中显示过的收到的文字（只在 History_Store 写入失败时出现）。 */
+    private val shownUnsaved = HashSet<TextKey>()
+
+    /** 已写入 History_Store 的收到的文字，按最近使用排序。 */
+    private val shownSaved = object : LinkedHashMap<TextKey, Unit>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TextKey, Unit>?): Boolean = size > shownSavedLimit
+    }
+
+    /** 已显示集合中已保存部分的上限（测试可调小）。 */
+    internal var shownSavedLimit = SHOWN_SAVED_LIMIT
+
+    /** 已显示集合的当前大小（测试观测点，只在 actor 空闲时读取）。 */
+    internal val shownCount: Int get() = shownSaved.size + shownUnsaved.size
+
+    /** 内存中的发送状态条目数（测试观测点，只在 actor 空闲时读取）。 */
+    internal val outgoingCount: Int get() = state.outgoing.size
 
     /** 每个对端一个发送队列，保证同一对端的文字按点击顺序入队。 */
     private val outboxes = HashMap<DeviceId, Channel<Outgoing>>()
@@ -147,16 +166,25 @@ class TextService(
 
         /** [keys] 为 null 表示全部。 */
         class Forget(val keys: Set<TextKey>?, val done: CompletableDeferred<Unit>) : Cmd
+
+        class ForgetPeer(val peer: DeviceId, val done: CompletableDeferred<Unit>) : Cmd
     }
 
     /** 待发出的 TEXT 与它的 10 s 截止时刻（单调时钟）。 */
     private class Outgoing(val msg: Text, val deadline: Long)
 
     init {
-        scope.launch { for (cmd in inbox) handle(cmd) }
+        scope.launch { for (cmd in inbox) handleSafely(cmd) }
         scope.launch {
             for (s in copies) {
-                if (clipboard.writeText(s) is ClipWrite.Failed) noticeFlow.tryEmit(TextNotice.AutoCopyFailed)
+                val r = try {
+                    clipboard.writeText(s)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ClipWrite.Failed // 兜底：剪贴板端口抛出异常时按写入失败处理，不让复制队列停止
+                }
+                if (r is ClipWrite.Failed) noticeFlow.tryEmit(TextNotice.AutoCopyFailed)
             }
         }
     }
@@ -206,6 +234,12 @@ class TextService(
     suspend fun forgetAll() = request { Cmd.Forget(null, it) }
 
     /**
+     * 删除会话（D8）：清掉与 [peer] 有关的全部内存状态——会话条目、发送状态、已显示集合中的条目与待发送队列，
+     * 并撤下该对端的文字通知。History_Store 中的记录由调用方另行删除（HistoryStore.deletePeerRecords）。
+     */
+    suspend fun forgetPeer(peer: DeviceId) = request { Cmd.ForgetPeer(peer, it) }
+
+    /**
      * 一条文字的完整原文（通知中的“复制”，13.2、21.6）：先取会话中的条目（包括写库失败、只在内存中的消息，20.8），
      * 再查 History_Store。
      */
@@ -236,6 +270,25 @@ class TextService(
         synchronized(conversations) { conversations.getOrPut(peer) { MutableStateFlow(emptyList()) } }
 
     // ---- actor ----
+
+    /** 逐条处理命令：未预期的异常不让 actor 退出，等待该命令的调用方也会得到结果（S5）。 */
+    private fun handleSafely(cmd: Cmd) {
+        try {
+            handle(cmd)
+        } catch (e: Exception) {
+            // 只有 scope 已取消时 CancellationException 才表示关闭；端口抛出的按这一条命令失败处理，actor 继续运行（R8）
+            if (e is CancellationException && !scope.isActive) throw e
+            noticeFlow.tryEmit(TextNotice.StoreFailed("internal error: ${e.javaClass.simpleName}"))
+            when (cmd) {
+                // 端口抛出的 CancellationException 包装后再交给调用方：否则调用方会当作自己被取消，不提示失败（R8）
+                is Cmd.Send -> cmd.done.completeExceptionally(if (e is CancellationException) IllegalStateException("port cancelled", e) else e)
+                is Cmd.Restore -> cmd.done.complete(Unit)
+                is Cmd.Forget -> cmd.done.complete(Unit)
+                is Cmd.ForgetPeer -> cmd.done.complete(Unit)
+                is Cmd.Retry, is Cmd.Inbound, Cmd.Tick -> Unit
+            }
+        }
+    }
 
     private fun handle(cmd: Cmd) {
         when (cmd) {
@@ -271,6 +324,10 @@ class TextService(
                 forgetKeys(cmd.keys)
                 cmd.done.complete(Unit)
             }
+            is Cmd.ForgetPeer -> {
+                forgetPeerState(cmd.peer)
+                cmd.done.complete(Unit)
+            }
         }
     }
 
@@ -284,7 +341,7 @@ class TextService(
             return
         }
         val key = TextKey(peer, m.messageId)
-        val seen = shown[key]
+        val seen = shownState(key)
         if (seen == true) {
             // 本次运行中已保存过：只回复 TEXT_ACK（11.8）
             session.send(TextAck(m.messageId))
@@ -297,7 +354,7 @@ class TextService(
             StoreResult.Ok, StoreResult.Duplicate -> {
                 // 4. 已保存后才回复 TEXT_ACK（11.12），然后显示、通知、自动复制；重复消息只回复 ACK
                 session.send(TextAck(m.messageId))
-                shown[key] = true
+                markSaved(key)
                 if (r == StoreResult.Ok && seen == null) show(key, name, text, m.sentAt, at)
             }
             is StoreResult.Failed -> {
@@ -305,16 +362,28 @@ class TextService(
                 if (history.findText(peer, m.messageId) != null) {
                     // 写入失败但记录已存在（此前已保存）：按重复消息处理（11.8）
                     session.send(TextAck(m.messageId))
-                    shown[key] = true
+                    markSaved(key)
                     return
                 }
                 // 写入失败：不回复 ACK，但仍然显示；发送方重试时由已显示集合挡住重复显示（20.8）
                 if (seen == null) {
-                    shown[key] = false
+                    shownUnsaved += key
                     show(key, name, text, m.sentAt, at)
                 }
             }
         }
+    }
+
+    /** 已显示集合中的状态：true 已保存，false 只显示、未保存，null 本次运行中未显示过（或已移出最近记录）。读取会刷新最近使用顺序。 */
+    private fun shownState(key: TextKey): Boolean? = when {
+        shownSaved[key] != null -> true
+        key in shownUnsaved -> false
+        else -> null
+    }
+
+    private fun markSaved(key: TextKey) {
+        shownUnsaved -= key
+        shownSaved[key] = Unit
     }
 
     /** 显示一条新收到的文字；处于 Background_State 时发通知（21.6），开启“自动复制”时排队写剪贴板（13.8）。 */
@@ -355,9 +424,34 @@ class TextService(
         for (peer in keys.mapTo(HashSet()) { it.peer }) conversationFlow(peer).update { items -> items.filter { it.key !in keys } }
     }
 
+    /** 删除会话（D8）：该对端的会话条目、发送状态、已显示集合中的条目与待发送队列，并撤下它的文字通知。 */
+    private fun forgetPeerState(peer: DeviceId) {
+        val flow = synchronized(conversations) { conversations[peer] }
+        val notified = HashSet<MessageId>()
+        flow?.value?.forEach { if (it.direction == Direction.RECEIVE) notified += it.key.messageId }
+        val savedKeys = shownSaved.keys.filter { it.peer == peer }
+        savedKeys.forEach { shownSaved.remove(it) }
+        val unsavedKeys = shownUnsaved.filter { it.peer == peer }
+        shownUnsaved.removeAll(unsavedKeys.toSet())
+        (savedKeys + unsavedKeys).forEach { notified += it.messageId }
+        notified.forEach { notifier.cancel(NotifyKey.Text(peer, it)) }
+        step(TextEvent.Forget(state.outgoing.keys.filterTo(HashSet()) { it.peer == peer }))
+        flow?.value = emptyList()
+        // 丢弃尚未发出的 TEXT；发送协程随通道取消而结束
+        outboxes.remove(peer)?.cancel()
+    }
+
     private fun step(e: TextEvent) {
         val s = TextReducer.reduce(state, e)
         state = s.state
+        // DELIVERED 是终态（M3.1）：不再在内存中保留它的正文与状态（S6）。迟到的 TEXT_ACK / TEXT_CORRUPT 与重试
+        // 对不在表中的消息不起作用，与留在表中时相同
+        val delivered = if (e is TextEvent.Restored) {
+            state.outgoing.values.filter { it.status == TextStatus.DELIVERED }.mapTo(HashSet()) { it.key }
+        } else {
+            s.effects.mapNotNullTo(HashSet()) { f -> (f as? TextEffect.SaveStatus)?.takeIf { it.status == TextStatus.DELIVERED }?.key }
+        }
+        if (delivered.isNotEmpty()) state = TextReducer.reduce(state, TextEvent.Forget(delivered)).state
         s.effects.forEach(::execute)
     }
 
@@ -386,7 +480,20 @@ class TextService(
     }
 
     private fun outbox(peer: DeviceId): Channel<Outgoing> = outboxes.getOrPut(peer) {
-        Channel<Outgoing>(Channel.UNLIMITED).also { ch -> scope.launch { for (o in ch) transmit(peer, o) } }
+        Channel<Outgoing>(Channel.UNLIMITED).also { ch ->
+            scope.launch {
+                for (o in ch) {
+                    try {
+                        transmit(peer, o)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // 兜底：这一条在 10 s 到期时标为“发送失败”，队列继续处理后面的消息（S5）
+                        noticeFlow.tryEmit(TextNotice.StoreFailed("internal error: ${e.javaClass.simpleName}"))
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun transmit(peer: DeviceId, o: Outgoing) {
@@ -409,6 +516,9 @@ class TextService(
         trust.get(peer)?.displayName ?: sessions.sessions.value[peer]?.peer?.displayName ?: ""
 
     companion object {
+        /** 已显示集合中已保存部分的默认上限（S6）。 */
+        const val SHOWN_SAVED_LIMIT = 10_000
+
         /** `文字_YYYYMMDD_HHMMSS.txt`（C1.12）。 */
         fun textFileName(now: LocalDateTime): String = String.format(
             Locale.ROOT, "文字_%04d%02d%02d_%02d%02d%02d.txt", now.year, now.monthValue, now.dayOfMonth, now.hour, now.minute, now.second,

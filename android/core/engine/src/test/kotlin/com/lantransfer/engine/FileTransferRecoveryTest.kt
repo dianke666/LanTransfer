@@ -9,22 +9,51 @@ import com.lantransfer.domain.InterruptInfo
 import com.lantransfer.domain.InterruptReason
 import com.lantransfer.domain.RecordTime
 import com.lantransfer.domain.Settings
+import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.TaskState
 import com.lantransfer.domain.TempFileSelector
 import com.lantransfer.domain.TransferFile
 import com.lantransfer.domain.TransferTask
+import com.lantransfer.engine.ports.NotifyKey
+import com.lantransfer.engine.testing.ConnectBehavior
+import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
+import com.lantransfer.protocol.FileAck
+import com.lantransfer.protocol.FileChunk
+import com.lantransfer.protocol.FileEnd
+import com.lantransfer.protocol.FileEntry
+import com.lantransfer.protocol.FileOffer
+import com.lantransfer.protocol.FileOfferReply
+import com.lantransfer.protocol.FileResult
+import com.lantransfer.protocol.FileResultStatus
+import com.lantransfer.protocol.OfferDecision
+import com.lantransfer.protocol.ProtocolMessage
+import com.lantransfer.protocol.ResumeFileState
+import com.lantransfer.protocol.ResumeFileStatus
+import com.lantransfer.protocol.ResumeRequest
+import com.lantransfer.protocol.ResumeState
+import com.lantransfer.protocol.TransferCancel
+import com.lantransfer.protocol.TransferCancelReason
 import com.lantransfer.protocol.TransferId
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.collections.shouldContainExactly
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.matchers.types.shouldBeSameInstanceAs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
 private const val BIG = 8_000_000
 
@@ -247,6 +276,426 @@ class FileTransferRecoveryTest : FunSpec({
                 w.a.state(id) shouldBe TaskState.CANCELLED
                 w.b.awaitState(id, TaskState.PEER_CANCELLED)
                 w.a.store.get(id).shouldNotBeNull().state shouldBe TaskState.CANCELLED
+            }
+        }
+
+        test("forgetPeer：取消该对端未结束的任务，并把该对端的全部任务（含已结束的）移出 tasks") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val done = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("small", 10))))
+                w.a.awaitState(done, TaskState.COMPLETED)
+                val running = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("big", BIG))))
+                w.b.engine.tasks.first { l -> l.any { it.id == running && it.task.files[0].persisted > 0 } }
+                w.a.engine.forgetPeer(w.b.d.id)
+                w.a.engine.tasks.value.shouldBeEmpty()
+                w.a.engine.unfinishedCount().value shouldBe 0
+                w.a.store.get(running).shouldNotBeNull().state shouldBe TaskState.CANCELLED
+                w.b.awaitState(running, TaskState.PEER_CANCELLED)
+            }
+        }
+
+        test("TransferTaskView.settled 与引擎对已结束任务的快照一致") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("small", 10), w.a.file("empty", 0))))
+                w.a.awaitState(id, TaskState.COMPLETED)
+                val live = w.a.engine.tasks.value.first { it.id == id }
+                TransferTaskView.settled(live.task) shouldBe live
+            }
+        }
+    }
+
+    context("续传计时与前缀哈希（T1、17.10）") {
+        test("接收方重算临时文件哈希超过 10 s：10 s 只限制重新建立 Session，续传照常完成") {
+            runTest {
+                val lag = LaggingDispatcher(StandardTestDispatcher(testScheduler))
+                val w = XferWorld(this, bIo = lag)
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                // B 下一次读写盘调度（续传时重算临时文件哈希）推迟 15 s
+                lag.lagNext(15_000)
+                val t0 = testScheduler.currentTime
+                w.a.engine.resume(id) shouldBe ResumeResult.Started
+                moveTimeTo(t0 + 12_000)
+                w.b.state(id) shouldBe TaskState.RESUMING
+                w.b.view(id)!!.checkingPrefix shouldBe true
+                w.a.state(id) shouldBe TaskState.RESUMING
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.b.received()["big"] shouldBe w.a.content(SourceRef("src:A/big"))
+            }
+        }
+
+        test("临时文件长度未变时复用写盘协程留下的哈希状态，续传不再从头读临时文件") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                val reads = w.b.hooks.openReads
+                w.a.engine.resume(id) shouldBe ResumeResult.Started
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.b.hooks.openReads shouldBe reads
+                w.b.received()["big"] shouldBe w.a.content(SourceRef("src:A/big"))
+            }
+        }
+
+        test("Session 建立后对方一直不回 RESUME_STATE：按等待时限回到已中断，保留临时文件") {
+            runTest {
+                val w = XferWorld(this, timings = TransferTimings(resumeStepMs = 5_000, prefixHashBytesPerSec = Long.MAX_VALUE))
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                // B 收到 RESUME_REQUEST 后不处理
+                w.b.beforeDispatch = { m -> if (m is ResumeRequest) awaitCancellation() }
+                val t0 = testScheduler.currentTime
+                w.a.engine.resume(id) shouldBe ResumeResult.Started
+                moveTimeTo(t0 + 4_999)
+                w.a.state(id) shouldBe TaskState.RESUMING
+                moveTimeTo(t0 + 5_000)
+                w.a.state(id) shouldBe TaskState.INTERRUPTED
+                w.b.storage.tempRefs.size shouldBe 1
+            }
+        }
+    }
+
+    context("写盘协程异常与 ACK 计时（T2、T3）") {
+        test("存储端口抛出异常：该文件写入失败、双方已中断，不让进程崩溃；恢复后继续完成") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                w.b.hooks.createTempError = { java.io.IOException("磁盘不可用") }
+                val ref = w.a.file("doc", 300_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(ref)))
+                w.b.awaitState(id, TaskState.INTERRUPTED)
+                w.a.awaitState(id, TaskState.INTERRUPTED)
+                w.b.task(id).files[0].state shouldBe FileState.WRITE_FAILED
+                w.b.task(id).interrupt shouldBe InterruptInfo(InterruptReason.WRITE_FAILED, "磁盘不可用")
+                w.b.hooks.createTempError = null
+                w.a.engine.resume(id) shouldBe ResumeResult.Started
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.b.received()["doc"] shouldBe w.a.content(ref)
+            }
+        }
+
+        test("数据块的到达间隔落在 FILE_ACK 定时前后：不丢数据块，内容一致，最后确认整个文件") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val raw = TestDevice("R", 5, iface("wlan0", 192, 168, 1, 9), w.net, w.clock, backgroundScope)
+                raw.trusts(w.b.d)
+                w.b.d.trusts(raw)
+                w.b.d.trust.setAutoAccept(raw.id, true)
+                val s = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                val chunk = 1_000
+                val n = 150
+                val data = kotlin.random.Random(9).nextBytes(chunk * n)
+                val tid = tid(9)
+                s.send(FileOffer(tid, listOf(FileEntry("trickle.bin", data.size.toULong(), "a/b"))))
+                s.incoming.receive() shouldBe FileOfferReply(tid, OfferDecision.ACCEPT)
+                val gaps = longArrayOf(0, 1, 199, 200, 201, 150, 250, 0, 200)
+                for (i in 0 until n) {
+                    s.send(FileChunk(tid, 0u, (i * chunk).toULong(), Bytes.of(data, i * chunk, chunk)))
+                    moveTimeBy(gaps[i % gaps.size])
+                }
+                val sha = Bytes.of(java.security.MessageDigest.getInstance("SHA-256").digest(data))
+                s.send(FileEnd(tid, 0u, sha))
+                var last: FileAck? = null
+                while (true) {
+                    when (val m = s.incoming.receive()) {
+                        is FileAck -> last = m
+                        is FileResult -> {
+                            m.status shouldBe FileResultStatus.COMPLETED
+                            break
+                        }
+                        else -> Unit
+                    }
+                }
+                last.shouldNotBeNull().persisted shouldBe data.size.toULong()
+                w.b.received()["trickle.bin"] shouldBe Bytes.of(data)
+            }
+        }
+    }
+
+    context("迟到的提交结果（T5）") {
+        test("提交进行中用户取消：任务 CANCELLED，已保存的文件按已完成记录，不被删除") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                w.b.hooks.beforeCommit = { temp -> w.b.engine.cancel(w.b.storage.temp(temp)!!.transferId) }
+                val ref = w.a.file("doc", 300_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(ref)))
+                w.b.awaitState(id, TaskState.CANCELLED)
+                moveTimeBy(5_000)
+                val f = w.b.task(id).files[0]
+                f.state shouldBe FileState.COMPLETED
+                f.finalName shouldBe "doc"
+                w.b.store.get(id).shouldNotBeNull().files[0].state shouldBe FileState.COMPLETED
+                w.b.received()["doc"] shouldBe w.a.content(ref)
+                w.a.awaitState(id, TaskState.PEER_CANCELLED)
+            }
+        }
+
+        test("断开时写盘协程还没提交、对方随即续传：续传等旧的写盘协程结束，已提交的文件不再重收") {
+            runTest {
+                val lag = LaggingDispatcher(StandardTestDispatcher(testScheduler))
+                val w = XferWorld(this, bIo = lag)
+                w.autoAccept()
+                runCurrent()
+                // B 的写盘协程每次被唤醒都推迟 5 s：FILE_END 之后的校验与提交在断开、续传开始之后才执行
+                lag.lagMs = 5_000
+                val ref = w.a.file("doc", 100_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(ref)))
+                w.b.engine.tasks.first { l -> l.any { it.id == id && it.task.files[0].state == FileState.VERIFYING } }
+                w.cut()
+                runCurrent()
+                lag.lagMs = 0
+                w.b.state(id) shouldBe TaskState.INTERRUPTED
+                w.a.state(id) shouldBe TaskState.INTERRUPTED
+                w.a.engine.resume(id) shouldBe ResumeResult.Started
+                runCurrent()
+                w.b.state(id) shouldBe TaskState.RESUMING
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.b.received().keys shouldBe setOf("doc")
+                w.b.received()["doc"] shouldBe w.a.content(ref)
+            }
+        }
+    }
+
+    context("内存中的已结束任务（T6）") {
+        test("只保留最近结束的 settledKept 个任务，未结束的任务全部保留；已结束任务的快照在发布之间复用") {
+            runTest {
+                val w = XferWorld(this, timings = TransferTimings(settledKept = 3))
+                runCurrent()
+                val waiting = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("w", 10))))
+                w.b.awaitState(waiting, TaskState.AWAITING_USER)
+                w.autoAccept()
+                val done = (1..5).map { i ->
+                    sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))).also {
+                        w.a.awaitState(it, TaskState.COMPLETED)
+                        w.b.awaitState(it, TaskState.COMPLETED)
+                    }
+                }
+                runCurrent()
+                w.a.engine.tasks.value.map { it.id } shouldBe listOf(waiting) + done.takeLast(3)
+                w.b.engine.tasks.value.map { it.id } shouldBe listOf(waiting) + done.takeLast(3)
+                for (id in done) w.b.store.get(id).shouldNotBeNull().state shouldBe TaskState.COMPLETED
+                val kept = w.a.engine.tasks.value.first { it.id == done.last() }
+                w.b.engine.reject(waiting)
+                w.a.awaitState(waiting, TaskState.REJECTED)
+                w.a.engine.tasks.value.map { it.id } shouldBe listOf(waiting) + done.takeLast(2)
+                w.a.engine.tasks.value.first { it.id == done.last() } shouldBeSameInstanceAs kept
+            }
+        }
+    }
+
+    context("续传与命令的等待方总会得到结果（T7、T8）") {
+        test("连接阶段取消任务：resume 立即返回 NotResumable，不会一直等待") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                w.a.d.transport.connectBehavior = { ConnectBehavior.Hang }
+                val r = backgroundScope.async { w.a.engine.resume(id) }
+                runCurrent()
+                w.a.state(id) shouldBe TaskState.RESUMING
+                w.a.engine.cancel(id)
+                runCurrent()
+                r.isCompleted shouldBe true
+                r.await() shouldBe ResumeResult.NotResumable
+                w.a.state(id) shouldBe TaskState.CANCELLED
+            }
+        }
+
+        test("连接阶段 10 s 到期：resume 返回 ConnectFailed，任务保持已中断（17.10）") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                w.a.d.transport.connectBehavior = { ConnectBehavior.Hang }
+                val t0 = testScheduler.currentTime
+                w.a.engine.resume(id).shouldBeInstanceOf<ResumeResult.ConnectFailed>()
+                (testScheduler.currentTime - t0 <= 10_000) shouldBe true
+                w.a.state(id) shouldBe TaskState.INTERRUPTED
+            }
+        }
+
+        test("处理命令时端口抛出异常（含非 RuntimeException）：restoreOnStartup、abandon、cancelPeer、forgetPeer 照常返回，引擎继续工作") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                w.a.faults.unfinishedError = java.io.IOException("数据库不可读")
+                withTimeout(5_000) { w.a.engine.restoreOnStartup() }
+                w.a.faults.unfinishedError = null
+                val ids = (1..3).map { w.interruptedTransfer().also { runCurrent() } }
+                w.a.faults.pendingCancelError = IllegalStateException("pending_cancel 写入异常")
+                withTimeout(5_000) { w.a.engine.abandon(ids[0]) }
+                withTimeout(5_000) { w.a.engine.cancelPeer(w.b.d.id) }
+                withTimeout(5_000) { w.a.engine.forgetPeer(w.b.d.id) }
+                w.a.faults.pendingCancelError = null
+                withTimeout(5_000) { w.a.engine.abandonAll() }
+                w.a.engine.tasks.value.shouldBeEmpty()
+                val ref = w.a.file("after", 1_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(ref)))
+                w.a.awaitState(id, TaskState.COMPLETED)
+            }
+        }
+    }
+
+    context("Session 关闭与它之前收到的消息（S3）") {
+        test("分发器还没处理完最后的 FILE_RESULT 时连接已关闭：关闭在消息之后生效，任务完成而不是已中断") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val release = CompletableDeferred<Unit>()
+                val held = CompletableDeferred<Unit>()
+                w.a.beforeDispatch = { m ->
+                    if (m is FileResult) {
+                        held.complete(Unit)
+                        release.await()
+                    }
+                }
+                val ref = w.a.file("doc", 100_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(ref)))
+                held.await()
+                w.cut()
+                moveTimeBy(1_000)
+                w.a.d.manager.session(w.b.d.id).shouldBeNull()
+                w.a.state(id) shouldBe TaskState.RUNNING
+                release.complete(Unit)
+                w.a.awaitState(id, TaskState.COMPLETED)
+                runCurrent()
+                w.a.state(id) shouldBe TaskState.COMPLETED
+            }
+        }
+
+        test("Session 关闭之后才分发到的 FILE_OFFER 不创建任务") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val raw = TestDevice("R", 5, iface("wlan0", 192, 168, 1, 9), w.net, w.clock, backgroundScope)
+                raw.trusts(w.b.d)
+                w.b.d.trusts(raw)
+                val release = CompletableDeferred<Unit>()
+                w.b.beforeDispatch = { m -> if (m is FileOffer) release.await() }
+                val s = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                val tid = tid(8)
+                s.send(FileOffer(tid, listOf(FileEntry("x", 10u, "a/b"))))
+                runCurrent()
+                w.cut()
+                moveTimeBy(1_000)
+                w.b.d.manager.session(raw.id).shouldBeNull()
+                release.complete(Unit)
+                runCurrent()
+                w.b.view(tid).shouldBeNull()
+                w.b.store.get(tid).shouldBeNull()
+            }
+        }
+    }
+
+    context("删除会话的引擎部分（D8）") {
+        test("forgetPeer 删除该对端任务的临时文件、撤销它们的系统通知；已收到的文件保留") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                w.b.lifecycle.setBackground(true)
+                runCurrent()
+                val done = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("small", 10))))
+                w.b.awaitState(done, TaskState.COMPLETED)
+                val id = w.interruptedTransfer()
+                runCurrent()
+                w.b.notifier.active.keys shouldContain NotifyKey.File(done, 0)
+                w.b.notifier.active.keys shouldContain NotifyKey.Transfer(id)
+                w.b.storage.tempRefs.size shouldBe 1
+                w.b.engine.forgetPeer(w.a.d.id)
+                moveTimeBy(5_000)
+                w.b.engine.tasks.value.shouldBeEmpty()
+                w.b.storage.tempRefs.shouldBeEmpty()
+                w.b.notifier.active.keys.filter { k -> k == NotifyKey.Transfer(id) || k == NotifyKey.File(done, 0) || k == NotifyKey.Transfer(done) }.shouldBeEmpty()
+                w.b.received().keys shouldContain "small"
+            }
+        }
+
+        test("R7：已移出内存（T6）的任务的通知同样在 forgetPeer 时撤销") {
+            runTest {
+                val w = XferWorld(this, timings = TransferTimings(settledKept = 1))
+                w.autoAccept()
+                w.b.lifecycle.setBackground(true)
+                runCurrent()
+                val done = (1..3).map { i ->
+                    sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))).also { w.b.awaitState(it, TaskState.COMPLETED) }
+                }
+                runCurrent()
+                w.b.view(done[0]).shouldBeNull() // 已移出内存
+                w.b.notifier.active.keys shouldContain NotifyKey.File(done[0], 0)
+                w.b.engine.forgetPeer(w.a.d.id)
+                runCurrent()
+                done.forEach { w.b.notifier.active.keys.contains(NotifyKey.File(it, 0)) shouldBe false }
+            }
+        }
+    }
+
+    context("R6：已移出内存的任务收到续传请求") {
+        test("本机作为接收方已完成的任务：按 TaskStore 的记录回复全部已结束的 RESUME_STATE；不是该任务的对端时回复 UNKNOWN_TRANSFER") {
+            runTest {
+                val w = XferWorld(this, timings = TransferTimings(settledKept = 1))
+                w.autoAccept()
+                runCurrent()
+                val done = (1..3).map { i ->
+                    sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))).also {
+                        w.a.awaitState(it, TaskState.COMPLETED)
+                        w.b.awaitState(it, TaskState.COMPLETED)
+                    }
+                }
+                runCurrent()
+                w.b.view(done[0]).shouldBeNull()
+                val got = CompletableDeferred<ProtocolMessage>()
+                w.a.beforeDispatch = { m -> if (m is ResumeState || m is TransferCancel) got.complete(m) }
+                w.a.d.manager.session(w.b.d.id).shouldNotBeNull().send(ResumeRequest(done[0]))
+                got.await() shouldBe ResumeState(done[0], listOf(ResumeFileState(0u, ResumeFileStatus.COMPLETED, 0u)))
+                // 其他设备不能借用这条记录
+                val raw = TestDevice("R", 5, iface("wlan0", 192, 168, 1, 9), w.net, w.clock, backgroundScope)
+                raw.trusts(w.b.d)
+                w.b.d.trusts(raw)
+                val s = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                s.send(ResumeRequest(done[0]))
+                s.incoming.receive() shouldBe TransferCancel(done[0], TransferCancelReason.UNKNOWN_TRANSFER)
+            }
+        }
+    }
+
+    context("R8：端口抛出 CancellationException") {
+        test("scope 仍在运行时按这一条命令失败处理：abandon 照常返回，引擎继续工作") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val id = w.interruptedTransfer()
+                runCurrent()
+                w.a.faults.pendingCancelError = CancellationException("port")
+                withTimeout(5_000) { w.a.engine.abandon(id) }
+                w.a.faults.pendingCancelError = null
+                val next = sent(withTimeout(5_000) { w.a.engine.send(w.b.d.id, listOf(w.a.file("after", 1_000))) })
+                w.a.awaitState(next, TaskState.COMPLETED)
             }
         }
     }

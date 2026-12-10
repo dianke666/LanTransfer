@@ -258,6 +258,8 @@ public protocol HistoryStore: Sendable {
     func delete(_ id: RecordId) async -> StoreResult
     func deleteFileRecord(transferId: TransferId, index: Int) async -> StoreResult
     func clearAll() async -> StoreResult
+    /// 删除与该对端的全部文字、任务、文件与待送达取消记录（设备列表“删除会话”，D8）；trusted_device 由 TrustStore 处理。
+    func deletePeerRecords(peer: DeviceId) async -> StoreResult
 }
 
 public protocol TaskStore: Sendable {
@@ -266,6 +268,8 @@ public protocol TaskStore: Sendable {
     func unfinished() async -> [TransferTask]
     func addPendingCancel(peer: DeviceId, transferId: TransferId) async -> StoreResult
     func takePendingCancels(peer: DeviceId) async -> [TransferId]
+    /// 与该对端最近的 limit 个任务（含已结束的），按记录时间升序返回；会话界面据此显示不在引擎内存中的文件任务（D6）。
+    func recentForPeer(peer: DeviceId, limit: Int) async -> [TransferTask]
 }
 
 public protocol SettingsStore: Sendable {

@@ -18,6 +18,7 @@ import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.EphemeralKeySource
 import com.lantransfer.protocol.FrameDecoder
 import com.lantransfer.protocol.FrameEncoder
+import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.NoiseXX
 import com.lantransfer.protocol.ProtocolMessage
 import com.lantransfer.protocol.ProtocolVersion
@@ -170,6 +171,7 @@ suspend fun connectionUnderTest(
     clock: Clock,
     role: Role = Role.RESPONDER,
     timings: SessionTimings = SessionTimings(),
+    intent: Intent = Intent.SESSION,
     wrap: (TcpConn) -> TcpConn = { it },
 ): ConnUnderTest {
     val net = InMemoryNetwork()
@@ -182,7 +184,7 @@ suspend fun connectionUnderTest(
     val localSock = wrap(listener.accept()!!)
     val (iSend, iRecv, rSend, rRecv) = cipherQuad()
     val (mySend, myRecv, peerSend, peerRecv) = if (role == Role.RESPONDER) listOf(rSend, rRecv, iSend, iRecv) else listOf(iSend, iRecv, rSend, rRecv)
-    val conn = Connection(localSock, ConnReader(localSock), role, ProtocolVersion.CURRENT, mySend, myRecv, clock, scope, timings)
+    val conn = Connection(localSock, ConnReader(localSock), role, ProtocolVersion.CURRENT, mySend, myRecv, clock, scope, timings, intent)
     conn.start()
     return ConnUnderTest(conn, RawPeer(peerSock, peerSend, peerRecv), localSock)
 }

@@ -92,6 +92,9 @@ public sealed class PendingConnection
 
     /// <summary>配对完成（对方此时已是 Trusted_Device）：转为 Session 并注册；连接已关闭时返回 null。</summary>
     public Session? Promote() => _manager.Promote(this);
+
+    /// <summary>配对状态机开始等待对方的 PAIR_COMPLETE（接收方 / 显示方，D3）；在此之前收到的 PAIR_COMPLETE 按协议错误关闭连接。</summary>
+    internal void ExpectComplete() => Connection.ExpectPairComplete();
 }
 
 /// <summary>
@@ -101,6 +104,12 @@ public sealed class PendingConnection
 /// </summary>
 public sealed class SessionManager : IDisposable
 {
+    /// <summary>尚未成为 Session 的入站连接（握手中与 Pending）的总数上限（R1）。</summary>
+    internal const int MaxPreTrustInbound = 16;
+
+    /// <summary>同一来源 IP 尚未成为 Session 的入站连接数上限（R1）。</summary>
+    internal const int MaxPreTrustInboundPerIp = 4;
+
     /// <summary>监听端口：42580 → 42590–42599 → 系统分配（5.7、5.9）。</summary>
     public static readonly IReadOnlyList<int> ListenPorts = [ProtocolConstants.DefaultPort, .. Enumerable.Range(42590, 10), 0];
 
@@ -124,6 +133,13 @@ public sealed class SessionManager : IDisposable
     private readonly Subject<SessionEvent> _events = new();
     private readonly Subject<InboundFailure> _failures = new();
     private readonly Channel<PendingConnection> _pending = Channel.CreateUnbounded<PendingConnection>();
+
+    // R1：尚未成为 Session 的入站连接（握手中与 Pending）占用的名额，总数与按来源 IP 计；只在 _gate 内访问
+    private readonly Dictionary<Ipv4, int> _preTrustByIp = new();
+
+    // 已建立 Connection、仍占用名额的入站连接及其来源 IP；注册为 Session 或关闭时归还
+    private readonly Dictionary<Connection, Ipv4> _preTrustConns = new(ReferenceEqualityComparer.Instance);
+    private int _preTrustTotal;
     private readonly CancellationTokenSource _cts = new();
     private readonly IDisposable _interfaceWatch;
     private ITcpListener? _listener;
@@ -168,6 +184,15 @@ public sealed class SessionManager : IDisposable
         public volatile ITcpConn? Sock;
 
         public volatile Connection? Connection;
+    }
+
+    /// <summary>ConnectToAsync 中 msg2 之后由 Decide 选定（或登记）的尝试。</summary>
+    private sealed class Tracked
+    {
+        public Attempt? Attempt { get; set; }
+
+        /// <summary>Decide 以 SESSION 继续、把 Attempt 登记到 _outgoing 时的对端设备 ID。</summary>
+        public DeviceId? Registered { get; set; }
     }
 
     /// <summary>一条存活的连接及其本地地址（接口消失检测用）。</summary>
@@ -283,14 +308,22 @@ public sealed class SessionManager : IDisposable
 
     private async Task HandleInboundAsync(ITcpConn conn, CancellationToken ct)
     {
+        if (_guard.AcceptInbound(conn) is not { } route)
+        {
+            conn.Close(); // 来源不在本地子网内：静默关闭（2.9）
+            return;
+        }
+
+        var from = conn.Remote.Ip;
+        if (!ReserveInbound(from))
+        {
+            conn.Close(); // R1：未建立信任的入站连接总数或该来源 IP 的数量已满：不做握手，直接关闭
+            return;
+        }
+
+        var handedOver = false;
         try
         {
-            if (_guard.AcceptInbound(conn) is not { } route)
-            {
-                conn.Close(); // 来源不在本地子网内：静默关闭（2.9）
-                return;
-            }
-
             var deadline = _clock.MonotonicMs() + _timings.InboundHandshakeMs;
             var h = await Handshake.RespondAsync(conn, Local, _keys, _clock, deadline, _version, ct).ConfigureAwait(false);
             if (h is not HandshakeOutcome.Done done)
@@ -311,7 +344,9 @@ public sealed class SessionManager : IDisposable
                 return;
             }
 
-            var c = NewConnection(conn, done, Role.Responder);
+            // 名额随连接移交：注册为 Session 或连接关闭时归还
+            var c = NewConnection(conn, done, Role.Responder, inboundFrom: from);
+            handedOver = true;
             if (done.Intent == Intent.Session)
             {
                 AcceptSession(c, peer, route.Via);
@@ -325,25 +360,76 @@ public sealed class SessionManager : IDisposable
         {
             conn.Close();
         }
+        finally
+        {
+            if (!handedOver)
+            {
+                lock (_gate)
+                {
+                    ReleaseInboundLocked(from);
+                }
+            }
+        }
+    }
+
+    /// <summary>占用 1 个入站名额（R1）；总数或 <paramref name="ip"/> 的数量已到上限时返回 false。</summary>
+    private bool ReserveInbound(Ipv4 ip)
+    {
+        lock (_gate)
+        {
+            var n = _preTrustByIp.GetValueOrDefault(ip);
+            if (_preTrustTotal >= MaxPreTrustInbound || n >= MaxPreTrustInboundPerIp)
+            {
+                return false;
+            }
+
+            _preTrustTotal++;
+            _preTrustByIp[ip] = n + 1;
+            return true;
+        }
+    }
+
+    /// <summary>在锁内调用：归还 <paramref name="ip"/> 的 1 个名额。</summary>
+    private void ReleaseInboundLocked(Ipv4 ip)
+    {
+        _preTrustTotal--;
+        var n = _preTrustByIp.GetValueOrDefault(ip, 1) - 1;
+        if (n <= 0)
+        {
+            _preTrustByIp.Remove(ip);
+        }
+        else
+        {
+            _preTrustByIp[ip] = n;
+        }
+    }
+
+    /// <summary>在锁内调用：<paramref name="c"/> 注册为 Session 或已关闭时归还它占用的名额；每条连接只归还一次。</summary>
+    private void ReleaseInboundLocked(Connection c)
+    {
+        if (_preTrustConns.Remove(c, out var ip))
+        {
+            ReleaseInboundLocked(ip);
+        }
+    }
+
+    /// <summary>当前占用的入站名额数（测试用）。</summary>
+    internal int PreTrustCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _preTrustTotal;
+            }
+        }
     }
 
     /// <summary>接收方处理 intent = SESSION（C1.11）。</summary>
     private void AcceptSession(Connection c, PeerIdentity peer, LocalInterface? via)
     {
-        var trusted = _trust.Get(peer.DeviceId);
-        if (trusted is null)
-        {
-            c.SendAndClose(new SessionResult(SessionResultCode.NotTrusted), new CloseReason.Local(SessionCloseReason.Normal));
-            return;
-        }
-
-        if (trusted.PublicKey != peer.PublicKey)
-        {
-            c.SendAndClose(new SessionResult(SessionResultCode.KeyMismatch), new CloseReason.Local(SessionCloseReason.Normal));
-            _failures.OnNext(new InboundFailure(c.Remote, peer.DeviceId, new OpenFailure.KeyMismatch(trusted.DisplayName)));
-            return;
-        }
-
+        SessionResultCode? refused = null;
+        string? mismatchName = null;
         Session? superseded = null;
         Attempt? abandoned = null;
         Session? duplicateOf = null;
@@ -351,35 +437,56 @@ public sealed class SessionManager : IDisposable
         lock (_gate)
         {
             var p = peer.DeviceId;
-            var peerSmaller = p.Value.CompareTo(SelfId.Value) < 0;
-            var s = _registered.GetValueOrDefault(p);
-            var o = _outgoing.GetValueOrDefault(p);
-            var accept = s is not null ? s.Initiator == p || peerSmaller
-                : o is { Authenticated: true } ? peerSmaller
-                : true;
-            if (!accept)
+            // R2：信任检查与注册在同一临界区内：解除配对先删除信任、再在锁内查找并关闭 Session，两者不会交错
+            var trusted = _trust.Get(p);
+            if (trusted is null || trusted.PublicKey != peer.PublicKey)
             {
-                duplicateOf = s;
+                refused = trusted is null ? SessionResultCode.NotTrusted : SessionResultCode.KeyMismatch;
+                mismatchName = trusted?.DisplayName;
             }
             else
             {
-                if (s is not null)
+                var peerSmaller = p.Value.CompareTo(SelfId.Value) < 0;
+                var s = _registered.GetValueOrDefault(p);
+                var o = _outgoing.GetValueOrDefault(p);
+                var accept = s is not null ? s.Initiator == p || peerSmaller
+                    : o is { Authenticated: true } ? peerSmaller
+                    : true;
+                if (!accept)
                 {
-                    superseded = s;
-                    _registered.Remove(p);
+                    duplicateOf = s;
                 }
-
-                if (o is not null)
+                else
                 {
-                    o.Aborted = true;
-                    _outgoing.Remove(p);
-                    abandoned = o;
-                }
+                    if (s is not null)
+                    {
+                        superseded = s;
+                        _registered.Remove(p);
+                    }
 
-                c.Enqueue(new SessionResult(SessionResultCode.Accepted), Priority.Control);
-                c.Activate();
-                accepted = Register(c, peer, initiator: p, via);
+                    if (o is not null)
+                    {
+                        o.Aborted = true;
+                        _outgoing.Remove(p);
+                        abandoned = o;
+                    }
+
+                    c.Enqueue(new SessionResult(SessionResultCode.Accepted), Priority.Control);
+                    c.Activate();
+                    accepted = Register(c, peer, initiator: p, via);
+                }
             }
+        }
+
+        if (refused is { } code)
+        {
+            c.SendAndClose(new SessionResult(code), new CloseReason.Local(SessionCloseReason.Normal));
+            if (mismatchName is not null)
+            {
+                _failures.OnNext(new InboundFailure(c.Remote, peer.DeviceId, new OpenFailure.KeyMismatch(mismatchName)));
+            }
+
+            return;
         }
 
         if (accepted is null)
@@ -416,6 +523,7 @@ public sealed class SessionManager : IDisposable
     private Session Register(Connection c, PeerIdentity peer, DeviceId initiator, LocalInterface? via)
     {
         var s = new Session(peer, initiator, c, via, initiatedLocally: initiator == SelfId);
+        ReleaseInboundLocked(c);
         _registered[peer.DeviceId] = s;
         PublishLocked();
         return s;
@@ -493,14 +601,19 @@ public sealed class SessionManager : IDisposable
         return s;
     }
 
-    private Connection NewConnection(ITcpConn conn, HandshakeOutcome.Done done, Role role)
+    /// <summary><paramref name="inboundFrom"/> 非 null 时，这条入站连接接过 HandleInboundAsync 占用的名额（R1）。</summary>
+    private Connection NewConnection(ITcpConn conn, HandshakeOutcome.Done done, Role role, Ipv4? inboundFrom = null)
     {
-        var c = new Connection(conn, done.Reader, role, done.Version, done.Send, done.Receive, _clock, _timings);
+        var c = new Connection(conn, done.Reader, role, done.Version, done.Send, done.Receive, _clock, _timings, done.Intent);
         var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entry = new Live(c, conn.Local.Ip, removed.Task);
         lock (_gate)
         {
             _live.Add(entry);
+            if (inboundFrom is { } ip)
+            {
+                _preTrustConns[c] = ip;
+            }
         }
 
         _ = c.Closed.ContinueWith(
@@ -511,6 +624,7 @@ public sealed class SessionManager : IDisposable
                     lock (_gate)
                     {
                         _live.Remove(entry);
+                        ReleaseInboundLocked(c);
                     }
                 }
                 finally
@@ -577,7 +691,7 @@ public sealed class SessionManager : IDisposable
             _ = Task.Run(
                 async () =>
                 {
-                    OpenResult r;
+                    OpenResult r = new OpenResult.Failed(new OpenFailure.Timeout());
                     try
                     {
                         r = address is { } addr
@@ -588,20 +702,29 @@ public sealed class SessionManager : IDisposable
                     {
                         r = new OpenResult.Failed(new OpenFailure.Timeout());
                     }
-
-                    attempt.Result.TrySetResult(r);
-                    lock (_gate)
+                    catch (Exception)
                     {
-                        if (_outgoing.TryGetValue(id, out var cur) && ReferenceEquals(cur, attempt))
+                        r = new OpenResult.Failed(new OpenFailure.Unreachable()); // 兜底：未预期的异常不让等待者无限等待
+                    }
+                    finally
+                    {
+                        attempt.Result.TrySetResult(r);
+                        lock (_gate)
                         {
-                            _outgoing.Remove(id);
+                            if (_outgoing.TryGetValue(id, out var cur) && ReferenceEquals(cur, attempt))
+                            {
+                                _outgoing.Remove(id);
+                            }
                         }
                     }
                 },
                 CancellationToken.None);
+            return await attempt.Result.Task.ConfigureAwait(false);
         }
 
-        return await attempt.Result.Task.ConfigureAwait(false);
+        // 加入同一对端进行中的尝试：在本次预算（另加关闭宽限）内等待，发起者异常结束时也不会无限等待（S4）
+        var joined = await Deadline.RunAsync(_clock, deadline + _timings.CloseGraceMs, t => attempt.Result.Task.WaitAsync(t), _cts.Token).ConfigureAwait(false);
+        return joined.Expired ? new OpenResult.Failed(new OpenFailure.Timeout()) : joined.Value;
     }
 
     private async Task<OpenResult> OpenQrAsync(QrPayload p)
@@ -645,7 +768,6 @@ public sealed class SessionManager : IDisposable
     private async Task<OpenResult> ConnectToAsync(Ipv4 ip, int port, DeviceId? expected, Intent? pairIntent, QrPayload? qr, long deadline, Attempt? preset)
     {
         var ct = _cts.Token;
-        var attempt = preset;
         var g = await _guard.ConnectAsync(ip, port, deadline - _clock.MonotonicMs(), ct).ConfigureAwait(false);
         if (g is not LocalNetworkGuard.Outcome.Connected connected)
         {
@@ -653,16 +775,55 @@ public sealed class SessionManager : IDisposable
         }
 
         var conn = connected.Conn;
-        if (attempt is not null)
+        if (preset is not null)
         {
-            attempt.Sock = conn;
-            if (attempt.Aborted)
+            preset.Sock = conn;
+            if (preset.Aborted)
             {
                 conn.Close();
-                return await attempt.Result.Task.ConfigureAwait(false);
+                return await preset.Result.Task.ConfigureAwait(false);
             }
         }
 
+        var track = new Tracked { Attempt = preset };
+        OpenResult? result = null;
+        try
+        {
+            result = await HandshakeAndResultAsync(connected, expected, pairIntent, qr, deadline, track, ct).ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            // 每条退出路径（含写 msg3 失败、异常与取消）都注销本次登记的出站尝试（S4）；
+            // Address 目标的尝试由这里登记，加入它的 OpenDeviceAsync 也在这里得到结果
+            if (track.Attempt is { } a && track.Registered is { } p)
+            {
+                lock (_gate)
+                {
+                    if (_outgoing.TryGetValue(p, out var cur) && ReferenceEquals(cur, a))
+                    {
+                        _outgoing.Remove(p);
+                    }
+                }
+
+                if (!ReferenceEquals(a, preset))
+                {
+                    a.Result.TrySetResult(result ?? new OpenResult.Failed(new OpenFailure.Timeout()));
+                }
+            }
+        }
+    }
+
+    private async Task<OpenResult> HandshakeAndResultAsync(
+        LocalNetworkGuard.Outcome.Connected connected,
+        DeviceId? expected,
+        Intent? pairIntent,
+        QrPayload? qr,
+        long deadline,
+        Tracked track,
+        CancellationToken ct)
+    {
+        var conn = connected.Conn;
         var outcome = await Handshake.InitiateAsync(
             conn,
             Local,
@@ -672,8 +833,13 @@ public sealed class SessionManager : IDisposable
             _version,
             peer =>
             {
-                var (decision, a) = Decide(peer, expected, pairIntent, qr, attempt);
-                attempt = a;
+                var (decision, a) = Decide(peer, expected, pairIntent, qr, track.Attempt);
+                track.Attempt = a;
+                if (decision is Msg2Decision.Proceed { Intent: Intent.Session })
+                {
+                    track.Registered = peer.DeviceId;
+                }
+
                 return decision;
             },
             ct).ConfigureAwait(false);
@@ -682,10 +848,10 @@ public sealed class SessionManager : IDisposable
         {
             case HandshakeOutcome.Failed f:
                 conn.Close();
-                return attempt is { Aborted: true } ? await attempt.Result.Task.ConfigureAwait(false) : new OpenResult.Failed(f.Failure);
+                return track.Attempt is { Aborted: true } aborted ? await aborted.Result.Task.ConfigureAwait(false) : new OpenResult.Failed(f.Failure);
             case HandshakeOutcome.Merged m:
                 conn.Close();
-                return await AwaitRetainedAsync(m.Peer.DeviceId, attempt, deadline).ConfigureAwait(false);
+                return await AwaitRetainedAsync(m.Peer.DeviceId, track.Attempt, deadline).ConfigureAwait(false);
             default:
                 done = (HandshakeOutcome.Done)outcome;
                 break;
@@ -697,7 +863,7 @@ public sealed class SessionManager : IDisposable
             return new OpenResult.Pairing(new PendingConnection(done.Peer, done.Intent, Role.Initiator, c, connected.Via, this));
         }
 
-        var at = attempt!;
+        var at = track.Attempt!;
         at.Connection = c;
         if (at.Aborted)
         {
@@ -707,31 +873,19 @@ public sealed class SessionManager : IDisposable
 
         var first = await Deadline.RunAsync(_clock, deadline, async t => await c.Incoming.WaitToReadAsync(t).ConfigureAwait(false) && c.Incoming.TryRead(out var m) ? m : null, ct)
             .ConfigureAwait(false);
-        OpenResult result;
         if (first.Expired)
         {
             c.Close(new CloseReason.Local(SessionCloseReason.Normal));
-            result = new OpenResult.Failed(new OpenFailure.Timeout());
+            return new OpenResult.Failed(new OpenFailure.Timeout());
         }
-        else if (at.Aborted)
+
+        if (at.Aborted)
         {
             Abandon(at);
-            result = await at.Result.Task.ConfigureAwait(false);
-        }
-        else
-        {
-            result = await OnSessionResultAsync(c, done.Peer, first.Value, at, connected.Via, deadline).ConfigureAwait(false);
+            return await at.Result.Task.ConfigureAwait(false);
         }
 
-        lock (_gate)
-        {
-            if (_outgoing.TryGetValue(done.Peer.DeviceId, out var cur) && ReferenceEquals(cur, at))
-            {
-                _outgoing.Remove(done.Peer.DeviceId);
-            }
-        }
-
-        return result;
+        return await OnSessionResultAsync(c, done.Peer, first.Value, at, connected.Via, deadline).ConfigureAwait(false);
     }
 
     private async Task<OpenResult> OnSessionResultAsync(Connection c, PeerIdentity peer, ProtocolMessage? first, Attempt a, LocalInterface via, long deadline)
@@ -747,6 +901,7 @@ public sealed class SessionManager : IDisposable
             case SessionResultCode.Accepted:
                 Session? old = null;
                 Session? s = null;
+                var untrusted = false;
                 lock (_gate)
                 {
                     if (!a.Aborted)
@@ -756,12 +911,28 @@ public sealed class SessionManager : IDisposable
                             _outgoing.Remove(peer.DeviceId);
                         }
 
-                        _registered.Remove(peer.DeviceId, out old);
-                        s = Register(c, peer, initiator: SelfId, via);
+                        // R2：msg2 之后本机可能已解除配对（删除会话）：在注册的同一临界区内再查一次信任
+                        var t = _trust.Get(peer.DeviceId);
+                        if (t is null || t.PublicKey != peer.PublicKey)
+                        {
+                            untrusted = true;
+                        }
+                        else
+                        {
+                            _registered.Remove(peer.DeviceId, out old);
+                            s = Register(c, peer, initiator: SelfId, via);
+                        }
                     }
                 }
 
                 old?.Connection.Close(new CloseReason.Superseded());
+                if (untrusted)
+                {
+                    // 本机已不信任对方：不能报 NotTrusted（界面会提示“对方已解除配对”），按无法连接处理
+                    c.SendAndClose(new SessionClose(SessionCloseReason.Unpaired), new CloseReason.Local(SessionCloseReason.Unpaired));
+                    return new OpenResult.Failed(new OpenFailure.Unreachable());
+                }
+
                 if (s is null)
                 {
                     Abandon(a);

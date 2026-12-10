@@ -20,6 +20,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly Func<string, Task<bool>> _confirmUnpair;
     private readonly Action<LocateResult, StoredFileRef?, DirRef?> _handleLocateResult;
     private readonly Action _refreshFirewall;
+    private readonly Action _onStoreFailed;
     private readonly List<IDisposable> _subs = [];
 
     public SettingsViewModel(
@@ -27,13 +28,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Action<string> showToast,
         Func<string, Task<bool>> confirmUnpair,
         Action<LocateResult, StoredFileRef?, DirRef?> handleLocateResult,
-        Action refreshFirewall)
+        Action refreshFirewall,
+        Action onStoreFailed)
     {
         _app = app;
         _showToast = showToast;
         _confirmUnpair = confirmUnpair;
         _handleLocateResult = handleLocateResult;
         _refreshFirewall = refreshFirewall;
+        _onStoreFailed = onStoreFailed;
 
         _deviceNameInput = _app.IdentityStore.DisplayName();
         _autoCopy = _app.SettingsStore.Current().AutoCopy;
@@ -191,13 +194,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (_app.Services is { } svc)
+        var r = _app.Services is { } svc
+            ? await svc.Pairing.UnpairAsync(item.DeviceId)
+            : _app.TrustStore.Delete(item.DeviceId);
+        if (r is StoreResult.Failed)
         {
-            await svc.Pairing.UnpairAsync(item.DeviceId);
-        }
-        else
-        {
-            _app.TrustStore.Delete(item.DeviceId);
+            // 信任记录未能删除（写库失败）：显示存储失败横幅（R3）
+            _onStoreFailed();
         }
     }
 

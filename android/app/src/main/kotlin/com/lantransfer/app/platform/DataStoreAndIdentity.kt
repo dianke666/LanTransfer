@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings as AndroidSettings
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -25,6 +26,7 @@ import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.X25519KeyPair
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -57,6 +60,8 @@ private val Context.lanTransferDataStore: DataStore<Preferences> by preferencesD
 /**
  * Android Preferences DataStore 设置存储（设计 M5）：
  * 持久化接收目录、自动复制、后台接收、设备显示名称、外观主题与后台运行引导状态。
+ * 首次读取在后台进行（A16）：读完之前 current() 返回默认值，启动网络前须先 [awaitLoaded]；
+ * 写入方法会阻塞调用线程直到落盘，调用方须在 IO 线程调用。
  */
 class DataStoreSettingsStore(
     private val context: Context,
@@ -67,37 +72,54 @@ class DataStoreSettingsStore(
     private val themeFlow = MutableStateFlow(ThemeMode.SYSTEM)
     private val displayNameFlow = MutableStateFlow<String?>(null)
     private val bgGuideShownFlow = MutableStateFlow(false)
+    private val loadedFlow = MutableStateFlow(false)
 
     override val changes: Flow<Settings> = settingsFlow.asStateFlow()
     val theme: StateFlow<ThemeMode> = themeFlow.asStateFlow()
     val backgroundGuideShown: StateFlow<Boolean> = bgGuideShownFlow.asStateFlow()
 
+    /** 是否已从磁盘读出设置（读取失败时也置为 true，使用默认值）。 */
+    val loaded: StateFlow<Boolean> = loadedFlow.asStateFlow()
+
     init {
-        val prefs = runBlocking { runCatching { dataStore.data.first() }.getOrNull() }
-        if (prefs != null) {
-            applyPrefs(prefs)
-        }
         scope.launch {
-            dataStore.data.collect { applyPrefs(it) }
+            try {
+                dataStore.data.collect { p ->
+                    applyPrefs(p)
+                    loadedFlow.value = true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 设置文件无法读取时使用默认设置
+            } finally {
+                loadedFlow.value = true
+            }
         }
+    }
+
+    /** 等待首次读取完成。 */
+    suspend fun awaitLoaded() {
+        loadedFlow.first { it }
     }
 
     override fun current(): Settings = settingsFlow.value
 
-    override fun update(transform: (Settings) -> Settings): StoreResult {
-        val next = transform(settingsFlow.value)
-        return runCatching {
-            runBlocking {
-                dataStore.edit { p ->
-                    p[KEY_RECEIVE_DIR] = next.receiveDirectory.serialize()
-                    p[KEY_AUTO_COPY] = next.autoCopy
-                    p[KEY_BG_RECEIVE] = next.backgroundReceive
-                }
+    override fun update(transform: (Settings) -> Settings): StoreResult = runCatching {
+        runBlocking {
+            awaitLoaded()
+            var next = settingsFlow.value
+            // 在 edit 事务内基于已保存的值计算新值，并发的两次修改不会互相覆盖
+            dataStore.edit { p ->
+                next = transform(settingsOf(p))
+                p[KEY_RECEIVE_DIR] = next.receiveDirectory.serialize()
+                p[KEY_AUTO_COPY] = next.autoCopy
+                p[KEY_BG_RECEIVE] = next.backgroundReceive
             }
             settingsFlow.value = next
-            StoreResult.Ok
-        }.getOrElse { StoreResult.Failed(it.message ?: "保存设置失败") }
-    }
+        }
+        StoreResult.Ok
+    }.getOrElse { StoreResult.Failed(it.message ?: "保存设置失败") }
 
     fun getDisplayName(): String? = displayNameFlow.value
 
@@ -124,13 +146,14 @@ class DataStoreSettingsStore(
         }
     }
 
+    private fun settingsOf(p: Preferences): Settings = Settings(
+        receiveDirectory = p[KEY_RECEIVE_DIR]?.let { DirRef.parse(it) } ?: DirRef.Default,
+        autoCopy = p[KEY_AUTO_COPY] ?: false,
+        backgroundReceive = p[KEY_BG_RECEIVE] ?: false,
+    )
+
     private fun applyPrefs(p: Preferences) {
-        val dir = p[KEY_RECEIVE_DIR]?.let { DirRef.parse(it) } ?: DirRef.Default
-        settingsFlow.value = Settings(
-            receiveDirectory = dir,
-            autoCopy = p[KEY_AUTO_COPY] ?: false,
-            backgroundReceive = p[KEY_BG_RECEIVE] ?: false,
-        )
+        settingsFlow.value = settingsOf(p)
         themeFlow.value = ThemeMode.parse(p[KEY_THEME_MODE])
         displayNameFlow.value = p[KEY_DISPLAY_NAME]
         bgGuideShownFlow.value = p[KEY_BG_GUIDE_SHOWN] ?: false
@@ -149,7 +172,10 @@ class DataStoreSettingsStore(
 /**
  * Android Keystore 保护的本机身份存储（设计 M4、需求 4.1–4.7、Q14）：
  * 使用 AndroidKeyStore AES-256-GCM 密钥加密 device_id(16) || private_key(32) || public_key(32)，
- * 原子写入 noBackupFilesDir/identity.bin；损坏时重置并报告 ResetCorrupted。
+ * 原子写入 noBackupFilesDir/identity.bin。
+ * 只有文件格式/长度错误、GCM 认证失败、公钥不匹配或密钥已不存在时才视为损坏：先备份为 identity.bin.bak，
+ * 再生成新身份并报告 ResetCorrupted；文件读取失败、Keystore 暂时不可用等临时错误返回
+ * SaveFailed(corrupted = false)，不生成新身份，界面显示错误和“重试”（D4）。
  */
 class KeystoreIdentityStore(
     private val context: Context,
@@ -157,17 +183,43 @@ class KeystoreIdentityStore(
     private val rng: Rng,
 ) : IdentityStore {
     private val identityFile = File(context.applicationContext.noBackupFilesDir, "identity.bin")
+    private val backupFile = File(identityFile.parentFile, "${identityFile.name}.bak")
     private var cached: DeviceIdentity? = null
+
+    private sealed interface LoadOutcome {
+        data class Ok(val identity: DeviceIdentity) : LoadOutcome
+
+        /** 数据本身无效，无法再读出原身份。 */
+        data object Corrupt : LoadOutcome
+
+        /** 临时错误，稍后重试可能成功。 */
+        data class Unavailable(val detail: String) : LoadOutcome
+    }
+
+    private sealed interface KeyLookup {
+        data class Found(val key: SecretKey) : KeyLookup
+
+        data object Missing : KeyLookup
+
+        data class Unavailable(val detail: String) : KeyLookup
+    }
 
     @Synchronized
     override fun loadOrCreate(): IdentityLoad {
         cached?.let { return IdentityLoad.Loaded(it) }
         val existed = identityFile.exists()
         if (existed) {
-            val loaded = tryLoad()
-            if (loaded != null) {
-                cached = loaded
-                return IdentityLoad.Loaded(loaded)
+            when (val r = tryLoad()) {
+                is LoadOutcome.Ok -> {
+                    cached = r.identity
+                    return IdentityLoad.Loaded(r.identity)
+                }
+                is LoadOutcome.Unavailable -> return IdentityLoad.SaveFailed(r.detail, corrupted = false)
+                LoadOutcome.Corrupt -> {
+                    // 覆盖前保留一份损坏文件的副本（覆盖上一次的备份）
+                    val err = runCatching { identityFile.copyTo(backupFile, overwrite = true) }.exceptionOrNull()
+                    if (err != null) return IdentityLoad.SaveFailed(err.message ?: "无法备份身份文件", corrupted = true)
+                }
             }
         }
 
@@ -200,32 +252,48 @@ class KeystoreIdentityStore(
         return r
     }
 
-    private fun tryLoad(): DeviceIdentity? = runCatching {
-        val raw = identityFile.readBytes()
-        if (raw.size < 1 + 12 + 80) return@runCatching null
-        val plain = when (raw[0].toInt()) {
-            FORMAT_KEYSTORE_GCM -> {
-                val iv = raw.copyOfRange(1, 13)
-                val ct = raw.copyOfRange(13, raw.size)
-                val key = getOrCreateKeystoreKey() ?: return@runCatching null
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-                cipher.doFinal(ct)
-            }
-            FORMAT_FALLBACK_PLAIN -> raw.copyOfRange(1, raw.size)
-            else -> return@runCatching null
+    private fun tryLoad(): LoadOutcome {
+        val raw = try {
+            identityFile.readBytes()
+        } catch (e: Exception) {
+            // 文件被占用、无法访问等
+            return LoadOutcome.Unavailable(e.message ?: "无法读取身份文件")
         }
-        if (plain.size != 80) return@runCatching null
+        val plain = when (raw.firstOrNull()?.toInt()) {
+            FORMAT_KEYSTORE_GCM -> {
+                if (raw.size != GCM_FILE_SIZE) return LoadOutcome.Corrupt
+                val key = when (val k = loadKeystoreKey()) {
+                    is KeyLookup.Found -> k.key
+                    KeyLookup.Missing -> return LoadOutcome.Corrupt
+                    is KeyLookup.Unavailable -> return LoadOutcome.Unavailable(k.detail)
+                }
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 1 + GCM_IV_SIZE)))
+                    cipher.doFinal(raw.copyOfRange(1 + GCM_IV_SIZE, raw.size))
+                } catch (_: AEADBadTagException) {
+                    return LoadOutcome.Corrupt
+                } catch (_: KeyPermanentlyInvalidatedException) {
+                    return LoadOutcome.Corrupt
+                } catch (e: Exception) {
+                    return LoadOutcome.Unavailable(e.message ?: "密钥库暂时不可用")
+                }
+            }
+            FORMAT_FALLBACK_PLAIN -> {
+                if (raw.size != PLAIN_FILE_SIZE) return LoadOutcome.Corrupt
+                raw.copyOfRange(1, raw.size)
+            }
+            else -> return LoadOutcome.Corrupt
+        }
+        if (plain.size != IDENTITY_SIZE) return LoadOutcome.Corrupt
         val id = DeviceId(Bytes16.of(plain.copyOfRange(0, 16)))
-        val privBytes = plain.copyOfRange(16, 48)
-        val pub = Bytes.of(plain.copyOfRange(48, 80))
-        val kp = X25519KeyPair.fromPrivateKey(privBytes)
-        if (kp.publicKey != pub) return@runCatching null
-        DeviceIdentity(id, kp, displayName())
-    }.getOrNull()
+        val kp = X25519KeyPair.fromPrivateKey(plain.copyOfRange(16, 48))
+        if (kp.publicKey != Bytes.of(plain.copyOfRange(48, IDENTITY_SIZE))) return LoadOutcome.Corrupt
+        return LoadOutcome.Ok(DeviceIdentity(id, kp, displayName()))
+    }
 
     private fun trySave(identity: DeviceIdentity): String? = try {
-        val plain = ByteBuffer.allocate(80)
+        val plain = ByteBuffer.allocate(IDENTITY_SIZE)
             .put(identity.deviceId.value.toByteArray())
             .put(identity.keyPair.privateKeyBytes())
             .put(identity.keyPair.publicKey.toByteArray())
@@ -261,6 +329,19 @@ class KeystoreIdentityStore(
         e.message ?: "无法写入身份文件"
     }
 
+    /** 只读取已有密钥、不创建：读取已加密的身份时密钥不存在，说明原身份已无法解密。 */
+    private fun loadKeystoreKey(): KeyLookup = try {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        when (val k = ks.getKey(KEY_ALIAS, null)) {
+            is SecretKey -> KeyLookup.Found(k)
+            null -> if (ks.containsAlias(KEY_ALIAS)) KeyLookup.Unavailable("密钥库暂时不可用") else KeyLookup.Missing
+            else -> KeyLookup.Missing
+        }
+    } catch (e: Exception) {
+        // 包括 UnrecoverableKeyException：非用户认证绑定的密钥读取失败多为密钥库暂时不可用
+        KeyLookup.Unavailable(e.message ?: "密钥库暂时不可用")
+    }
+
     private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
@@ -283,5 +364,14 @@ class KeystoreIdentityStore(
         const val KEY_ALIAS = "lantransfer_identity_v1"
         const val FORMAT_KEYSTORE_GCM = 1
         const val FORMAT_FALLBACK_PLAIN = 2
+        const val IDENTITY_SIZE = 80
+        const val GCM_IV_SIZE = 12
+        const val GCM_TAG_SIZE = 16
+
+        /** 格式字节 + IV + 密文 + GCM 标签。 */
+        const val GCM_FILE_SIZE = 1 + GCM_IV_SIZE + IDENTITY_SIZE + GCM_TAG_SIZE
+
+        /** 格式字节 + 明文（Keystore 不可用时的回退格式）。 */
+        const val PLAIN_FILE_SIZE = 1 + IDENTITY_SIZE
     }
 }

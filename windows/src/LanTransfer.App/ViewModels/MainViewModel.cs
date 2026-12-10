@@ -20,6 +20,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly AppController _app;
     private readonly DispatcherTimer _toastTimer;
     private readonly List<IDisposable> _subs = [];
+    private EngineServices? _boundServices;
     private string? _lastToastKey;
 
     public MainViewModel(
@@ -29,12 +30,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Func<HistoryItemVm, bool, Task<DeleteFileChoice>> confirmDeleteFile,
         Func<int, Task<bool>> confirmClearAll,
         Func<string, Task<bool>> confirmUnpair,
+        Func<string, Task<bool>> confirmDeleteConversation,
         Action<OpenFailure, DeviceId?> handleOpenFailure,
         Action<LocateResult, StoredFileRef?, DirRef?> handleLocateResult)
     {
         _app = app;
         _confirmSendAsTxt = confirmSendAsTxt;
         _confirmReplaceSurrogate = confirmReplaceSurrogate;
+        _confirmDeleteConversation = confirmDeleteConversation;
         _handleOpenFailure = handleOpenFailure;
         _handleLocateResult = handleLocateResult;
 
@@ -46,8 +49,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastToastKey = null;
         };
 
-        History = new HistoryViewModel(app, ShowToast, confirmDeleteFile, confirmClearAll, handleLocateResult);
-        Settings = new SettingsViewModel(app, ShowToast, confirmUnpair, handleLocateResult, RefreshFirewallStatus);
+        History = new HistoryViewModel(app, ShowToast, confirmDeleteFile, confirmClearAll, handleLocateResult, () => HistoryStoreFailed = true);
+        Settings = new SettingsViewModel(app, ShowToast, confirmUnpair, handleLocateResult, RefreshFirewallStatus, () => HistoryStoreFailed = true);
         LocalDeviceName = app.IdentityStore.DisplayName();
 
         BindStreams();
@@ -56,6 +59,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private readonly Func<string, Task<bool>> _confirmSendAsTxt;
     private readonly Func<Task<bool>> _confirmReplaceSurrogate;
+    private readonly Func<string, Task<bool>> _confirmDeleteConversation;
     private readonly Action<OpenFailure, DeviceId?> _handleOpenFailure;
     private readonly Action<LocateResult, StoredFileRef?, DirRef?> _handleLocateResult;
 
@@ -140,6 +144,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsConversationPage));
         OnPropertyChanged(nameof(IsHistoryPage));
         OnPropertyChanged(nameof(IsSettingsPage));
+        History.IsPageActive = value == NavPage.History;
         if (value == NavPage.History)
         {
             History.Reload();
@@ -168,13 +173,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         });
     }
 
+    /// <summary>订阅引擎服务的各个状态流；同一组服务只订阅一次（启动、重试启动与 Host.Services 推送都会调用）。</summary>
     public void BindEngineServices()
     {
-        if (_app.Services is not { } svc)
+        if (_app.Services is not { } svc || ReferenceEquals(svc, _boundServices))
         {
             return;
         }
 
+        _boundServices = svc;
         _subs.Add(svc.Discovery.Devices.Subscribe(_ => Dispatch(RebuildDeviceList)));
         _subs.Add(svc.Discovery.Status.Subscribe(st => Dispatch(() => DiscoveryUnavailable = st is DiscoveryStatus.Unavailable)));
         _subs.Add(svc.Sessions.Sessions.Subscribe(_ => Dispatch(RebuildDeviceList)));
@@ -268,6 +275,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             LocalDeviceName = _app.IdentityStore.DisplayName();
         })));
         _subs.Add(_app.Notifier.Enabled.Subscribe(on => Dispatch(() => NotificationsOff = !on)));
+        // 服务在身份载入后才创建；监听失败时服务也已存在，仍需订阅文字、任务与配对通知
+        _subs.Add(_app.Host.Services.Subscribe(svc =>
+        {
+            if (svc is not null)
+            {
+                Dispatch(BindEngineServices);
+            }
+        }));
         _subs.Add(_app.TrustStore.Changes.Subscribe(_ => Dispatch(RebuildDeviceList)));
         _subs.Add(_app.SettingsStore.Changes.Subscribe(_ => Dispatch(() => LocalDeviceName = _app.IdentityStore.DisplayName())));
     }
@@ -411,11 +426,75 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 _handleOpenFailure,
                 _handleLocateResult);
         }
+        else
+        {
+            // 记录可能已在“传输记录”页被删除或清空：回到会话时重新读取历史文件任务
+            ActiveConversation.ReloadStoredTasks();
+        }
 
         CurrentPage = NavPage.Conversation;
         foreach (var d in Devices)
         {
             d.IsSelected = d.DeviceId == peerId;
+        }
+    }
+
+    /// <summary>
+    /// 删除会话：解除配对（取消进行中的传输并关闭 Session），把该对端的任务移出引擎，删除与其的全部文字和文件记录，
+    /// 并清空待发送列表。已接收的文件保留在磁盘上。
+    /// </summary>
+    [RelayCommand]
+    private async Task DeleteConversationAsync(DeviceListItemVm? item)
+    {
+        if (item is null || !item.IsTrusted || !await _confirmDeleteConversation(item.DisplayName))
+        {
+            return;
+        }
+
+        // D8 顺序：解除配对 → 引擎移出任务 → 清除文字内存状态 → 删除记录（含 pending_cancel）→ 清空待发送列表与安全警告去重
+        var peer = item.DeviceId;
+        var svc = _app.Services;
+        var unpaired = svc is not null
+            ? await svc.Pairing.UnpairAsync(peer)
+            : await Task.Run(() => _app.TrustStore.Delete(peer));
+        if (unpaired is StoreResult.Failed)
+        {
+            // 信任记录未能删除（写库失败）时对方仍可自动重连：显示存储失败横幅，不删除记录，不提示“已删除”（R3）
+            HistoryStoreFailed = true;
+            return;
+        }
+
+        if (svc is not null)
+        {
+            await svc.Files.ForgetPeerAsync(peer);
+            await svc.Text.ForgetPeerAsync(peer);
+        }
+
+        var result = await Task.Run(() => _app.HistoryStore.DeletePeerRecords(peer));
+        _app.SetPendingFiles(peer, []);
+        _app.ClearSecurityWarnings(peer);
+        if (CurrentPage == NavPage.History)
+        {
+            // 设备列表在每个页面都可见：在“传输记录”页删除会话时立即刷新，不等页面切换
+            History.Reload();
+        }
+        if (ActiveConversation?.PeerId == peer)
+        {
+            ActiveConversation.Dispose();
+            ActiveConversation = null;
+            if (CurrentPage == NavPage.Conversation)
+            {
+                CurrentPage = NavPage.Overview;
+            }
+        }
+
+        if (result is StoreResult.Failed)
+        {
+            HistoryStoreFailed = true;
+        }
+        else
+        {
+            ShowToast(UiText.ToastConversationDeleted);
         }
     }
 

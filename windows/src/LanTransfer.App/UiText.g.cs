@@ -95,6 +95,7 @@ public static class UiText
     public static string BtnQrPair => Get("btn_qr_pair");
     public static string BtnManualConnect => Get("btn_manual_connect");
     public static string BtnUnpair => Get("btn_unpair");
+    public static string BtnDeleteConversation => Get("btn_delete_conversation");
     public static string BtnRepairPair => Get("btn_repair_pair");
     public static string BtnOpenFile => Get("btn_open_file");
     public static string BtnRevealInFolder => Get("btn_reveal_in_folder");
@@ -107,6 +108,8 @@ public static class UiText
     public static string BtnClearHistory => Get("btn_clear_history");
     public static string BtnClear => Get("btn_clear");
     public static string BtnRepairFirewall => Get("btn_repair_firewall");
+    public static string ToastUnexpectedError => Get("toast_unexpected_error");
+    public static string DialogStartupFailed => Get("dialog_startup_failed");
     public static string BtnOpenNotificationSettings => Get("btn_open_notification_settings");
     public static string BtnReceiveDirSettings => Get("btn_receive_dir_settings");
     public static string BtnOpenMainWindow => Get("btn_open_main_window");
@@ -201,12 +204,15 @@ public static class UiText
     public static string ToastPairBusy => Get("toast_pair_busy");
     public static string ToastPairFailed => Get("toast_pair_failed");
     public static string ToastDeleteLocalFailed => Get("toast_delete_local_failed");
+    public static string ToastConversationDeleted => Get("toast_conversation_deleted");
     public static string ToastPendingCancelFailed => Get("toast_pending_cancel_failed");
     public static string DialogTextTooLong => Get("dialog_text_too_long");
     public static string DialogUnpairedSurrogate => Get("dialog_unpaired_surrogate");
     public static string DialogUnpairedSurrogateDesc => Get("dialog_unpaired_surrogate_desc");
     public static string DialogUnpairTitle => Get("dialog_unpair_title");
     public static string DialogUnpairDesc(object peer) => string.Format(ZhCn, Get("dialog_unpair_desc"), peer);
+    public static string DialogDeleteConversationTitle => Get("dialog_delete_conversation_title");
+    public static string DialogDeleteConversationDesc(object peer) => string.Format(ZhCn, Get("dialog_delete_conversation_desc"), peer);
     public static string DialogDeleteFileTitle => Get("dialog_delete_file_title");
     public static string DialogDeleteFileDesc => Get("dialog_delete_file_desc");
     public static string DialogDeleteInterrupted => Get("dialog_delete_interrupted");

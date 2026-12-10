@@ -114,19 +114,21 @@ internal struct TlvWriter {
 }
 
 /// 已解析的 TLV Struct：校验 tag 严格递增、无越界、恰好填满缓冲区，读取时跳过未知 tag。
+/// 字段按线上顺序（tag 严格升序）存放，存储量与实际字段数成正比，按 tag 二分查找（D2）。
 internal struct TlvStruct {
     private let buf: [UInt8]
-    private var starts: [Int]
-    private var lengths: [Int]
+    private let tags: [UInt8]
+    private let starts: [Int]
+    private let lengths: [Int]
 
     init(bytes: [UInt8], offset: Int = 0, length: Int? = nil) throws {
         let len = length ?? (bytes.count - offset)
         guard offset >= 0, len >= 0, offset + len <= bytes.count else {
             throw MalformedError("invalid slice range")
         }
-        self.buf = bytes
-        self.starts = [Int](repeating: -1, count: 256)
-        self.lengths = [Int](repeating: 0, count: 256)
+        var foundTags: [UInt8] = []
+        var foundStarts: [Int] = []
+        var foundLengths: [Int] = []
 
         var pos = offset
         let end = offset + len
@@ -136,7 +138,7 @@ internal struct TlvStruct {
                 throw MalformedError("truncated field header")
             }
             let tag = Int(bytes[pos])
-            let fieldLen = Self.readU32BE(bytes, at: pos + 1)
+            let fieldLen = TlvStruct.readU32BE(bytes, at: pos + 1)
             if UInt64(fieldLen) > UInt64(end - pos - 5) {
                 throw MalformedError("field \(tag) exceeds buffer")
             }
@@ -144,30 +146,57 @@ internal struct TlvStruct {
                 throw MalformedError("tag \(tag) not strictly increasing")
             }
             lastTag = tag
-            starts[tag] = pos + 5
-            lengths[tag] = Int(fieldLen)
+            foundTags.append(UInt8(tag))
+            foundStarts.append(pos + 5)
+            foundLengths.append(Int(fieldLen))
             pos += 5 + Int(fieldLen)
         }
+        self.buf = bytes
+        self.tags = foundTags
+        self.starts = foundStarts
+        self.lengths = foundLengths
     }
 
-    func has(_ tag: UInt8) -> Bool { starts[Int(tag)] >= 0 }
-    func length(of tag: UInt8) -> Int { lengths[Int(tag)] }
+    /// tag 在字段表中的位置；不存在时为 nil。
+    private func slot(_ tag: UInt8) -> Int? {
+        var lo = 0
+        var hi = tags.count - 1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            let t = tags[mid]
+            if t == tag {
+                return mid
+            }
+            if t < tag {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return nil
+    }
 
-    private func startOf(_ tag: UInt8, _ name: String) throws -> Int {
-        let s = starts[Int(tag)]
-        guard s >= 0 else {
+    func has(_ tag: UInt8) -> Bool { slot(tag) != nil }
+
+    func length(of tag: UInt8) -> Int {
+        guard let i = slot(tag) else { return 0 }
+        return lengths[i]
+    }
+
+    /// 字段的起始位置与长度；缺失时抛出 MalformedError。
+    private func field(_ tag: UInt8, _ name: String) throws -> (start: Int, length: Int) {
+        guard let i = slot(tag) else {
             throw MalformedError("missing field \(tag) (\(name))")
         }
-        return s
+        return (starts[i], lengths[i])
     }
 
     private func fixed(_ tag: UInt8, _ name: String, size: Int) throws -> Int {
-        let s = try startOf(tag, name)
-        let actual = lengths[Int(tag)]
-        guard actual == size else {
-            throw MalformedError("field \(tag) (\(name)) must be \(size) bytes, got \(actual)")
+        let f = try field(tag, name)
+        guard f.length == size else {
+            throw MalformedError("field \(tag) (\(name)) must be \(size) bytes, got \(f.length)")
         }
-        return s
+        return f.start
     }
 
     func u8(_ tag: UInt8, _ name: String) throws -> UInt8 {
@@ -203,9 +232,8 @@ internal struct TlvStruct {
     }
 
     func data(_ tag: UInt8, _ name: String) throws -> Data {
-        let s = try startOf(tag, name)
-        let len = lengths[Int(tag)]
-        return Data(buf[s..<(s + len)])
+        let f = try field(tag, name)
+        return Data(buf[f.start..<(f.start + f.length)])
     }
 
     func fixedData(_ tag: UInt8, _ name: String, size: Int) throws -> Data {
@@ -214,9 +242,8 @@ internal struct TlvStruct {
     }
 
     func string(_ tag: UInt8, _ name: String) throws -> String {
-        let s = try startOf(tag, name)
-        let len = lengths[Int(tag)]
-        let slice = Array(buf[s..<(s + len)])
+        let f = try field(tag, name)
+        let slice = Array(buf[f.start..<(f.start + f.length)])
         guard let decoded = StrictUtf8.decode(slice) else {
             throw MalformedError("field \(tag) (\(name)) is not valid UTF-8")
         }
@@ -235,14 +262,19 @@ internal struct TlvStruct {
         return value
     }
 
-    func list(_ tag: UInt8, _ name: String) throws -> [TlvStruct] {
-        let p = try startOf(tag, name)
-        let totalLen = lengths[Int(tag)]
+    /// 解析 List<Struct>。元素数超过 maxCount（协议上限，默认单个 Offer 的文件数上限 1000）时按 MalformedPayload 拒绝（D2）。
+    func list(_ tag: UInt8, _ name: String, maxCount: Int = ProtocolConstants.maxFilesPerOffer) throws -> [TlvStruct] {
+        let f = try field(tag, name)
+        let p = f.start
+        let totalLen = f.length
         let end = p + totalLen
         guard totalLen >= 4 else {
             throw MalformedError("list \(tag) (\(name)) truncated")
         }
         let count = Self.readU32BE(buf, at: p)
+        if UInt64(count) > UInt64(max(maxCount, 0)) {
+            throw MalformedError("list \(tag) (\(name)) has \(count) elements, limit \(maxCount)")
+        }
         var pos = p + 4
         var items: [TlvStruct] = []
         // 防御极端大 count 导致无界内存预分配：至少每个元素占 4 字节长度头

@@ -80,7 +80,91 @@ internal sealed class ReadGate : IDisposable
     public void Dispose() => _open.Set();
 }
 
-/// <summary>一台带 FileTransferEngine 的测试设备；dispatch 为 false 时不处理收到的应用消息。</summary>
+/// <summary>包装内存接收存储：可注入异常、统计临时文件读取次数，并在读取、提交之前回调（在内存存储的锁之外）。</summary>
+internal sealed class HookedReceiveStorage(IReceiveStorage inner) : IReceiveStorage
+{
+    private int _openReads;
+
+    /// <summary>返回非 null 时 CreateTemp 抛出该异常（模拟存储端口出错，T2）。</summary>
+    public Func<int, Exception?>? CreateTempError { get; set; }
+
+    /// <summary>读取临时文件（Length、OpenRead）之前调用，可阻塞以模拟很慢的磁盘。</summary>
+    public Action<TempRef>? BeforeTempRead { get; set; }
+
+    /// <summary>提交之前调用（参数为临时文件引用），可阻塞。</summary>
+    public Action<TempRef>? BeforeCommit { get; set; }
+
+    /// <summary>OpenRead 的调用次数（重算临时文件哈希的次数）。</summary>
+    public int OpenReads => Volatile.Read(ref _openReads);
+
+    public DirStatus Probe(DirRef dir) => inner.Probe(dir);
+
+    public bool EnsureDirectory(DirRef dir) => inner.EnsureDirectory(dir);
+
+    public bool IsWritable(DirRef dir) => inner.IsWritable(dir);
+
+    public long? FreeSpace(DirRef dir) => inner.FreeSpace(dir);
+
+    public bool Exists(DirRef dir, string name) => inner.Exists(dir, name);
+
+    public TempRef CreateTemp(DirRef dir, TransferId task, int index)
+    {
+        if (CreateTempError?.Invoke(index) is { } x)
+        {
+            throw x;
+        }
+
+        return inner.CreateTemp(dir, task, index);
+    }
+
+    public WriteResult<ITempWriter> OpenAppend(TempRef temp, long offset) => inner.OpenAppend(temp, offset);
+
+    public ReadResult<IChunkReader> OpenRead(TempRef temp)
+    {
+        BeforeTempRead?.Invoke(temp);
+        Interlocked.Increment(ref _openReads);
+        return inner.OpenRead(temp);
+    }
+
+    public long? Length(TempRef temp)
+    {
+        BeforeTempRead?.Invoke(temp);
+        return inner.Length(temp);
+    }
+
+    public CommitResult Commit(TempRef temp, string sanitizedName)
+    {
+        BeforeCommit?.Invoke(temp);
+        return inner.Commit(temp, sanitizedName);
+    }
+
+    public bool Delete(TempRef temp) => inner.Delete(temp);
+
+    public IReadOnlyList<TempInfo> ListTemps() => inner.ListTemps();
+}
+
+/// <summary>包装任务存储：可让 Unfinished / AddPendingCancel 抛出异常（T8）。</summary>
+internal sealed class FaultyTaskStore(ITaskStore inner) : ITaskStore
+{
+    public Exception? UnfinishedError { get; set; }
+
+    public Exception? PendingCancelError { get; set; }
+
+    public StoreResult Save(TransferTask t) => inner.Save(t);
+
+    public TransferTask? Get(TransferId id) => inner.Get(id);
+
+    public IReadOnlyList<TransferTask> Unfinished() => UnfinishedError is { } x ? throw x : inner.Unfinished();
+
+    public StoreResult AddPendingCancel(DeviceId peer, TransferId id) => PendingCancelError is { } x ? throw x : inner.AddPendingCancel(peer, id);
+
+    public IReadOnlyList<TransferId> TakePendingCancels(DeviceId peer) => inner.TakePendingCancels(peer);
+}
+
+/// <summary>
+/// 一台带 FileTransferEngine 的测试设备；dispatch 为 false 时不处理收到的应用消息。
+/// 分发与 EngineHost 一致：每个 Session 一个消息泵，消息全部分发之后才把该 Session 的关闭交给引擎（S3）。
+/// </summary>
 internal sealed class XferDevice : IDisposable
 {
     private readonly IDisposable? _dispatch;
@@ -93,21 +177,31 @@ internal sealed class XferDevice : IDisposable
         Store = new InMemoryTaskStore(Db);
         History = new InMemoryHistoryStore(Db);
         Storage = new InMemoryReceiveStorage(profile, clock);
+        Hooks = new HookedReceiveStorage(Storage);
+        Faults = new FaultyTaskStore(Store);
         Cache = new InMemoryOutgoingTextCache(Sources);
-        Engine = new FileTransferEngine(d.Manager, Storage, Sources, Store, d.Trust, Notifier, Settings, Lifecycle, Cache, clock, new SeededRng(seed), profile, timings);
+        Engine = new FileTransferEngine(
+            d.Manager, Hooks, Sources, Faults, d.Trust, Notifier, Settings, Lifecycle, Cache, clock, new SeededRng(seed), profile, timings, dispatcherReportsClose: dispatch);
         if (dispatch)
         {
-            _dispatch = TextKit.DispatchTo(d.Manager, (s, m) =>
+            _dispatch = d.Manager.Events.Subscribe(e =>
             {
-                if (m is not FileChunk)
+                if (e is SessionEvent.Opened o)
                 {
-                    Trace?.Invoke($"{d.Name} <- {m}");
+                    _ = Task.Run(() => PumpAsync(o.Session));
                 }
-
-                Engine.OnMessage(s, m);
             });
         }
     }
+
+    /// <summary>引擎实际使用的存储（可注入故障）；断言仍直接读 Storage。</summary>
+    public HookedReceiveStorage Hooks { get; }
+
+    /// <summary>引擎实际使用的任务存储（可注入故障）；断言仍直接读 Store。</summary>
+    public FaultyTaskStore Faults { get; }
+
+    /// <summary>分发每条消息之前等待它（模拟分发器处理得慢）。</summary>
+    public Func<ProtocolMessage, Task>? BeforeDispatch { get; set; }
 
     public TestDevice D { get; }
 
@@ -172,6 +266,32 @@ internal sealed class XferDevice : IDisposable
     {
         _dispatch?.Dispose();
         Engine.Dispose();
+    }
+
+    private async Task PumpAsync(Session session)
+    {
+        try
+        {
+            await foreach (var m in session.Incoming.ReadAllAsync(Kit.Ct))
+            {
+                if (BeforeDispatch is { } hold)
+                {
+                    await hold(m);
+                }
+
+                if (m is not FileChunk)
+                {
+                    Trace?.Invoke($"{D.Name} <- {m}");
+                }
+
+                Engine.OnMessage(session, m);
+            }
+
+            Engine.OnSessionClosed(session);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private static int StableHash(string s)

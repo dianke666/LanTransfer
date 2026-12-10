@@ -13,6 +13,7 @@ import com.lantransfer.protocol.MessageId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 通知栏“复制”按钮透明中转 Activity（设计 C6.4、需求 21.6）。 */
 class CopyActivity : Activity() {
@@ -28,19 +29,22 @@ class CopyActivity : Activity() {
         val peerId = parseBytes16(peerHex)?.let { DeviceId(it) }
         val msgId = parseBytes16(msgHex)?.let { MessageId(it) }
 
-        val orig = if (peerId != null && msgId != null) {
-            app.services?.text?.originalText(peerId, msgId)
-                ?: app.historyStore.findText(peerId, msgId)?.textUtf8?.toByteArray()?.decodeToString()
-        } else {
-            null
-        }
-
-        if (orig == null) {
+        if (peerId == null || msgId == null) {
             finish()
             return
         }
 
         CoroutineScope(Dispatchers.Main).launch {
+            // 内存中没有时从传输记录读取；Room 不允许在主线程查询（A5）
+            // originalText 在内存中没有时会查询 Room：整段查找都放到 IO 线程（A5）
+            val orig = withContext(Dispatchers.IO) {
+                app.services?.text?.originalText(peerId, msgId)
+                    ?: app.historyStore.findText(peerId, msgId)?.textUtf8?.toByteArray()?.decodeToString()
+            }
+            if (orig == null) {
+                finish()
+                return@launch
+            }
             val res = app.clipboard.writeText(orig)
             val msg = when {
                 res is ClipWrite.Ok && orig.contains('\u0000') -> UiText.toastCopiedWithNul(this@CopyActivity)

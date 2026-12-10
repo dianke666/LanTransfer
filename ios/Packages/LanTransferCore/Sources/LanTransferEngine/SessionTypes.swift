@@ -93,6 +93,8 @@ public struct SessionTimings: Hashable, Sendable {
     public let idleTimeoutMs: Int64
     public let connectBudgetMs: Int64
     public let qrPerAddressMs: Int64
+    /// 入站连接完成前导与握手的时限（与 Android/Windows 的 inboundHandshakeMs 一致）。
+    public let inboundHandshakeMs: Int64
 
     public static let `default` = SessionTimings(
         heartbeatMs: 5_000,
@@ -101,11 +103,18 @@ public struct SessionTimings: Hashable, Sendable {
         qrPerAddressMs: 5_000
     )
 
-    public init(heartbeatMs: Int64, idleTimeoutMs: Int64, connectBudgetMs: Int64, qrPerAddressMs: Int64) {
+    public init(
+        heartbeatMs: Int64,
+        idleTimeoutMs: Int64,
+        connectBudgetMs: Int64,
+        qrPerAddressMs: Int64,
+        inboundHandshakeMs: Int64 = 10_000
+    ) {
         self.heartbeatMs = heartbeatMs
         self.idleTimeoutMs = idleTimeoutMs
         self.connectBudgetMs = connectBudgetMs
         self.qrPerAddressMs = qrPerAddressMs
+        self.inboundHandshakeMs = inboundHandshakeMs
     }
 }
 

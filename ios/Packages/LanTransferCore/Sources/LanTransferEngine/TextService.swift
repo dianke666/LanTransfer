@@ -21,6 +21,8 @@ public actor TextService {
     private let rng: any RngPort
 
     private var state = TextState()
+    /// 本次运行中写入失败、已提示（通知 / 自动复制）但未保存的收到文字（SC1）：发送方重试时不再重复提示。
+    private var shownUnsaved: Set<TextKey> = []
     private var timerTask: Task<Void, Never>?
     private var onHistoryChanged: (@Sendable () async -> Void)?
     private var onNotice: (@Sendable (EngineNotice) async -> Void)?
@@ -112,6 +114,25 @@ public actor TextService {
         state = step.state
     }
 
+    /// 删除会话（D8）：丢弃该对端的全部发送状态（含待重试的正文），并撤销该对端收到文字的通知。
+    public func forgetPeer(_ peer: DeviceId) async {
+        let keys = Set(state.outgoing.keys.filter { $0.peer == peer })
+        let step = TextReducer.reduce(state, .forget(keys: keys))
+        state = step.state
+        // 写入失败、不在 History_Store 中的文字同样撤销通知
+        let unsaved = shownUnsaved.filter { $0.peer == peer }
+        shownUnsaved.subtract(unsaved)
+        for key in unsaved {
+            await notifier.cancel(key: .text(peer: peer, messageId: key.messageId))
+        }
+        guard case .success(let records) = await historyStore.list(limit: 10_000) else { return }
+        for rec in records {
+            if case .text(let t) = rec, t.peer == peer, t.direction == .receive {
+                await notifier.cancel(key: .text(peer: peer, messageId: t.messageId))
+            }
+        }
+    }
+
     public func handleInbound(peer: DeviceId, message: ProtocolMessage) async {
         switch message {
         case .text(let messageId, let sentAt, let body):
@@ -153,20 +174,34 @@ public actor TextService {
             status: .received
         )
 
+        let key = TextKey(peer: peer, messageId: messageId)
         let storeRes = await historyStore.appendText(record)
-        if let session = await sessionManager.session(for: peer) {
-            await session.connection.send(.textAck(messageId: messageId), priority: .control)
-        }
         switch storeRes {
-        case .duplicate:
-            return
+        case .ok, .duplicate:
+            // 已保存后才回复 TEXT_ACK（11.12），与 Android / Windows 一致
+            await sendAck(peer: peer, messageId: messageId)
+            let shownBefore = shownUnsaved.remove(key) != nil
+            if case .duplicate = storeRes {
+                return
+            }
+            await onHistoryChanged?()
+            if shownBefore {
+                // 之前写入失败时已提示过（20.8）
+                return
+            }
         case .failed(let detail):
             await onNotice?(.storeFailed(detail: detail))
-        case .ok:
-            break
+            if await historyStore.findText(peer: peer, id: messageId) != nil {
+                // 写入失败但记录已存在（此前已保存）：按重复消息处理（11.8）
+                await sendAck(peer: peer, messageId: messageId)
+                shownUnsaved.remove(key)
+                return
+            }
+            // 写入失败（SC1）：不回复 TEXT_ACK，发送方可以重试；仍然提示一次，重试时不再重复提示（20.8）
+            if !shownUnsaved.insert(key).inserted {
+                return
+            }
         }
-
-        await onHistoryChanged?()
 
         let inBackground = await lifecycle.isInBackground()
         if !inBackground {
@@ -177,6 +212,12 @@ public actor TextService {
         } else {
             let preview = TextRules.notificationPreview(decoded)
             await notifier.notifyText(key: .text(peer: peer, messageId: messageId), peerName: peerName, preview: preview)
+        }
+    }
+
+    private func sendAck(peer: DeviceId, messageId: MessageId) async {
+        if let session = await sessionManager.session(for: peer) {
+            await session.connection.send(.textAck(messageId: messageId), priority: .control)
         }
     }
 
@@ -192,6 +233,9 @@ public actor TextService {
                         await session.connection.send(msg, priority: .text)
                     case .failed(.notTrusted(let p)):
                         await self.onNotice?(.peerUnpaired(p))
+                    case .pairing(let pending):
+                        // 对方已不是可信设备：丢弃得到的配对连接（SC5）
+                        await pending.connection.close(reason: .local(.normal))
                     default:
                         break
                     }

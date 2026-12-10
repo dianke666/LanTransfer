@@ -9,8 +9,11 @@ enum class FsProfile { ANDROID, WINDOWS, IOS }
 internal object NameText {
     const val MAX_LENGTH = 255
 
-    private val reserved: Set<String> =
-        (listOf("CON", "PRN", "AUX", "NUL") + (1..9).map { "COM$it" } + (1..9).map { "LPT$it" }).toSet()
+    /** Windows 保留设备名（D1）：COM0–COM9、LPT0–LPT9 与上标数字 ¹ ² ³（U+00B9、U+00B2、U+00B3）、CONIN$、CONOUT$。 */
+    private val reserved: Set<String> = run {
+        val digits = ('0'..'9').map { it.toString() } + listOf("\u00B9", "\u00B2", "\u00B3")
+        (listOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") + digits.map { "COM$it" } + digits.map { "LPT$it" }).toSet()
+    }
 
     /** 按 profile 计量的长度（前提：不含 Unpaired_Surrogate）。 */
     fun length(s: String, profile: FsProfile): Int = when (profile) {
@@ -50,8 +53,12 @@ internal object NameText {
     fun isReserved(s: String): Boolean {
         val dot = s.indexOf('.')
         val head = (if (dot < 0) s else s.substring(0, dot)).trimEnd(' ')
-        // 保留名都是 ASCII；只做 ASCII 大小写折叠，保证两端结果一致
-        return head.all { it.code < 0x80 } && head.uppercase(Locale.ROOT) in reserved
+        // 只做 ASCII 大小写折叠（上标数字没有大小写），保证各端结果一致
+        return asciiUpper(head) in reserved
+    }
+
+    private fun asciiUpper(s: String): String = buildString(s.length) {
+        for (c in s) append(if (c in 'a'..'z') c - ('a' - 'A') else c)
     }
 }
 

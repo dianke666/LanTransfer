@@ -12,6 +12,10 @@ public sealed class ConnectionTests
 
     private static TextAck AckOf(int n) => new(new MessageId(Bytes16.Of(Enumerable.Repeat((byte)n, 16).ToArray())));
 
+    /// <summary>只有帧头、声明载荷长度为 <paramref name="length"/> 的明文（载荷不发送）。</summary>
+    private static byte[] FrameHeaderOf(MessageType type, long length) =>
+        [0x4C, 0x54, (byte)type, (byte)(length >> 24), (byte)(length >> 16), (byte)(length >> 8), (byte)length];
+
     [Fact]
     public async Task Pending_delivers_whitelist_skips_heartbeat_and_rejects_first_forbidden_message()
     {
@@ -39,14 +43,121 @@ public sealed class ConnectionTests
     }
 
     [Fact]
-    public async Task Responder_activates_on_pair_complete()
+    public async Task Responder_activates_on_pair_complete_only_while_expecting_it()
     {
         var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        t.Conn.ExpectPairComplete();
         await t.Peer.SendAsync(PairComplete.Instance);
         await t.Peer.SendAsync(TextOf(3));
         Assert.Equal(PairComplete.Instance, await t.Conn.Incoming.ReadAsync(Kit.Ct));
         Assert.Equal(TextOf(3), await t.Conn.Incoming.ReadAsync(Kit.Ct));
         Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+    }
+
+    [Fact]
+    public async Task D3_unexpected_pair_complete_closes_with_protocol_error_and_later_messages_are_not_delivered()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        var req = new PairRequest(Bytes.Of(Enumerable.Repeat((byte)7, 32).ToArray()));
+        await t.Peer.SendAsync(req);
+        await t.Peer.SendAsync(PairComplete.Instance);
+        await t.Peer.SendAsync(TextOf(4));
+        Assert.Equal(new CloseReason.ProtocolError("unexpected PAIR_COMPLETE"), await Kit.Within(t.Conn.Closed));
+        Assert.Equal(new ProtocolMessage[] { req }, await t.DrainIncomingAsync());
+        Assert.Null(await t.Peer.ReceiveAsync());
+    }
+
+    [Fact]
+    public async Task D3_initiator_receiving_pair_complete_is_a_protocol_error()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), Role.Initiator);
+        t.Conn.ExpectPairComplete();
+        await t.Peer.SendAsync(PairComplete.Instance);
+        Assert.IsType<CloseReason.ProtocolError>(await Kit.Within(t.Conn.Closed));
+    }
+
+    [Fact]
+    public async Task D3_pending_inbox_is_bounded_and_heartbeats_do_not_count()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        var cancel = new PairCancel(PairCancelReason.User);
+        for (var i = 0; i < Connection.PendingInboxLimit; i++)
+        {
+            await t.Peer.SendAsync(cancel);
+            await t.Peer.SendAsync(Heartbeat.Instance);
+        }
+
+        await Kit.WaitUntilAsync(() => t.Conn.FramesReceived == 2 * Connection.PendingInboxLimit, "frames");
+        Assert.IsType<ConnState.Pending>(t.Conn.State.Value);
+        await t.Peer.SendAsync(cancel);
+        Assert.Equal(new CloseReason.ProtocolError("too many messages while pending"), await Kit.Within(t.Conn.Closed));
+        Assert.Equal(Connection.PendingInboxLimit, (await t.DrainIncomingAsync()).Count);
+    }
+
+    [Fact]
+    public async Task D3_active_connection_is_not_limited()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), Role.Initiator);
+        await t.Peer.SendAsync(new SessionResult(SessionResultCode.Accepted));
+        for (var i = 0; i < Connection.PendingInboxLimit * 2; i++)
+        {
+            await t.Peer.SendAsync(TextOf(i));
+        }
+
+        for (var i = 0; i <= Connection.PendingInboxLimit * 2; i++)
+        {
+            await Kit.Within(t.Conn.Incoming.ReadAsync(Kit.Ct).AsTask());
+        }
+
+        Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+    }
+
+    [Fact]
+    public async Task R1_pending_rejects_forbidden_type_at_header_before_payload_arrives()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        await t.Peer.SendPlainAsync(FrameHeaderOf(MessageType.FileChunk, 2 * 1024 * 1024));
+        Assert.Equal(new SessionResult(SessionResultCode.NotTrusted), await t.Peer.ReceiveAsync());
+        Assert.Equal(new CloseReason.PendingViolation(), await Kit.Within(t.Conn.Closed));
+        Assert.Empty(await t.DrainIncomingAsync());
+    }
+
+    [Fact]
+    public async Task R1_pending_rejects_oversized_whitelisted_frame_at_header_and_waits_at_the_limit()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        await t.Peer.SendPlainAsync(FrameHeaderOf(MessageType.PairRequest, Connection.PendingMaxPayload + 1L));
+        Assert.Equal(new CloseReason.ProtocolError("frame too large while pending"), await Kit.Within(t.Conn.Closed));
+        var u = await ConnUnderTest.CreateAsync(new FakeClock());
+        await u.Peer.SendPlainAsync(FrameHeaderOf(MessageType.PairRequest, Connection.PendingMaxPayload));
+        await Kit.Settle(200);
+        Assert.IsType<ConnState.Pending>(u.Conn.State.Value);
+    }
+
+    [Fact]
+    public async Task R1_active_is_not_limited_and_message_after_accepted_in_the_same_record_is_delivered()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), Role.Initiator);
+        await t.Peer.SendPlainAsync([.. FrameEncoder.EncodeOrThrow(new SessionResult(SessionResultCode.Accepted)), .. FrameEncoder.EncodeOrThrow(TextOf(5))]);
+        Assert.Equal(new SessionResult(SessionResultCode.Accepted), await t.Conn.Incoming.ReadAsync(Kit.Ct));
+        Assert.Equal(TextOf(5), await t.Conn.Incoming.ReadAsync(Kit.Ct));
+        Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+        await t.Peer.SendPlainAsync(FrameHeaderOf(MessageType.FileChunk, Connection.PendingMaxPayload + 1L));
+        await Kit.Settle(200);
+        Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+    }
+
+    [Fact]
+    public async Task R4_pair_intent_initiator_does_not_activate_on_accepted()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), Role.Initiator, intent: Intent.Pair);
+        await t.Peer.SendAsync(new SessionResult(SessionResultCode.Accepted));
+        Assert.Equal(new SessionResult(SessionResultCode.Accepted), await t.Conn.Incoming.ReadAsync(Kit.Ct));
+        Assert.IsType<ConnState.Pending>(t.Conn.State.Value);
+        await t.Peer.SendAsync(TextOf(6));
+        Assert.Equal(new SessionResult(SessionResultCode.NotTrusted), await t.Peer.ReceiveAsync());
+        Assert.Equal(new CloseReason.PendingViolation(), await Kit.Within(t.Conn.Closed));
+        Assert.Empty(await t.DrainIncomingAsync());
     }
 
     [Fact]

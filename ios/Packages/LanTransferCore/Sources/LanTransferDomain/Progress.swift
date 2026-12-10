@@ -34,6 +34,20 @@ public struct TransferProgress: Hashable, Sendable {
         self.bytesPerSec = bytesPerSec
         self.etaSec = etaSec
     }
+
+    /// 不在引擎内存中的任务（例如上次运行中已结束、从 TaskStore 读出的任务）的静态进度，供会话界面显示历史文件任务。
+    /// 已进入终态的文件按完整大小计入（18.1），不含速度与剩余时间；与 Android/Windows 的 TransferTaskView.settled 一致。
+    public static func settled(_ task: TransferTask) -> TransferProgress {
+        let total = task.files.reduce(Int64(0)) { $0 + $1.size }
+        let done = task.files.reduce(Int64(0)) { acc, f in acc + (f.state.isTerminal ? f.size : f.persisted) }
+        let percent: Int
+        if total <= 0 {
+            percent = task.state == .completed ? 100 : 0
+        } else {
+            percent = Int((min(max(done, 0), total) * 100) / total)
+        }
+        return TransferProgress(percent: percent, transferred: done, total: total, bytesPerSec: 0, etaSec: nil)
+    }
 }
 
 /// 滑动窗口速率与 ETA 计算器（默认 3 秒窗口）。

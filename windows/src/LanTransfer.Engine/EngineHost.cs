@@ -10,6 +10,7 @@ namespace LanTransfer.Engine;
 // - ShutdownNetworkingAsync：停止发现、关闭监听与全部 Session（21.4、21.9）；之后可再次 StartNetworkingAsync。
 // - 分发器：每个已注册 Session 的应用消息依次交给 TextService、FileTransferEngine；配对消息由 PairingService 直接读取
 //   PendingConnection，不经过这里。PairingService.UnpairAsync 经 cancelTransfers 接到 FileTransferEngine.CancelPeerAsync（Q7）。
+//   Session 的消息全部分发之后，分发器才把它的关闭交给 FileTransferEngine（S3）。
 
 /// <summary>EngineHost 需要的全部平台适配器（由 Windows 宿主创建）。</summary>
 public sealed class EnginePorts(
@@ -250,19 +251,21 @@ public sealed class EngineHost(
             p.Transport, p.Network, identity, deviceType, p.Trust, p.Clock, p.Keys, name,
             addressBook: discovery.AddressOf, timings: sessionTimings);
 
+        var text = new TextService(sessions, p.History, p.Trust, p.Clipboard, p.Notifier, p.Settings, p.Lifecycle, p.TextCache, p.Clock, p.Rng);
+        var files = new FileTransferEngine(
+            sessions, p.Storage, p.Sources, p.Tasks, p.Trust, p.Notifier, p.Settings, p.Lifecycle, p.TextCache, p.Clock, p.Rng, profile, transferTimings,
+            dispatcherReportsClose: true);
+
+        // 先订阅 Session 事件，再开始监听：不会漏掉任何 Session
         var cts = new CancellationTokenSource();
         var ct = cts.Token;
         var dispatchSub = sessions.Events.Subscribe(e =>
         {
             if (e is SessionEvent.Opened opened)
             {
-                _ = Task.Run(() => PumpSessionAsync(opened.Session, ct), CancellationToken.None);
+                _ = Task.Run(() => PumpSessionAsync(opened.Session, files, ct), CancellationToken.None);
             }
         });
-
-        var text = new TextService(sessions, p.History, p.Trust, p.Clipboard, p.Notifier, p.Settings, p.Lifecycle, p.TextCache, p.Clock, p.Rng);
-        var files = new FileTransferEngine(
-            sessions, p.Storage, p.Sources, p.Tasks, p.Trust, p.Notifier, p.Settings, p.Lifecycle, p.TextCache, p.Clock, p.Rng, profile, transferTimings);
         var pairing = new PairingService(
             sessions, p.Trust, new PairingTokenRegistry(p.Rng), p.Clock, p.Rng, identity, p.Network, name,
             listenPort: () => ListenPort,
@@ -271,14 +274,27 @@ public sealed class EngineHost(
         return new EngineServices(identity, sessions, discovery, pairing, text, files, dispatchSub, cts);
     }
 
-    private async Task PumpSessionAsync(Session session, CancellationToken ct)
+    /// <summary>
+    /// 一个 Session 的消息泵：依次分发应用消息；通道完成（已收到的消息都已分发）之后才通知 FileTransferEngine 该 Session 已关闭，
+    /// 关闭不会越过它之前收到的消息（S3）。
+    /// </summary>
+    private async Task PumpSessionAsync(Session session, FileTransferEngine files, CancellationToken ct)
     {
         try
         {
             await foreach (var msg in session.Incoming.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                Dispatch(session, msg);
+                try
+                {
+                    Dispatch(session, msg);
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    // 一条消息的处理异常不结束该 Session 的分发
+                }
             }
+
+            files.OnSessionClosed(session);
         }
         catch (OperationCanceledException)
         {

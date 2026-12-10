@@ -491,6 +491,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
             },
             err => new StoreResult.Failed(err));
 
+    /// <summary>最新的 <paramref name="limit"/> 条记录（按 recorded_at、seq），以从早到晚的顺序返回（20.2）。</summary>
     public ListResult<HistoryRecord> List(int limit = 10_000) =>
         db.WithRead<ListResult<HistoryRecord>>(
             conn =>
@@ -520,7 +521,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                       k.state AS task_state, k.interrupt_reason AS interrupt_reason, k.interrupt_detail AS interrupt_detail
                     FROM transfer_file f
                     INNER JOIN transfer_task k ON f.transfer_id = k.transfer_id
-                    ORDER BY rec_at ASC, seq ASC
+                    ORDER BY rec_at DESC, seq DESC
                     LIMIT $lim;
                     """;
                 cmd.Parameters.AddWithValue("$lim", limit);
@@ -552,6 +553,8 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                     }
                 }
 
+                // 先按从新到旧取出最新的 limit 条，再翻转为从早到晚
+                items.Reverse();
                 return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(items));
             },
             err => new ListResult<HistoryRecord>.Failed(err));
@@ -615,6 +618,33 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 {
                     cmd.Transaction = tx;
                     cmd.CommandText = "DELETE FROM text_message; DELETE FROM transfer_file; DELETE FROM transfer_task;";
+                    cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+                return new StoreResult.Ok();
+            },
+            err => new StoreResult.Failed(err));
+
+    /// <summary>
+    /// 删除与 <paramref name="peer"/> 的全部文字、任务、文件行和待发送的取消通知（设备列表“删除会话”，D8）；
+    /// 不动 trusted_device（由 PairingService.unpair 删除），已接收到磁盘上的文件也保留。
+    /// </summary>
+    public StoreResult DeletePeerRecords(DeviceId peer) =>
+        db.WithWrite<StoreResult>(
+            conn =>
+            {
+                using var tx = conn.BeginTransaction();
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        DELETE FROM text_message WHERE peer_id = $peer;
+                        DELETE FROM transfer_file WHERE transfer_id IN (SELECT transfer_id FROM transfer_task WHERE peer_id = $peer);
+                        DELETE FROM transfer_task WHERE peer_id = $peer;
+                        DELETE FROM pending_cancel WHERE peer_id = $peer;
+                        """;
+                    cmd.Parameters.AddWithValue("$peer", peer.Value.ToArray());
                     cmd.ExecuteNonQuery();
                 }
 
@@ -715,6 +745,29 @@ public sealed class SqliteTaskStore(SqliteDatabase db) : ITaskStore
                     }
                 }
 
+                return [.. headers.Select(t => t with { Files = ReadFiles(conn, t.TransferId) })];
+            },
+            _ => []);
+
+    /// <summary>与 <paramref name="peer"/> 的最近 <paramref name="limit"/> 个任务（含已结束的），按记录时间升序；会话界面据此显示上次运行留下的文件任务。</summary>
+    public IReadOnlyList<TransferTask> RecentForPeer(DeviceId peer, int limit) =>
+        db.WithRead<IReadOnlyList<TransferTask>>(
+            conn =>
+            {
+                var headers = new List<TransferTask>();
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT transfer_id, peer_id, peer_name, direction, state, interrupt_reason, interrupt_detail, receive_dir, recorded_at, recorded_tz, updated_at FROM transfer_task WHERE peer_id = $peer ORDER BY recorded_at DESC LIMIT $lim;";
+                    cmd.Parameters.AddWithValue("$peer", peer.Value.ToArray());
+                    cmd.Parameters.AddWithValue("$lim", limit);
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        headers.Add(ReadTaskHeader(r));
+                    }
+                }
+
+                headers.Reverse();
                 return [.. headers.Select(t => t with { Files = ReadFiles(conn, t.TransferId) })];
             },
             _ => []);

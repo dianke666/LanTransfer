@@ -7,6 +7,33 @@ import LanTransferTesting
 
 /// 引擎层端到端集成测试：在内存管道上验证 QR 快速配对、加密无损文字传输与文件分片 SHA-256 校验落盘。
 final class EngineFlowTests: XCTestCase {
+    /// 轮询等待接收方提交指定文件（最多 timeoutMs）。
+    private func waitCommitted(_ storage: InMemoryReceiveStorage, _ name: String, timeoutMs: Int) async -> Data? {
+        var waited = 0
+        while waited < timeoutMs {
+            if let data = await storage.committedFile(name) {
+                return data
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 50
+        }
+        return await storage.committedFile(name)
+    }
+
+    /// 轮询等待引擎内存中的任务数达到 count 且全部完成（提交文件之后状态才写入）。
+    private func waitAllCompleted(_ host: EngineHost, count: Int, timeoutMs: Int) async -> Bool {
+        var waited = 0
+        while waited <= timeoutMs {
+            let tasks = await host.fileTransferEngine.allTasks()
+            if tasks.count == count && tasks.allSatisfy({ $0.state == .completed }) {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 50
+        }
+        return false
+    }
+
     func testQrPairTextAndFileTransferEndToEnd() async throws {
         let hub = InMemoryNetworkHub()
         let ipA = Ipv4(192, 168, 1, 10)
@@ -94,9 +121,44 @@ final class EngineFlowTests: XCTestCase {
             return XCTFail("Expected file transfer started, got \(sendFileRes)")
         }
 
-        try await Task.sleep(nanoseconds: 500_000_000)
-        let committed = await recvB.committedFile("photo.bin")
+        let committed = await waitCommitted(recvB, "photo.bin", timeoutMs: 5_000)
         XCTAssertEqual(committed, fileData)
+
+        // 4. 超过 4 MiB 未确认窗口的大文件：发送方按 FILE_ACK 推进，不会卡住，接收方逐块校验 offset 连续
+        var bigData = Data(count: 5 * 1024 * 1024 + 123)
+        bigData[0] = 0x01
+        bigData[bigData.count / 2] = 0x7F
+        bigData[bigData.count - 1] = 0x02
+        let bigRef = SourceRef("mem://big.bin")
+        await srcA.add(ref: bigRef, name: "big.bin", data: bigData, mime: "application/octet-stream")
+        let sendBigRes = await hostA.fileTransferEngine.sendFiles(peer: idB.deviceId, sources: [bigRef])
+        guard case .started = sendBigRes else {
+            return XCTFail("Expected big file transfer started, got \(sendBigRes)")
+        }
+        let bigCommitted = await waitCommitted(recvB, "big.bin", timeoutMs: 30_000)
+        XCTAssertEqual(bigCommitted?.count, bigData.count)
+        XCTAssertTrue(bigCommitted == bigData)
+
+        // 5. 会话界面读取 TaskStore 中已结束的任务（D6）
+        let bothDone = await waitAllCompleted(hostB, count: 2, timeoutMs: 5_000)
+        XCTAssertTrue(bothDone)
+        let storedOnB = await hostB.storedTasks(peer: idA.deviceId, limit: 500)
+        XCTAssertEqual(storedOnB.count, 2)
+        XCTAssertTrue(storedOnB.allSatisfy { $0.state == .completed })
+
+        // 6. B 删除与 A 的会话（D8）：信任、文字、任务全部移除，已保存的接收文件保留
+        let deleted = await hostB.deleteConversation(peer: idA.deviceId)
+        XCTAssertTrue(deleted)
+        let trustAfter = await trustB.get(idA.deviceId)
+        XCTAssertNil(trustAfter)
+        let textAfter = await storeB.findText(peer: idA.deviceId, id: msgId)
+        XCTAssertNil(textAfter)
+        let liveAfter = await hostB.fileTransferEngine.allTasks()
+        XCTAssertTrue(liveAfter.isEmpty)
+        let storedAfter = await hostB.storedTasks(peer: idA.deviceId, limit: 500)
+        XCTAssertTrue(storedAfter.isEmpty)
+        let kept = await recvB.committedFile("photo.bin")
+        XCTAssertEqual(kept, fileData)
 
         await hostA.stopNetworking(reason: .normal)
         await hostB.stopNetworking(reason: .normal)

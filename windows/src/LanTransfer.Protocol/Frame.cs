@@ -54,12 +54,25 @@ public abstract record DecodeError
     public sealed record MalformedPayload(int Type, string Detail) : DecodeError;
 }
 
-/// <summary>一次 <see cref="FrameDecoder.Feed"/> 的结果：按到达顺序的完整消息，以及（若出错）错误。</summary>
-public readonly record struct DecodeBatch(IReadOnlyList<ProtocolMessage> Messages, DecodeError? Error);
+/// <summary>
+/// 一次 <see cref="FrameDecoder.Feed"/> 的结果：按到达顺序的完整消息，以及（若出错）错误。
+/// <paramref name="Rejected"/> 是被 <see cref="FrameGate"/> 拒绝的那一帧的帧头（其载荷没有缓存）；拒绝之前的消息照常给出。
+/// </summary>
+public readonly record struct DecodeBatch(IReadOnlyList<ProtocolMessage> Messages, DecodeError? Error, FrameHeader? Rejected = null);
+
+/// <summary>一帧的帧头：消息类型与载荷长度。</summary>
+public readonly record struct FrameHeader(MessageType Type, long Length);
+
+/// <summary>
+/// 帧头检查（<see cref="FrameDecoder.Gate"/>）：收齐帧头、magic / type / length 检查通过之后，分配载荷缓冲之前调用。
+/// <paramref name="decoded"/> 是本次 Feed 中排在这一帧之前、尚未交给调用方的消息（只在调用期间有效）。返回 false 时拒绝这一帧，解码器随即停止。
+/// </summary>
+public delegate bool FrameGate(FrameHeader header, IReadOnlyList<ProtocolMessage> decoded);
 
 /// <summary>
 /// 流式 Frame 解码器（规范第 8 节，需求 22.3–22.6、22.10、22.13），与 Kotlin 侧 <c>FrameDecoder</c> 对应：
 /// 帧头到齐即检查；出错后不再接受输入；<see cref="BufferedBytes"/> ≤ 7 + maxPayload；<see cref="Close"/> 丢弃残留字节。
+/// 设置了 <see cref="Gate"/> 时，每一帧在缓存载荷之前先经它检查；被拒绝后与出错一样不再接受输入，<see cref="Rejected"/> 保留被拒绝的帧头。
 /// </summary>
 public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload = ProtocolConstants.MaxPayload)
 {
@@ -67,11 +80,18 @@ public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload
     private readonly byte[] _header = new byte[ProtocolConstants.FrameHeaderSize];
     private int _headerFill;
     private MessageType _type;
+    private uint _frameLength;
     private byte[]? _payload;
     private int _payloadFill;
 
     /// <summary>第一次出现的解码错误；未出错时为 null。</summary>
     public DecodeError? Error { get; private set; }
+
+    /// <summary>帧头检查；为 null 时不检查。可随时更换，对之后到达的帧头生效。</summary>
+    public FrameGate? Gate { get; set; }
+
+    /// <summary>被 <see cref="Gate"/> 拒绝的帧头；未拒绝时为 null。</summary>
+    public FrameHeader? Rejected { get; private set; }
 
     public bool IsClosed { get; private set; }
 
@@ -79,7 +99,7 @@ public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload
 
     public DecodeBatch Feed(ReadOnlySpan<byte> bytes)
     {
-        if (Error is not null || IsClosed)
+        if (Error is not null || Rejected is not null || IsClosed)
         {
             return new DecodeBatch([], null);
         }
@@ -108,6 +128,14 @@ public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload
                 {
                     return Fail(output, failure);
                 }
+
+                if (!Admitted(output))
+                {
+                    return new DecodeBatch(output, null, Rejected);
+                }
+
+                _payload = new byte[_frameLength];
+                _payloadFill = 0;
             }
 
             var p = _payload!;
@@ -172,9 +200,27 @@ public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload
         }
 
         _type = (MessageType)code;
-        _payload = new byte[len];
-        _payloadFill = 0;
+        _frameLength = len;
         return null;
+    }
+
+    /// <summary>已读完帧头、尚未分配载荷缓冲时调用 <see cref="Gate"/>；拒绝时记下帧头并丢弃本帧。</summary>
+    private bool Admitted(List<ProtocolMessage> output)
+    {
+        if (Gate is not { } gate)
+        {
+            return true;
+        }
+
+        var h = new FrameHeader(_type, _frameLength);
+        if (gate(h, output))
+        {
+            return true;
+        }
+
+        Rejected = h;
+        Reset();
+        return false;
     }
 
     private DecodeBatch Fail(List<ProtocolMessage> output, DecodeError e)
@@ -187,6 +233,7 @@ public sealed class FrameDecoder(ProtocolVersion? version = null, int maxPayload
     private void Reset()
     {
         _headerFill = 0;
+        _frameLength = 0;
         _payload = null;
         _payloadFill = 0;
     }

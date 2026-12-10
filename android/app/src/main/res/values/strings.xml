@@ -86,6 +86,7 @@
     <string name="btn_qr_pair" formatted="false">二维码配对</string>
     <string name="btn_manual_connect" formatted="false">手动连接</string>
     <string name="btn_unpair" formatted="false">解除配对</string>
+    <string name="btn_delete_conversation" formatted="false">删除会话</string>
     <string name="btn_repair_pair" formatted="false">重新配对</string>
     <string name="btn_open_file" formatted="false">打开文件</string>
     <string name="btn_reveal_in_folder" formatted="false">打开所在位置</string>
@@ -190,12 +191,15 @@
     <string name="toast_pair_busy" formatted="false">对方正忙</string>
     <string name="toast_pair_failed" formatted="false">配对失败，请重试</string>
     <string name="toast_delete_local_failed" formatted="false">本地文件删除失败，记录已保留。</string>
+    <string name="toast_conversation_deleted" formatted="false">会话已删除</string>
     <string name="toast_pending_cancel_failed" formatted="false">取消通知可能无法送达对方。</string>
     <string name="dialog_text_too_long" formatted="false">文字超过长度上限（1 MB），无法直接发送。可以改为以 .txt 文件发送。</string>
     <string name="dialog_unpaired_surrogate" formatted="false">文本包含无法编码的字符</string>
     <string name="dialog_unpaired_surrogate_desc" formatted="false">可以选择将无法编码的字符替换为占位符（）后继续发送，或取消发送。</string>
     <string name="dialog_unpair_title" formatted="false">确认解除配对</string>
     <string name="dialog_unpair_desc">解除与“%1$s”的配对后，将删除其信任信息与自动接收设置，并停止进行中的传输。</string>
+    <string name="dialog_delete_conversation_title" formatted="false">删除会话</string>
+    <string name="dialog_delete_conversation_desc">将解除与“%1$s”的配对，并删除与其的全部文字和文件记录，已接收的文件不受影响。之后需要重新配对才能再次传输。</string>
     <string name="dialog_delete_file_title" formatted="false">删除文件记录</string>
     <string name="dialog_delete_file_desc" formatted="false">是否同时删除本机保存的文件？</string>
     <string name="dialog_delete_interrupted" formatted="false">删除此记录将取消整个传输任务，任务中未完成的文件不再继续传输。</string>
@@ -212,6 +216,11 @@
     <string name="btn_guide_battery" formatted="false">设置省电</string>
     <string name="btn_guide_autostart" formatted="false">允许自启</string>
     <string name="btn_guide_done" formatted="false">知道了</string>
+    <string name="notify_bg_blocked_title" formatted="false">后台传输可能被系统暂停</string>
+    <string name="notify_bg_blocked_body" formatted="false">系统未允许本应用在后台保持连接，点击返回应用继续</string>
+    <string name="toast_settings_save_failed" formatted="false">设置保存失败，请重试。</string>
+    <string name="error_temp_incomplete" formatted="false">已接收的部分不完整，无法从中断处继续</string>
+    <string name="toast_send_unexpected_error" formatted="false">发生意外错误，请重试。</string>
     <string name="settings_background_run" formatted="false">后台运行设置</string>
     <string name="notify_channel_progress" formatted="false">传输进度</string>
     <string name="notify_channel_content" formatted="false">收到内容</string>

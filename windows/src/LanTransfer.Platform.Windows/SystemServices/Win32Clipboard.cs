@@ -184,11 +184,22 @@ public sealed class Win32Clipboard : IClipboard
         }
 
         var h = GetClipboardData(CfUnicodeText);
-        if (h == IntPtr.Zero)
+        return h == IntPtr.Zero ? null : ReadUnicodeFromGlobal(h);
+    }
+
+    /// <summary>
+    /// 读取全局内存块中的 UTF-16 文本：最多读取 GlobalSize / 2 个代码单元，并在其中第一个 NUL 处截止。
+    /// 其他程序写入的 CF_UNICODETEXT 不一定以 NUL 结尾，不能无界地读到 NUL 为止。
+    /// </summary>
+    internal static string? ReadUnicodeFromGlobal(IntPtr h)
+    {
+        var size = (ulong)GlobalSize(h);
+        if (size == 0)
         {
             return null;
         }
 
+        var maxChars = (int)Math.Min(size / 2, int.MaxValue);
         var ptr = GlobalLock(h);
         if (ptr == IntPtr.Zero)
         {
@@ -197,7 +208,9 @@ public sealed class Win32Clipboard : IClipboard
 
         try
         {
-            return Marshal.PtrToStringUni(ptr);
+            var text = maxChars == 0 ? string.Empty : Marshal.PtrToStringUni(ptr, maxChars);
+            var nul = text.IndexOf('\0');
+            return nul >= 0 ? text[..nul] : text;
         }
         finally
         {

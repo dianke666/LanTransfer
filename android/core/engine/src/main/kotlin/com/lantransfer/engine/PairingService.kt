@@ -242,11 +242,13 @@ class PairingService(
     /**
      * 解除配对（9.3、10.8）：删除信任（含“自动接收文件”设置），对进行中的任务按本机取消处理，再发送 SESSION_CLOSE(UNPAIRED)。
      * Session 关闭最多等待 closeGraceMs，整个过程在 2 s 内完成。
+     * 返回删除信任的结果（R3）：删除失败时同样取消任务并关闭 Session，由调用方提示存储失败。
      */
-    suspend fun unpair(peer: DeviceId) {
-        trust.delete(peer)
+    suspend fun unpair(peer: DeviceId): StoreResult {
+        val r = trust.delete(peer)
         cancelTransfers(peer)
         sessions.close(peer, SessionCloseReason.UNPAIRED)
+        return r
     }
 
     // ---- actor ----
@@ -383,6 +385,8 @@ class PairingService(
         if (now is PairingSession.Saving && (now.role == PairingRole.INITIATOR || now.role == PairingRole.QR_SCANNER)) {
             conns[now.conn]?.reader?.cancel()
         }
+        // 进入 AwaitingComplete：在发出 PAIR_DECISION(ACCEPTED) / QR_PAIR_RESULT(OK) 之前告诉连接可以接受 PAIR_COMPLETE（D3）
+        if (now is PairingSession.AwaitingComplete) conns[now.conn]?.pending?.expectComplete()
         uiFlow.value = uiOf(pairing.session)
         for (f in s.effects) execute(f)
     }

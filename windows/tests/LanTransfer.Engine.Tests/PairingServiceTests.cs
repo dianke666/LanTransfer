@@ -1,4 +1,5 @@
 using LanTransfer.Domain;
+using LanTransfer.Engine.Ports;
 using LanTransfer.Protocol;
 using LanTransfer.Testing;
 using Xunit;
@@ -266,6 +267,23 @@ public sealed class PairingServiceTests
     }
 
     [Fact]
+    public async Task D3_pair_complete_while_receiver_awaits_user_closes_without_trust_or_session()
+    {
+        var w = new World();
+
+        // 直接用 SessionManager 作为发起方，跳过 PAIR_NONCE / PAIR_REVEAL 与对方的“接受”，提前发出 PAIR_COMPLETE
+        var mine = Assert.IsType<OpenResult.Pairing>(await Kit.Within(w.A.D.Manager.OpenAsync(w.BAddress))).Connection;
+        mine.Send(new PairRequest(Bytes.Of(Enumerable.Repeat((byte)4, 32).ToArray())));
+        await Kit.Within(w.B.Service.State.FirstAsync(s => s is PairingUiState.Request, Kit.Ct));
+        mine.Send(PairComplete.Instance);
+        Assert.Equal(new CloseReason.PeerClosed(null), await Kit.Within(mine.Closed));
+        await Kit.WaitUntilAsync(() => w.B.Finished.Contains(PairingResult.Disconnected), "receiver disconnected");
+        Assert.IsType<PairingUiState.Idle>(w.B.Service.State.Value);
+        Assert.Null(w.B.D.Trust.Get(w.A.D.Id));
+        Assert.Empty(w.B.D.Manager.Sessions.Value);
+    }
+
+    [Fact]
     public async Task Connection_loss_while_request_is_shown_dismisses_ui()
     {
         var w = new World();
@@ -374,9 +392,25 @@ public sealed class PairingServiceTests
         await Kit.WaitUntilAsync(() => w.B.D.Manager.GetSession(w.A.D.Id) is not null, "receiver session");
         var sb = w.B.D.Manager.GetSession(w.A.D.Id)!;
         var start = w.Clock.MonotonicMs();
-        await w.A.Service.UnpairAsync(w.B.D.Id).WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
+        Assert.IsType<StoreResult.Ok>(await w.A.Service.UnpairAsync(w.B.D.Id).WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct));
         Assert.True(w.Clock.MonotonicMs() - start < 2_000);
         Assert.Null(w.A.D.Trust.Get(w.B.D.Id));
+        Assert.Equal(new[] { w.B.D.Id }, w.A.Cancelled);
+        Assert.Equal(new CloseReason.PeerClosed(SessionCloseReason.Unpaired), await Kit.Within(sb.Closed));
+    }
+
+    [Fact]
+    public async Task R3_unpair_returns_failed_when_trust_delete_fails_and_still_cancels_and_closes()
+    {
+        var w = new World();
+        var outcome = w.A.Service.PairAsync(w.BAddress);
+        w.B.Service.Respond((await w.B.AwaitRequestAsync()).Id, accept: true);
+        Assert.Equal(Done(PairingResult.Success), await Kit.Within(outcome));
+        await Kit.WaitUntilAsync(() => w.B.D.Manager.GetSession(w.A.D.Id) is not null, "receiver session");
+        var sb = w.B.D.Manager.GetSession(w.A.D.Id)!;
+        w.A.D.Trust.FailWrites = op => op == "delete";
+        Assert.IsType<StoreResult.Failed>(await w.A.Service.UnpairAsync(w.B.D.Id).WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct));
+        Assert.NotNull(w.A.D.Trust.Get(w.B.D.Id));
         Assert.Equal(new[] { w.B.D.Id }, w.A.Cancelled);
         Assert.Equal(new CloseReason.PeerClosed(SessionCloseReason.Unpaired), await Kit.Within(sb.Closed));
     }

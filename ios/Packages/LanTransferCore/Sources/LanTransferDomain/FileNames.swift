@@ -2,11 +2,13 @@ import Foundation
 
 private enum NameText {
     static let maxLength = 255
+    /// Windows 保留设备名：CON、PRN、AUX、NUL、CONIN$、CONOUT$，以及 COM / LPT 后接 0–9 或上标数字 ¹²³（U+00B9、U+00B2、U+00B3）（D1）。
     static let reserved: Set<String> = {
-        var set: Set<String> = ["CON", "PRN", "AUX", "NUL"]
-        for i in 1...9 {
-            set.insert("COM\(i)")
-            set.insert("LPT\(i)")
+        var set: Set<String> = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        let suffixes = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{00B9}", "\u{00B2}", "\u{00B3}"]
+        for d in suffixes {
+            set.insert("COM" + d)
+            set.insert("LPT" + d)
         }
         return set
     }()
@@ -38,21 +40,26 @@ private enum NameText {
         return String(String.UnicodeScalarView(scalars))
     }
 
+    /// 第一个 "." 之前的部分去除末尾空格后，不区分大小写地等于 Windows 保留名（按码点处理，与 Android/Windows 一致）。
     static func isReserved(_ s: String) -> Bool {
-        let headSub: Substring
-        if let dot = s.firstIndex(of: ".") {
-            headSub = s[..<dot]
-        } else {
-            headSub = s[...]
+        let scalars = Array(s.unicodeScalars)
+        var headEnd = scalars.firstIndex(of: ".") ?? scalars.count
+        while headEnd > 0 && scalars[headEnd - 1] == " " {
+            headEnd -= 1
         }
-        var head = String(headSub)
-        while head.last == " " {
-            head.removeLast()
+        // 保留名只含 ASCII 与上标数字 ¹²³；只做 ASCII 大小写折叠，保证各端结果一致
+        var folded = String.UnicodeScalarView()
+        for sc in scalars[0..<headEnd] {
+            let v = sc.value
+            if v >= 0x61 && v <= 0x7A {
+                folded.append(Unicode.Scalar(UInt8(v - 0x20)))
+            } else if v < 0x80 || v == 0xB9 || v == 0xB2 || v == 0xB3 {
+                folded.append(sc)
+            } else {
+                return false
+            }
         }
-        guard head.unicodeScalars.allSatisfy({ $0.value < 0x80 }) else {
-            return false
-        }
-        return reserved.contains(head.uppercased())
+        return reserved.contains(String(folded))
     }
 }
 

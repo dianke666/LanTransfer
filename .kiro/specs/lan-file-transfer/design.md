@@ -577,7 +577,7 @@ FrameDecoder 收齐 7 字节帧头后立即做以下检查，任何一项不通�
 FileEntry := Struct{ 1 name String（不含路径）; 2 size u64（≤ 1 TiB）; 3 mime String（≤ 255 字节，ASCII）; 4 mtime i64（可选，未知时不输出）}
 ```
 
-接收方先做语义校验：文件数在 1–1000 之间、单个文件大小 ≤ 1 TiB。校验失败时回复 `INVALID_OFFER`，Session 保持不断开。
+文件数超过 1000 的 FILE_OFFER（以及元素超过 1000 个的 RESUME_STATE、RESUME_PLAN）在解码时即为 `MalformedPayload`，按解码错误关闭连接（D2，协议规范 2.3）。解码成功后接收方再做语义校验：文件数至少为 1、单个文件大小 ≤ 1 TiB。校验失败时回复 `INVALID_OFFER`，Session 保持不断开。
 
 #### C1.10 配对验证码派生（需求 7.2、10.3）
 
@@ -919,7 +919,7 @@ class FileTransferEngine(sessions: SessionManager, storage: ReceiveStorage, sour
 - **FileSender**：每个任务一个协程。按 64 KiB 读源文件，放入容量为 2 的 `ChunkSource`，由写循环拉取；保证未确认数据 ≤ 4 MiB；增量计算 SHA‑256；每个文件发完 FILE_END 后，等到 FILE_RESULT 再开始下一个文件（14.6）。读取失败时发送 FILE_READ_FAILED 并继续下一个文件（14.7）。每个任务的内存约为 2 × 64 KiB 加上哈希状态。
 - **FileReceiver**：接受时把当前 Receive_Directory 固定到该任务上（16.3），写第一个字节之前创建目录（16.14），创建失败时回复 `CANNOT_SAVE`（16.15）。读循环把 FILE_CHUNK 放进该任务的写盘通道，通道容量就是 4 MiB 窗口；超出窗口视为协议错误。所以读循环从不阻塞，每个任务的缓冲不超过 4 MiB（25.3、25.5）。写盘协程负责写入、增量哈希和回复 FILE_ACK。收到 FILE_END 后依次执行：`flushSync` → 校验长度和哈希 → `FileNameSanitizer`（时间取该文件开始接收的时刻）→ `ReceiveStorage.commit` → 回复 COMPLETED。校验失败时删除临时文件并回复 CHECKSUM_FAILED（17.2）；写入失败时回复 WRITE_FAILED，任务标为“已中断”（17.6）。
 - **Offer 计时**：接收方 60 s，发送方保底 65 s（15.4）。等待响应期间 Session 断开时，任务结束为“连接已断开”（15.8）。
-- **ResumeCoordinator**：按 C1.13 交换 RESUME_STATE 和 RESUME_PLAN（由 `ResumePlanner` 生成）。继续之前，两端各自从磁盘重新计算 `[0, start)` 的哈希，界面显示“正在校验已传输部分”。整个过程受 10 s 连接预算约束（17.10）。
+- **ResumeCoordinator**：按 C1.13 交换 RESUME_STATE 和 RESUME_PLAN（由 `ResumePlanner` 生成）。继续之前，两端各自从磁盘重新计算 `[0, start)` 的哈希，界面显示“正在校验已传输部分”。10 s 连接预算（17.10）只约束重新建立 Session；Session 建立之后，等待对方下一条续传消息（RESUME_STATE / RESUME_PLAN）的时限为 30 s，发送方等待 RESUME_STATE 时按接收方待重算的字节数（按 16 MiB/s 估算）延长；本机重算哈希期间不计时，续传被中止时取消重算。接收方在上一次写盘协程结束（其迟到的提交结果已记录）之后才读取文件列表；临时文件长度与写盘协程结束时一致时直接复用当时的哈希状态，不再从头重算。超时后任务回到 INTERRUPTED 并保留临时文件。
 - **TempFileJanitor**：启动时运行一次，之后每小时一次，用 `TempFileSelector` 选出要删除的临时文件（17.7）；同时清理已结束任务留下的“以 .txt 文件发送”缓存文件。
 - **PendingCancelDelivery**：与某对端的 Session 进入 Active 后 2 s 内，发出 `pending_cancel` 表中属于该对端的取消通知，发出后删除对应行（18.9）。
 - **放弃任务（abandonAll / abandon）**：按任务当时的状态路由：
@@ -1649,7 +1649,7 @@ stateDiagram-v2
   RUNNING --> INTERRUPTED: 断开、写入失败、退出
   INTERRUPTED --> RESUMING: 用户点击继续
   RESUMING --> RUNNING: RESUME_PLAN 交换完成
-  RESUMING --> INTERRUPTED: 10 s 内未建立 Session（17.10）
+  RESUMING --> INTERRUPTED: 10 s 内未建立 Session（17.10），或对方未回应续传消息
   RUNNING --> CANCELLED: 本机取消
   INTERRUPTED --> CANCELLED: 本机取消（18.9）
   RUNNING --> PEER_CANCELLED: 收到 TRANSFER_CANCEL
@@ -2127,7 +2127,8 @@ stateDiagram-v2
 | 情形 | 接收方处理 | 发送方结果 | 需求 |
 |---|---|---|---|
 | TEXT 正文不是合法 UTF‑8 | 只回复 TEXT_CORRUPT，没有其他副作用 | FAILED，显示“重试” | 12.7, 12.12 |
-| FILE_OFFER 语义无效（文件数不在 1–1000、单个文件超过 1 TiB） | 回复 `INVALID_OFFER`，不创建任务 | OFFER_INVALID | C1.9 |
+| FILE_OFFER 语义无效（文件数为 0、单个文件超过 1 TiB） | 回复 `INVALID_OFFER`，不创建任务 | OFFER_INVALID | C1.9 |
+| FILE_OFFER、RESUME_STATE、RESUME_PLAN 的列表超过 1000 个元素 | `MalformedPayload`，按解码错误关闭连接 | — | C1.8、D2 |
 | 针对未知 transfer_id 的 FILE_*、RESUME_REQUEST | 回复 `TRANSFER_CANCEL(UNKNOWN_TRANSFER)` | PEER_CANCELLED | C1.13 |
 | 针对未知 transfer_id 的 TRANSFER_CANCEL | 忽略，不回复，避免取消消息来回循环 | — | C1.13 |
 | 针对未知 ID 的 TEXT_ACK、TEXT_CORRUPT、FILE_ACK、FILE_RESULT | 忽略，不重新创建记录（对应记录可能已被删除或清空，对应任务可能已被放弃，M2、C4.5） | — | 20.4, 20.5, 20.10 |

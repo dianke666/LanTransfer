@@ -33,7 +33,8 @@ public struct HistoryTabView: View {
 
     private var filteredRecords: [HistoryRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return controller.snapshot.history.filter { record in
+        // HistoryStore.list 按时间升序返回，列表按最新在上显示
+        return controller.snapshot.history.reversed().filter { record in
             switch (filter, record) {
             case (.text, .file), (.file, .text):
                 return false

@@ -87,8 +87,15 @@ public final class IosTransport: Transport, @unchecked Sendable {
                 } else {
                     continue
                 }
-                if let started = await NwTcpListener.start(listenerBox: UncheckedBox(listener), queue: queue) {
+                switch await NwTcpListener.start(listenerBox: UncheckedBox(listener), queue: queue) {
+                case .ready(let started):
                     return started
+                case .timedOut:
+                    // 监听器一直停在 waiting：网络尚未就绪，不是端口被占用，换端口也一样；不再尝试后面的候选端口，
+                    // 由 EngineHost 按退避重试（IA-R5：否则 12 个候选端口最多要等 60 s）
+                    return nil
+                case .failed:
+                    continue
                 }
             } catch {
                 continue
@@ -193,67 +200,116 @@ private final class NwTcpConn: TcpConn, @unchecked Sendable {
     }
 
     func close() async {
-        self.connection.cancel()
+        cancelNow()
+    }
+
+    /// 同步取消连接（也用于丢弃尚未交给引擎的入站连接）。
+    func cancelNow() {
+        connection.cancel()
     }
 }
 
 /// NWListener 封装为引擎 `TcpListener` 端口（使用 `NSLock` 避免非 `Sendable` `NWListener` 跨越 actor 隔离域）。
+/// 监听器就绪后失败或被系统取消（例如应用挂起期间套接字被回收）时视为监听结束：`accept()` 返回 nil，尚未取走的入站连接一并取消。
 private final class NwTcpListener: TcpListener, @unchecked Sendable {
-    let port: Int
+    private static let readyTimeoutSeconds: Double = 5
+
     private let lock = NSLock()
     private let listener: NWListener
     private let queue: DispatchQueue
-    private var incoming: [any TcpConn] = []
+    private var boundPort: Int = 0
+    private var incoming: [NwTcpConn] = []
     private var waiter: CheckedContinuation<(any TcpConn)?, Never>?
     private var closed = false
 
-    private init(listener: NWListener, port: Int, queue: DispatchQueue) {
+    var port: Int {
+        lock.withLock { boundPort }
+    }
+
+    private init(listener: NWListener, queue: DispatchQueue) {
         self.listener = listener
-        self.port = port
         self.queue = queue
     }
 
-    static func start(listenerBox: UncheckedBox<NWListener>, queue: DispatchQueue) async -> NwTcpListener? {
+    /// start 的结果：timedOut 表示在 readyTimeoutSeconds 内一直没有进入 ready（通常是网络尚未就绪）。
+    enum StartOutcome {
+        case ready(NwTcpListener)
+        case failed
+        case timedOut
+    }
+
+    /// 等待监听器就绪的结果（在网络回调队列与等待方之间传递）。
+    private enum ReadyState: Sendable {
+        case ready(Int?)
+        case failed
+        case timedOut
+    }
+
+    static func start(listenerBox: UncheckedBox<NWListener>, queue: DispatchQueue) async -> StartOutcome {
+        let wrapper = NwTcpListener(listener: listenerBox.value, queue: queue)
+        // NWListener 要求在 start 之前设置 newConnectionHandler
+        wrapper.attachAcceptHandler()
         let stateBox = ConnectStateBox()
-        let boundPort: Int? = await withCheckedContinuation { continuation in
-            listenerBox.value.stateUpdateHandler = { state in
+        let readyTimeout = Self.readyTimeoutSeconds
+        let readyState: ReadyState = await withCheckedContinuation { continuation in
+            listenerBox.value.stateUpdateHandler = { [weak wrapper] state in
                 switch state {
                 case .ready:
                     if stateBox.finish() {
-                        continuation.resume(returning: listenerBox.value.port.map { Int($0.rawValue) })
+                        let bound = listenerBox.value.port.map { Int($0.rawValue) }
+                        wrapper?.setBoundPort(bound ?? 0)
+                        continuation.resume(returning: .ready(bound))
                     }
                 case .failed, .cancelled:
                     if stateBox.finish() {
                         listenerBox.value.cancel()
-                        continuation.resume(returning: nil)
+                        continuation.resume(returning: .failed)
+                    } else {
+                        wrapper?.handleListenerEnded()
                     }
                 default:
                     break
                 }
             }
+            // 无可用网络时监听器可能一直停在 waiting，超时按启动失败处理
+            queue.asyncAfter(deadline: .now() + readyTimeout) {
+                if stateBox.finish() {
+                    listenerBox.value.cancel()
+                    continuation.resume(returning: .timedOut)
+                }
+            }
             listenerBox.value.start(queue: queue)
         }
-        guard let port = boundPort, port > 0 else { return nil }
-        let wrapper = NwTcpListener(listener: listenerBox.value, port: port, queue: queue)
-        wrapper.attachAcceptHandler()
-        return wrapper
+        switch readyState {
+        case .ready(let port?) where port > 0:
+            return .ready(wrapper)
+        case .timedOut:
+            wrapper.handleListenerEnded()
+            return .timedOut
+        default:
+            wrapper.handleListenerEnded()
+            return .failed
+        }
+    }
+
+    private func setBoundPort(_ value: Int) {
+        lock.withLock { boundPort = value }
     }
 
     private func attachAcceptHandler() {
         let q = self.queue
-        let listenPort = self.port
         listener.newConnectionHandler = { [weak self] nwConn in
             guard let wrapper = self else {
                 nwConn.cancel()
                 return
             }
             nwConn.start(queue: q)
-            let tcp = NwTcpConn(inboundConnection: nwConn, listenPort: listenPort)
+            let tcp = NwTcpConn(inboundConnection: nwConn, listenPort: wrapper.port)
             wrapper.enqueue(tcp)
         }
     }
 
-    private func enqueue(_ conn: any TcpConn) {
+    private func enqueue(_ conn: NwTcpConn) {
         enum Action {
             case resume(CheckedContinuation<(any TcpConn)?, Never>)
             case buffered
@@ -274,14 +330,14 @@ private final class NwTcpListener: TcpListener, @unchecked Sendable {
         case .buffered:
             break
         case .reject:
-            Task { await conn.close() }
+            conn.cancelNow()
         }
     }
 
     func accept() async -> (any TcpConn)? {
         await withCheckedContinuation { cont in
             enum Immediate {
-                case conn(any TcpConn)
+                case conn(NwTcpConn)
                 case eof
                 case wait
             }
@@ -304,14 +360,24 @@ private final class NwTcpListener: TcpListener, @unchecked Sendable {
     }
 
     func close() async {
-        let pending: CheckedContinuation<(any TcpConn)?, Never>? = lock.withLock {
+        handleListenerEnded()
+    }
+
+    /// 监听结束（主动关闭、就绪后失败或被取消、启动失败）：唤醒等待中的 accept 并取消尚未取走的入站连接；可重复调用。
+    private func handleListenerEnded() {
+        let pending: (waiter: CheckedContinuation<(any TcpConn)?, Never>?, conns: [NwTcpConn]) = lock.withLock {
             closed = true
             let w = waiter
             waiter = nil
-            return w
+            let conns = incoming
+            incoming.removeAll()
+            return (waiter: w, conns: conns)
         }
         listener.cancel()
-        pending?.resume(returning: nil)
+        for conn in pending.conns {
+            conn.cancelNow()
+        }
+        pending.waiter?.resume(returning: nil)
     }
 }
 
@@ -370,12 +436,43 @@ private final class BsdUdpEndpoint: UdpEndpoint, @unchecked Sendable {
             Darwin.close(sock)
             return .failed(reason: "Multicast membership unavailable")
         }
+        // 未获组播权限（默认签名配置）或本地网络被拒时加入组播仍可能成功，但发往组播 / 广播地址的 sendto 全部失败：
+        // 先探测一次，全部失败则如实报告发现不可用，而不是显示“运行中”却收发不到任何公告
+        if !interfaces.isEmpty && !probeSendable(sock: sock, multicastGroup: multicastGroup, interfaces: interfaces) {
+            Darwin.close(sock)
+            return .failed(reason: "Multicast and broadcast send unavailable")
+        }
 
         // 设置接收超时 1s 以便 close 时迅速退出
         var tv = timeval(tv_sec: 1, tv_usec: 0)
         _ = setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         return .ok(BsdUdpEndpoint(fd: sock))
+    }
+
+    /// 经各接口向组播组与定向广播地址的 discard 端口（9）各发 1 字节探测包，任一发送成功即视为可用（不会进入其他设备的发现端口）。
+    private static func probeSendable(sock: Int32, multicastGroup: Ipv4, interfaces: [LocalInterface]) -> Bool {
+        let probe: [UInt8] = [0]
+        for iface in interfaces {
+            var ifAddr = in_addr(s_addr: iface.address.rawValue.bigEndian)
+            _ = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &ifAddr, socklen_t(MemoryLayout<in_addr>.size))
+            for dst in [multicastGroup, iface.broadcast] {
+                var dstAddr = sockaddr_in()
+                dstAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                dstAddr.sin_family = sa_family_t(AF_INET)
+                dstAddr.sin_port = UInt16(9).bigEndian
+                dstAddr.sin_addr = in_addr(s_addr: dst.rawValue.bigEndian)
+                let sent = withUnsafePointer(to: &dstAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.sendto(sock, probe, probe.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if sent == probe.count {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func receive() async -> Datagram? {

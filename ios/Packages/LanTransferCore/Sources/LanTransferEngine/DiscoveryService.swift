@@ -6,6 +6,8 @@ import LanTransferProtocol
 public actor DiscoveryService {
     public static let announceIntervalMs: Int64 = 2_000
     public static let tickIntervalMs: Int64 = 1_000
+    /// 连续这么多轮公告在所有接口上都发送失败时，状态改为不可用（发送恢复后回到运行中）。
+    public static let sendFailureRounds = 3
 
     private let transport: any Transport
     private let networkMonitor: any NetworkMonitor
@@ -21,6 +23,7 @@ public actor DiscoveryService {
     private var receiveTask: Task<Void, Never>?
     private var announceTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
+    private var sendFailureStreak = 0
     private var onChange: (@Sendable ([DeviceEntry], DiscoveryStatus) async -> Void)?
 
     public init(
@@ -105,6 +108,7 @@ public actor DiscoveryService {
         case .ok(let endpoint):
             self.udp = endpoint
             self.status = .running
+            self.sendFailureStreak = 0
             await notify()
 
             receiveTask = Task { [weak self] in
@@ -167,9 +171,28 @@ public actor DiscoveryService {
         let payload = AnnouncementCodec.encode(announcement)
         let multicastIp = Ipv4(parsing: ProtocolConstants.multicastGroup)!
         let interfaces = await networkMonitor.currentInterfaces()
+        var anySent = false
         for iface in interfaces {
-            _ = await udp.send(via: iface, dst: multicastIp, port: ProtocolConstants.discoveryPort, data: payload)
-            _ = await udp.send(via: iface, dst: iface.broadcast, port: ProtocolConstants.discoveryPort, data: payload)
+            let multicastOk = await udp.send(via: iface, dst: multicastIp, port: ProtocolConstants.discoveryPort, data: payload)
+            let broadcastOk = await udp.send(via: iface, dst: iface.broadcast, port: ProtocolConstants.discoveryPort, data: payload)
+            if multicastOk || broadcastOk {
+                anySent = true
+            }
+        }
+        guard !interfaces.isEmpty else { return }
+        // 按发送结果如实报告状态：持续发不出去时不再显示“运行中”
+        if anySent {
+            sendFailureStreak = 0
+            if case .unavailable = status {
+                status = .running
+                await notify()
+            }
+        } else {
+            sendFailureStreak += 1
+            if sendFailureStreak >= Self.sendFailureRounds, status == .running {
+                status = .unavailable(reason: "announcement send failed")
+                await notify()
+            }
         }
     }
 

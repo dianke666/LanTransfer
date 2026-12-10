@@ -100,7 +100,93 @@ final class DomainVectorAndReducerTests: XCTestCase {
         XCTAssertEqual(s3.state.outgoing[key]?.status, .sending)
 
         let s4 = TextReducer.reduce(s3.state, .ackReceived(key: key))
-        XCTAssertEqual(s4.state.outgoing[key]?.status, .delivered)
+        // 已送达是终态：写入状态后从内存移除，不再保留正文
+        XCTAssertNil(s4.state.outgoing[key])
+        XCTAssertEqual(s4.effects, [.saveStatus(key: key, status: .delivered)])
+
+        // 迟到的 ACK / CORRUPT 找不到条目，按无操作处理
+        let s5 = TextReducer.reduce(s4.state, .ackReceived(key: key))
+        XCTAssertTrue(s5.effects.isEmpty)
+        let s6 = TextReducer.reduce(s4.state, .corruptReceived(key: key))
+        XCTAssertTrue(s6.effects.isEmpty)
+        XCTAssertNil(s6.state.outgoing[key])
+    }
+
+    func testTextReducerRestoreKeepsOnlyUndeliveredSends() {
+        let peer = DeviceId(bytes: Data(repeating: 1, count: 16))!
+        func record(_ idByte: UInt8, _ direction: Direction, _ status: TextStatus) -> TextRecord {
+            TextRecord(
+                seq: Int64(idByte),
+                peer: peer,
+                peerName: "Win",
+                messageId: MessageId(bytes: Data(repeating: idByte, count: 16))!,
+                direction: direction,
+                textUtf8: Data("x".utf8),
+                sentAtUtcMs: 1000,
+                recordedAt: RecordTime(utcMs: 1000, offsetMin: 0),
+                status: status
+            )
+        }
+        let delivered = record(1, .send, .delivered)
+        let sending = record(2, .send, .sending)
+        let failed = record(3, .send, .failed)
+        let received = record(4, .receive, .received)
+        let step = TextReducer.reduce(TextState(), .restored(records: [delivered, sending, failed, received]))
+        XCTAssertNil(step.state.outgoing[TextKey(peer: peer, messageId: delivered.messageId)])
+        XCTAssertNil(step.state.outgoing[TextKey(peer: peer, messageId: received.messageId)])
+        XCTAssertEqual(step.state.outgoing[TextKey(peer: peer, messageId: sending.messageId)]?.status, .failed)
+        XCTAssertEqual(step.state.outgoing[TextKey(peer: peer, messageId: failed.messageId)]?.status, .failed)
+        XCTAssertEqual(step.state.outgoing.count, 2)
+        XCTAssertEqual(step.effects, [.saveStatus(key: TextKey(peer: peer, messageId: sending.messageId), status: .failed)])
+    }
+
+    func testWindowsReservedDeviceNamesIncludeExtendedSet() {
+        let now = LocalDateTime(year: 2025, month: 1, day: 1, hour: 9, minute: 30, second: 5)
+        let reserved = ["COM0", "lpt0.log", "COM\u{00B9}.txt", "com\u{00B2}.log", "LPT\u{00B3}", "Lpt\u{00B9} .txt", "CONIN$", "conout$.txt", "Com0.txt"]
+        for name in reserved {
+            XCTAssertEqual(FileNameSanitizer.sanitize(name, profile: .windows, now: now), "_" + name, "Windows should prefix \(name)")
+            XCTAssertEqual(FileNameSanitizer.sanitize(name, profile: .android, now: now), name)
+            XCTAssertEqual(FileNameSanitizer.sanitize(name, profile: .ios, now: now), name)
+        }
+        XCTAssertEqual(FileNameSanitizer.sanitize("CONIN$.", profile: .windows, now: now), "_CONIN$")
+        let notReserved = ["COM10.txt", "LPT\u{2074}.txt", "CONIN.txt", "CONOUT$1", "COMX"]
+        for name in notReserved {
+            XCTAssertEqual(FileNameSanitizer.sanitize(name, profile: .windows, now: now), name, "\(name) is not reserved")
+        }
+    }
+
+    func testSettledProgressMatchesTerminalAccounting() {
+        let tid = TransferId(bytes: Data(repeating: 0x21, count: 16))!
+        let peer = DeviceId(bytes: Data(repeating: 0x22, count: 16))!
+        let interrupted = TransferTask(
+            transferId: tid,
+            peer: peer,
+            peerName: "Win",
+            direction: .receive,
+            state: .interrupted,
+            recordedAt: RecordTime(utcMs: 1000, offsetMin: 0),
+            updatedAtUtcMs: 1000,
+            files: [
+                TransferFile(transferId: tid, index: 0, seq: 1, originalName: "a", size: 100, mime: "application/octet-stream", state: .checksumFailed, persisted: 10),
+                TransferFile(transferId: tid, index: 1, seq: 2, originalName: "b", size: 100, mime: "application/octet-stream", state: .transferring, persisted: 30),
+            ]
+        )
+        let p = TransferProgress.settled(interrupted)
+        XCTAssertEqual(p, TransferProgress(percent: 65, transferred: 130, total: 200, bytesPerSec: 0, etaSec: nil))
+
+        let empty = TransferTask(
+            transferId: tid,
+            peer: peer,
+            peerName: "Win",
+            direction: .send,
+            state: .completed,
+            recordedAt: RecordTime(utcMs: 1000, offsetMin: 0),
+            updatedAtUtcMs: 1000,
+            files: [
+                TransferFile(transferId: tid, index: 0, seq: 1, originalName: "e", size: 0, mime: "application/octet-stream", state: .completed)
+            ]
+        )
+        XCTAssertEqual(TransferProgress.settled(empty).percent, 100)
     }
 
     func testPairingReducerSasFlowEndToEnd() {

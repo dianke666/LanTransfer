@@ -102,6 +102,7 @@ public enum UiText: Sendable {
     public static var btnQrPair: String { lookup("btn_qr_pair") }
     public static var btnManualConnect: String { lookup("btn_manual_connect") }
     public static var btnUnpair: String { lookup("btn_unpair") }
+    public static var btnDeleteConversation: String { lookup("btn_delete_conversation") }
     public static var btnRepairPair: String { lookup("btn_repair_pair") }
     public static var btnOpenFile: String { lookup("btn_open_file") }
     public static var btnRevealInFolder: String { lookup("btn_reveal_in_folder") }
@@ -116,6 +117,9 @@ public enum UiText: Sendable {
     public static var btnOpenNotificationSettings: String { lookup("btn_open_notification_settings") }
     public static var btnReceiveDirSettings: String { lookup("btn_receive_dir_settings") }
     public static var btnOpenAppSettings: String { lookup("btn_open_app_settings") }
+    public static var iosLabelShareUnavailable: String { lookup("ios_label_share_unavailable") }
+    public static var iosToastPreparingFiles: String { lookup("ios_toast_preparing_files") }
+    public static var iosErrorFileCopyFailed: String { lookup("ios_error_file_copy_failed") }
     public static var btnConfirm: String { lookup("btn_confirm") }
     public static var btnClose: String { lookup("btn_close") }
     public static var btnRefreshQr: String { lookup("btn_refresh_qr") }
@@ -206,12 +210,15 @@ public enum UiText: Sendable {
     public static var toastPairBusy: String { lookup("toast_pair_busy") }
     public static var toastPairFailed: String { lookup("toast_pair_failed") }
     public static var toastDeleteLocalFailed: String { lookup("toast_delete_local_failed") }
+    public static var toastConversationDeleted: String { lookup("toast_conversation_deleted") }
     public static var toastPendingCancelFailed: String { lookup("toast_pending_cancel_failed") }
     public static var dialogTextTooLong: String { lookup("dialog_text_too_long") }
     public static var dialogUnpairedSurrogate: String { lookup("dialog_unpaired_surrogate") }
     public static var dialogUnpairedSurrogateDesc: String { lookup("dialog_unpaired_surrogate_desc") }
     public static var dialogUnpairTitle: String { lookup("dialog_unpair_title") }
     public static func dialogUnpairDesc(peer: Any) -> String { format("dialog_unpair_desc", [String(describing: peer) as NSString]) }
+    public static var dialogDeleteConversationTitle: String { lookup("dialog_delete_conversation_title") }
+    public static func dialogDeleteConversationDesc(peer: Any) -> String { format("dialog_delete_conversation_desc", [String(describing: peer) as NSString]) }
     public static var dialogDeleteFileTitle: String { lookup("dialog_delete_file_title") }
     public static var dialogDeleteFileDesc: String { lookup("dialog_delete_file_desc") }
     public static var dialogDeleteInterrupted: String { lookup("dialog_delete_interrupted") }

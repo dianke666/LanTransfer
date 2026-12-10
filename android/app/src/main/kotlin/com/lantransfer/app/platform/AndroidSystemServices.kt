@@ -308,6 +308,29 @@ class AndroidNotifier(private val context: Context) : Notifier {
         notifySafe(key, notification)
     }
 
+    /** 系统不允许启动前台服务时提示用户回到应用（A11）；通知权限关闭时无法提示。 */
+    fun backgroundBlocked() {
+        val intent = Intent(appCtx, MainActivity::class.java).apply {
+            action = ACTION_OPEN_MAIN
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(appCtx, BLOCKED_NOTIFICATION_ID, intent, PI_FLAGS)
+        val notification = NotificationCompat.Builder(appCtx, CHANNEL_CONTENT)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(UiText.notifyBgBlockedTitle(appCtx))
+            .setContentText(UiText.notifyBgBlockedBody(appCtx))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(UiText.notifyBgBlockedBody(appCtx)))
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        notifyRaw(BLOCKED_TAG, BLOCKED_NOTIFICATION_ID, notification)
+    }
+
+    fun clearBackgroundBlocked() {
+        runCatching { nm.cancel(BLOCKED_TAG, BLOCKED_NOTIFICATION_ID) }
+    }
+
     override fun progress(task: TransferId, peerName: String, fileName: String, percent: Int) {
         lastProgressCallback?.invoke(task, peerName, fileName, percent)
     }
@@ -330,6 +353,10 @@ class AndroidNotifier(private val context: Context) : Notifier {
 
     private fun notifySafe(key: NotifyKey, notification: android.app.Notification) {
         val (tag, id) = tagAndId(key)
+        notifyRaw(tag, id, notification)
+    }
+
+    private fun notifyRaw(tag: String, id: Int, notification: android.app.Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -359,5 +386,7 @@ class AndroidNotifier(private val context: Context) : Notifier {
         const val EXTRA_PEER_HEX = "peer_hex"
         const val EXTRA_MSG_HEX = "msg_hex"
         private const val PI_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        private const val BLOCKED_TAG = "bg-blocked"
+        private const val BLOCKED_NOTIFICATION_ID = 42581
     }
 }

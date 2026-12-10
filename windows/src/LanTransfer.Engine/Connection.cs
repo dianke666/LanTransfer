@@ -77,6 +77,12 @@ public sealed class Connection
         MessageType.QrPairResult,
     };
 
+    /// <summary>Pending 阶段最多交付的消息数（HEARTBEAT 与 SESSION_CLOSE 不计）。</summary>
+    internal const int PendingInboxLimit = 32;
+
+    /// <summary>Pending 阶段单帧载荷上限（R1）：白名单中最大的配对消息只有几十字节。</summary>
+    internal const int PendingMaxPayload = 64 * 1024;
+
     private const int ReadBuffer = 64 * 1024;
 
     private readonly ITcpConn _sock;
@@ -85,6 +91,7 @@ public sealed class Connection
     private readonly RecordReader _receiveStream;
     private readonly IClock _clock;
     private readonly SessionTimings _timings;
+    private readonly Intent _intent;
     private readonly CancellationTokenSource _cts = new();
     private readonly Channel<Outgoing> _p0 = Channel.CreateUnbounded<Outgoing>();
     private readonly Channel<Outgoing> _p1 = Channel.CreateUnbounded<Outgoing>();
@@ -101,6 +108,12 @@ public sealed class Connection
     private long _lastReceivedMs;
     private int _heartbeatQueued;
 
+    // 配对状态机正在等待 PAIR_COMPLETE（接收方 / 显示方进入 AwaitingComplete，D3）；只有这时收到的 PAIR_COMPLETE 才切换为 Active
+    private int _completeExpected;
+
+    // Pending 阶段已交付的消息数（只在读循环中访问）
+    private int _pendingDelivered;
+
     // 测试观测点（只在测试中读取）：见 IsQuiescent
     private int _writerIdle;
     private long _framesReceived;
@@ -116,7 +129,8 @@ public sealed class Connection
         RecordCipher sendCipher,
         RecordCipher receiveCipher,
         IClock clock,
-        SessionTimings? timings = null)
+        SessionTimings? timings = null,
+        Intent intent = Intent.Session)
     {
         _sock = sock;
         _reader = reader;
@@ -126,6 +140,8 @@ public sealed class Connection
         _receiveStream = receiveCipher.OpenStream();
         _clock = clock;
         _timings = timings ?? SessionTimings.Default;
+        // 握手时协商的 intent：只有 SESSION 的发起方连接在收到 SESSION_RESULT(ACCEPTED) 时切换为 Active（R4）
+        _intent = intent;
         _lastSentMs = clock.MonotonicMs();
         _lastReceivedMs = _lastSentMs;
     }
@@ -182,6 +198,9 @@ public sealed class Connection
             return true;
         }
     }
+
+    /// <summary>配对状态机已进入 AwaitingComplete：之后收到的 PAIR_COMPLETE 由读循环切换为 Active。须在发出让对方发送 PAIR_COMPLETE 的消息之前调用。</summary>
+    internal void ExpectPairComplete() => Volatile.Write(ref _completeExpected, 1);
 
     /// <summary>入队一条消息；连接正在关闭或已关闭时返回 false。</summary>
     public bool Enqueue(ProtocolMessage msg, Priority priority)
@@ -304,7 +323,7 @@ public sealed class Connection
 
     private async Task ReadLoopAsync(CancellationToken ct)
     {
-        var decoder = new FrameDecoder(Version);
+        var decoder = new FrameDecoder(Version) { Gate = PendingGate };
         var buf = new byte[ReadBuffer];
         try
         {
@@ -352,6 +371,12 @@ public sealed class Connection
             }
         }
 
+        if (batch.Rejected is { } h)
+        {
+            RejectPending(h);
+            return false;
+        }
+
         if (batch.Error is { } e)
         {
             Terminate(new CloseReason.ProtocolError(e.ToString()));
@@ -360,6 +385,54 @@ public sealed class Connection
 
         return true;
     }
+
+    /// <summary>
+    /// Pending 阶段在帧头就检查（R1）：类型不在白名单或载荷超过 <see cref="PendingMaxPayload"/> 时拒绝，不缓存载荷。
+    /// 本次输入中排在前面、尚未分发的消息会让连接切换为 Active 时照常放行（与 <see cref="Dispatch"/> 的判断一致）。
+    /// </summary>
+    private bool PendingGate(FrameHeader h, IReadOnlyList<ProtocolMessage> decoded)
+    {
+        if (_state.Value is not ConnState.Pending || (PendingAllowed.Contains(h.Type) && h.Length <= PendingMaxPayload))
+        {
+            return true;
+        }
+
+        foreach (var m in decoded)
+        {
+            if (Activates(m))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>帧头被 <see cref="PendingGate"/> 拒绝：白名单以外的类型按 Pending 违规处理（同 <see cref="Dispatch"/>），超长按协议错误关闭。</summary>
+    private void RejectPending(FrameHeader h)
+    {
+        if (Volatile.Read(ref _closing) == 1)
+        {
+            return;
+        }
+
+        if (!PendingAllowed.Contains(h.Type))
+        {
+            SendAndClose(new SessionResult(SessionResultCode.NotTrusted), new CloseReason.PendingViolation());
+        }
+        else
+        {
+            Terminate(new CloseReason.ProtocolError("frame too large while pending"));
+        }
+    }
+
+    /// <summary>
+    /// 由读循环原子地切换为 Active 的消息，使对方紧随其后的应用消息不会被当成 Pending 违规：intent 为 SESSION 的发起方收到 ACCEPTED（R4）；
+    /// 接收方在等待 PAIR_COMPLETE 时收到它（之后的信任提交失败时由 PairingService 关闭连接）。配对连接的发起方由 PendingConnection.Promote 切换。
+    /// </summary>
+    private bool Activates(ProtocolMessage m) =>
+        (Role == Role.Initiator && _intent == Intent.Session && m is SessionResult { Result: SessionResultCode.Accepted }) ||
+        (m is PairComplete && Role == Role.Responder && Volatile.Read(ref _completeExpected) == 1);
 
     private bool Dispatch(ProtocolMessage m)
     {
@@ -385,11 +458,22 @@ public sealed class Connection
                 return false;
             }
 
-            // 由读循环原子地切换为 Active，使对方紧随其后的应用消息不会被当成 Pending 违规：
-            // 发起方收到 ACCEPTED；接收方收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
-            var activates = (Role == Role.Initiator && m is SessionResult { Result: SessionResultCode.Accepted })
-                || (Role == Role.Responder && m is PairComplete);
-            if (activates)
+            // Pending 阶段的合法消息只有寥寥几条（配对 4–5 条、SESSION_RESULT 1 条）：超过上限即按协议错误关闭，
+            // 对方无法在无人读取的 Pending 连接上堆积数据（D3）
+            if (++_pendingDelivered > PendingInboxLimit)
+            {
+                Terminate(new CloseReason.ProtocolError("too many messages while pending"));
+                return false;
+            }
+
+            // 配对状态机不在等待 PAIR_COMPLETE 时（例如接收方仍在等用户确认）收到 PAIR_COMPLETE：协议错误（D3）
+            if (m is PairComplete && !(Role == Role.Responder && Volatile.Read(ref _completeExpected) == 1))
+            {
+                Terminate(new CloseReason.ProtocolError("unexpected PAIR_COMPLETE"));
+                return false;
+            }
+
+            if (Activates(m))
             {
                 Activate();
             }

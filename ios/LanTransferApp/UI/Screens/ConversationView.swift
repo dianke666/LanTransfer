@@ -14,8 +14,11 @@ private struct StagedPhotoFile: Transferable, Sendable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .item) { received in
-            let dst = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(UUID().uuidString)-\(received.file.lastPathComponent)")
+            // 放在独立的 UUID 子目录中，保留原文件名（对端看到的文件名不带随机前缀）
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dst = dir.appendingPathComponent(received.file.lastPathComponent, isDirectory: false)
             try FileManager.default.copyItem(at: received.file, to: dst)
             return StagedPhotoFile(url: dst)
         }
@@ -91,7 +94,8 @@ public struct ConversationView: View {
                 items.append(.text(t))
             }
         }
-        for task in controller.snapshot.tasks where task.peer == peerId {
+        // 引擎内存中的任务与 TaskStore 中已结束的任务合并（上次运行中完成的文件卡片也能显示）
+        for task in controller.conversationTasks(peer: peerId) {
             items.append(.task(task))
         }
         return items.sorted {
@@ -152,6 +156,12 @@ public struct ConversationView: View {
             composerBar(palette: palette)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            controller.openConversation(peerId)
+        }
+        .onDisappear {
+            controller.closeConversation(peerId)
+        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
@@ -199,7 +209,8 @@ public struct ConversationView: View {
                     }
                 }
                 if !urls.isEmpty {
-                    controller.addPickedFiles(peer: peerId, urls: urls)
+                    // 相册导出的是本应用自己的临时副本：移动到发送暂存目录，不再保留临时文件
+                    controller.addPickedFiles(peer: peerId, urls: urls, ownedCopies: true)
                 }
             }
         }

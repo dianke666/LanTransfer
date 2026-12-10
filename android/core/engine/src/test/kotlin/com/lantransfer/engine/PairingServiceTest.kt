@@ -5,6 +5,7 @@ package com.lantransfer.engine
 import com.lantransfer.domain.PairingResult
 import com.lantransfer.domain.PairingRole
 import com.lantransfer.domain.PairingTokenRegistry
+import com.lantransfer.engine.ports.StoreResult
 import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.engine.testing.InMemoryNetwork
 import com.lantransfer.engine.testing.SeededRng
@@ -12,6 +13,8 @@ import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.MessageId
+import com.lantransfer.protocol.PairComplete
+import com.lantransfer.protocol.PairRequest
 import com.lantransfer.protocol.QrCodec
 import com.lantransfer.protocol.QrDecodeResult
 import com.lantransfer.protocol.SessionCloseReason
@@ -232,6 +235,24 @@ class PairingServiceTest : FunSpec({
             }
         }
 
+        test("D3：接收方等待用户确认时收到 PAIR_COMPLETE：以协议错误关闭，不写入信任、不建立 Session") {
+            runTest {
+                val w = World(this)
+                runCurrent()
+                // 直接用 SessionManager 作为发起方，跳过 PAIR_NONCE / PAIR_REVEAL 与对方的“接受”，提前发出 PAIR_COMPLETE
+                val mine = w.a.d.manager.open(w.bAddress).shouldBeInstanceOf<OpenResult.Pairing>().connection
+                mine.send(PairRequest(Bytes.of(ByteArray(32) { 4 })))
+                w.b.service.state.first { it is PairingUiState.Request }
+                mine.send(PairComplete)
+                mine.closed.await() shouldBe CloseReason.PeerClosed(null)
+                runCurrent()
+                finished(w.b) shouldBe listOf(PairingResult.DISCONNECTED)
+                w.b.service.state.value shouldBe PairingUiState.Idle
+                w.b.d.trust.get(w.a.d.id).shouldBeNull()
+                w.b.d.manager.sessions.value shouldBe emptyMap()
+            }
+        }
+
         test("连接失败时带回 OpenFailure") {
             runTest {
                 val w = World(this)
@@ -329,9 +350,26 @@ class PairingServiceTest : FunSpec({
                 runCurrent()
                 val sb = w.b.d.manager.session(w.a.d.id).shouldNotBeNull()
                 val start = testScheduler.currentTime
-                w.a.service.unpair(w.b.d.id)
+                w.a.service.unpair(w.b.d.id) shouldBe StoreResult.Ok
                 (testScheduler.currentTime - start < 2_000) shouldBe true
                 w.a.d.trust.get(w.b.d.id).shouldBeNull()
+                w.a.cancelled shouldBe listOf(w.b.d.id)
+                sb.closed.await() shouldBe CloseReason.PeerClosed(SessionCloseReason.UNPAIRED)
+            }
+        }
+
+        test("R3：删除信任失败时返回 Failed，仍取消任务并关闭 Session") {
+            runTest {
+                val w = World(this)
+                runCurrent()
+                val outcome = async { w.a.service.pair(w.bAddress) }
+                w.b.service.respond(w.b.awaitRequest().id, accept = true)
+                outcome.await() shouldBe PairingOutcome.Done(PairingResult.SUCCESS)
+                runCurrent()
+                val sb = w.b.d.manager.session(w.a.d.id).shouldNotBeNull()
+                w.a.d.trust.failWrites = { it == "delete" }
+                w.a.service.unpair(w.b.d.id).shouldBeInstanceOf<StoreResult.Failed>()
+                w.a.d.trust.get(w.b.d.id).shouldNotBeNull()
                 w.a.cancelled shouldBe listOf(w.b.d.id)
                 sb.closed.await() shouldBe CloseReason.PeerClosed(SessionCloseReason.UNPAIRED)
             }

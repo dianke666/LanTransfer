@@ -296,11 +296,12 @@ public actor InMemoryHistoryAndTaskStore: HistoryStore, TaskStore {
                 )))
             }
         }
+        // 与生产存储一致（D5）：取最新的 limit 条（按 recorded_at、seq），按升序返回
         records.sort {
             if $0.recordedAt.utcMs != $1.recordedAt.utcMs { return $0.recordedAt.utcMs > $1.recordedAt.utcMs }
             return $0.seq > $1.seq
         }
-        return .success(Array(records.prefix(limit)))
+        return .success(Array(records.prefix(max(limit, 0)).reversed()))
     }
 
     public func delete(_ id: RecordId) -> StoreResult {
@@ -323,6 +324,13 @@ public actor InMemoryHistoryAndTaskStore: HistoryStore, TaskStore {
     public func clearAll() -> StoreResult {
         texts.removeAll()
         tasks.removeAll()
+        return .ok
+    }
+
+    public func deletePeerRecords(peer: DeviceId) -> StoreResult {
+        texts.removeAll { $0.peer == peer }
+        tasks = tasks.filter { $0.value.peer != peer }
+        pendingCancels.removeValue(forKey: peer)
         return .ok
     }
 
@@ -349,6 +357,14 @@ public actor InMemoryHistoryAndTaskStore: HistoryStore, TaskStore {
     }
     public func takePendingCancels(peer: DeviceId) -> [TransferId] {
         pendingCancels.removeValue(forKey: peer) ?? []
+    }
+
+    public func recentForPeer(peer: DeviceId, limit: Int) -> [TransferTask] {
+        let mine = tasks.values.filter { $0.peer == peer }.sorted {
+            if $0.recordedAt.utcMs != $1.recordedAt.utcMs { return $0.recordedAt.utcMs > $1.recordedAt.utcMs }
+            return $0.transferId.hexString > $1.transferId.hexString
+        }
+        return Array(mine.prefix(max(limit, 0)).reversed())
     }
 }
 

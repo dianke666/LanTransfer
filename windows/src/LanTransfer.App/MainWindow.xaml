@@ -206,12 +206,31 @@
                                     <DataTemplate>
                                         <Button Command="{Binding DataContext.SelectDeviceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 CommandParameter="{Binding}"
+                                                Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}"
                                                 Cursor="Hand"
                                                 Margin="0,0,0,6"
                                                 Padding="0"
                                                 Background="Transparent"
                                                 BorderThickness="0"
                                                 HorizontalContentAlignment="Stretch">
+                                            <!-- 已信任设备右键“删除会话”：ContextMenu 不在可视树中，经 PlacementTarget.Tag 取到主窗口 ViewModel -->
+                                            <Button.Style>
+                                                <Style TargetType="Button">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsTrusted}" Value="True">
+                                                            <Setter Property="ContextMenu">
+                                                                <Setter.Value>
+                                                                    <ContextMenu DataContext="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource Self}}">
+                                                                        <MenuItem Header="{x:Static app:UiText.BtnDeleteConversation}"
+                                                                                  Command="{Binding DeleteConversationCommand}"
+                                                                                  CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                                    </ContextMenu>
+                                                                </Setter.Value>
+                                                            </Setter>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
                                             <Button.Template>
                                                 <ControlTemplate TargetType="Button">
                                                     <Border x:Name="RowCard"

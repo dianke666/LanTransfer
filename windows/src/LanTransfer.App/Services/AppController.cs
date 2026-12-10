@@ -143,6 +143,19 @@ public sealed class AppController : IDisposable
         }
     }
 
+    /// <summary>删除会话时清除与 <paramref name="peer"/> 相关的安全警告去重记录（键以 “:对端设备 ID” 结尾，D8）。</summary>
+    public void ClearSecurityWarnings(DeviceId peer)
+    {
+        var suffix = ":" + peer.Value.ToHex();
+        lock (_securityDebounce)
+        {
+            foreach (var key in _securityDebounce.Keys.Where(k => k.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                _securityDebounce.Remove(key);
+            }
+        }
+    }
+
     public async Task ShutdownAsync(SessionCloseReason reason = SessionCloseReason.AppExit)
     {
         try

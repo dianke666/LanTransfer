@@ -88,6 +88,7 @@ btn_scan_qr	扫描二维码	8.2	原文	mobile	打开二维码扫描界面
 btn_qr_pair	二维码配对	8.1	暂定	both	二维码配对入口
 btn_manual_connect	手动连接	6.2	暂定	both	手动输入地址入口
 btn_unpair	解除配对	9.3	原文	both	解除信任按钮
+btn_delete_conversation	删除会话	9.3	暂定	both	设备列表中删除已信任设备的会话
 btn_repair_pair	重新配对	9.5	原文	both	对方解除配对后的重新配对按钮
 btn_open_file	打开文件	19.4	原文	both	打开已接收文件按钮
 btn_reveal_in_folder	打开所在位置	19.1	原文	both	在资源管理器/文件管理器中定位
@@ -100,9 +101,14 @@ btn_delete_with_file	同时删除本地文件	20.4	原文	both	删除文件记�
 btn_clear_history	清空记录	20.11	原文	both	清空全部记录入口
 btn_clear	清空	20.5	原文	both	清空确认对话框主按钮
 btn_repair_firewall	修复防火墙规则	3.8	原文	windows	修复 Windows 防火墙按钮
+toast_unexpected_error	程序出现意外错误，已记录到日志。	C7.5	暂定	windows	未处理异常提示（每分钟最多一次）
+dialog_startup_failed	程序启动失败，详细信息已记录到日志。	C7.5	暂定	windows	启动过程中的未处理异常
 btn_open_notification_settings	去开启	21.11	暂定	both	打开系统通知设置按钮
 btn_receive_dir_settings	去设置	15.7	暂定	both	进入接收目录设置按钮
 btn_open_app_settings	去系统设置	8.11	暂定	mobile	相机或本地网络权限被拒后跳转设置
+ios_label_share_unavailable	当前安装未启用 App Group 共享容器，无法通过系统分享发送内容，请打开局域网传输后直接选择文件或输入文字。	iOS	暂定	ios	App Group 不可用时设置页与分享扩展的提示
+ios_toast_preparing_files	正在准备所选文件…	iOS	暂定	ios	选取的文件复制到应用内暂存目录时的提示
+ios_error_file_copy_failed	部分文件无法读取，未加入待发送列表。	iOS	暂定	ios	选取的文件复制到应用内暂存目录失败
 btn_open_main_window	打开主窗口	21.3	原文	windows	系统托盘菜单项
 btn_exit	退出	21.3	原文	windows	系统托盘退出菜单项
 btn_confirm	确定	C8.1	暂定	both	通用确认按钮
@@ -196,12 +202,15 @@ toast_pair_timeout	配对请求已超时	7.7	原文	both	配对超时
 toast_pair_busy	对方正忙	7.9	原文	both	对方正在处理其他配对
 toast_pair_failed	配对失败，请重试	7.12	原文	both	配对断线或保存失败
 toast_delete_local_failed	本地文件删除失败，记录已保留。	20.4	暂定	both	同时删除本地文件失败
+toast_conversation_deleted	会话已删除	9.3	暂定	both	删除会话成功提示
 toast_pending_cancel_failed	取消通知可能无法送达对方。	E5	暂定	both	写入 pending_cancel 失败
 dialog_text_too_long	文字超过长度上限（1 MB），无法直接发送。可以改为以 .txt 文件发送。	11.9	暂定	both	超长文字提示
 dialog_unpaired_surrogate	文本包含无法编码的字符	12.6	原文	both	含孤立代理项标题
 dialog_unpaired_surrogate_desc	可以选择将无法编码的字符替换为占位符（）后继续发送，或取消发送。	12.10	暂定	both	含孤立代理项说明
 dialog_unpair_title	确认解除配对	9.3	暂定	both	解除配对确认标题
 dialog_unpair_desc	解除与“{peer}”的配对后，将删除其信任信息与自动接收设置，并停止进行中的传输。	9.3	暂定	both	解除配对确认正文
+dialog_delete_conversation_title	删除会话	9.3	暂定	both	删除会话确认标题
+dialog_delete_conversation_desc	将解除与“{peer}”的配对，并删除与其的全部文字和文件记录，已接收的文件不受影响。之后需要重新配对才能再次传输。	9.3	暂定	both	删除会话确认正文
 dialog_delete_file_title	删除文件记录	20.4	暂定	both	删除文件记录对话框标题
 dialog_delete_file_desc	是否同时删除本机保存的文件？	20.4	暂定	both	删除终态已接收文件提示
 dialog_delete_interrupted	删除此记录将取消整个传输任务，任务中未完成的文件不再继续传输。	20.10	暂定	both	删除已中断任务文件记录提示
@@ -220,6 +229,11 @@ guide_bg_step_lock	3. 在最近任务中锁定本应用	C6.5	暂定	android	引�
 btn_guide_battery	设置省电	C6.5	暂定	android	引导按钮：电池优化
 btn_guide_autostart	允许自启	C6.5	暂定	android	引导按钮：小米自启
 btn_guide_done	知道了	C6.5	暂定	android	引导确认按钮
+notify_bg_blocked_title	后台传输可能被系统暂停	21.1	暂定	android	系统禁止启动前台服务时的通知标题
+notify_bg_blocked_body	系统未允许本应用在后台保持连接，点击返回应用继续	21.1	暂定	android	系统禁止启动前台服务时的通知正文
+toast_settings_save_failed	设置保存失败，请重试。	C6.5	暂定	android	设置项写入失败提示
+error_temp_incomplete	已接收的部分不完整，无法从中断处继续	17.6	暂定	android	续传时临时文件短于续传位置
+toast_send_unexpected_error	发生意外错误，请重试。	C6.5	暂定	android	发送或传输操作遇到意外异常
 settings_background_run	后台运行设置	C6.5	暂定	android	设置中的引导常驻入口
 notify_channel_progress	传输进度	C6.3	暂定	android	通知渠道名：传输进度
 notify_channel_content	收到内容	C6.3	暂定	android	通知渠道名：收到内容

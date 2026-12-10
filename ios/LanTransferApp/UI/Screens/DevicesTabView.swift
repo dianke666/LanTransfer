@@ -6,6 +6,7 @@ import SwiftUI
 /// Tab 1：附近设备主页（英雄状态卡、可点击复制 IP 芯片、三联快捷按钮、局域网与已信任设备列表）。
 public struct DevicesTabView: View {
     @Bindable public var controller: AppController
+    @State private var conversationPendingDelete: DeviceListItem?
     @Environment(\.colorScheme) private var colorScheme
 
     public init(controller: AppController) {
@@ -60,6 +61,27 @@ public struct DevicesTabView: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 .accessibilityLabel(UiText.sectionAppearance)
+            }
+        }
+        .alert(
+            UiText.dialogDeleteConversationTitle,
+            isPresented: Binding(
+                get: { conversationPendingDelete != nil },
+                set: { if !$0 { conversationPendingDelete = nil } }
+            )
+        ) {
+            Button(UiText.btnDeleteConversation, role: .destructive) {
+                if let target = conversationPendingDelete {
+                    controller.deleteConversation(target.deviceId)
+                }
+                conversationPendingDelete = nil
+            }
+            Button(UiText.btnCancel, role: .cancel) {
+                conversationPendingDelete = nil
+            }
+        } message: {
+            if let target = conversationPendingDelete {
+                Text(UiText.dialogDeleteConversationDesc(peer: target.displayName))
             }
         }
     }
@@ -211,6 +233,16 @@ public struct DevicesTabView: View {
             .lanCard(padding: 14)
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            // 长按已信任设备：删除会话（解除配对并删除与其的全部文字与文件记录）
+            if device.isTrusted {
+                Button(role: .destructive) {
+                    conversationPendingDelete = device
+                } label: {
+                    Label(UiText.btnDeleteConversation, systemImage: "trash")
+                }
+            }
+        }
     }
 
     @ViewBuilder

@@ -22,7 +22,17 @@ public sealed class FileNamesTests
         Assert.Equal("_Nul.tar.gz", W("Nul.tar.gz"));
         Assert.Equal("_COM1", W("COM1"));
         Assert.Equal("_CON .txt", W("CON .txt"));
-        Assert.Equal("Com0.txt", W("Com0.txt"));
+        Assert.Equal("_Com0.txt", W("Com0.txt"));
+        Assert.Equal("_lpt0", W("lpt0"));
+        Assert.Equal("_COM\u00B9.txt", W("COM\u00B9.txt"));
+        Assert.Equal("_lpt\u00B2 .log", W("lpt\u00B2 .log"));
+        Assert.Equal("_LPT\u00B3", W("LPT\u00B3"));
+        Assert.Equal("_conin$", W("conin$"));
+        Assert.Equal("_CONOUT$.txt", W("CONOUT$.txt"));
+        Assert.Equal("COM0", A("COM0"));
+        Assert.Equal("COM10.txt", W("COM10.txt"));
+        Assert.Equal("COM\u2074", W("COM\u2074"));
+        Assert.Equal("CONIN.txt", W("CONIN.txt"));
         Assert.Equal("file_20250101_093005", A(".."));
         Assert.Equal("b", W("a/../b"));
         Assert.Equal("report", W("report."));
@@ -70,5 +80,8 @@ public sealed class FileNamesTests
         Assert.Subset(steps, new HashSet<string> { "S0", "S1", "S2", "L1", "L2", "L3", "L4" });
         var inputs = vectors.Select(v => v.Optional("input")?.GetString()).OfType<string>().ToHashSet();
         Assert.Subset(inputs, new HashSet<string> { "con.txt", "Nul.tar.gz", "COM1", "CON .txt", "..", "a/../b", "report.", new string('中', 85), "file_20250101_093005.txt" });
+
+        // D1 补充的保留名
+        Assert.Subset(inputs, new HashSet<string> { "COM0", "lpt0.log", "COM\u00B9.txt", "com\u00B2.log", "LPT\u00B3", "CONIN$", "conout$.txt" });
     }
 }

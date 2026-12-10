@@ -114,6 +114,13 @@ public struct SettingsTabView: View {
                         .foregroundStyle(palette.textSecondary)
                 }
 
+                if !controller.isShareContainerAvailable {
+                    // App Group 不可用（如侧载签名缺少该权限）：系统分享交接无法工作，明确告知用户
+                    Text(UiText.iosLabelShareUnavailable)
+                        .font(.caption)
+                        .foregroundStyle(palette.warning)
+                }
+
                 Button {
                     controller.openSystemAppSettings()
                 } label: {

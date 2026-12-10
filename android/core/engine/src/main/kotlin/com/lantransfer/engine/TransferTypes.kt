@@ -1,7 +1,9 @@
 package com.lantransfer.engine
 
+import com.lantransfer.domain.FileState
 import com.lantransfer.domain.Progress
 import com.lantransfer.domain.SourceRef
+import com.lantransfer.domain.TaskState
 import com.lantransfer.domain.TransferTask
 import com.lantransfer.protocol.TransferId
 
@@ -21,6 +23,32 @@ data class TransferTaskView(
 
     /** OFFERING、AWAITING_USER、RUNNING、RESUMING、INTERRUPTED（20.11）。 */
     val unfinished: Boolean get() = !task.state.isTerminal
+
+    companion object {
+        /**
+         * 不在引擎内存中的任务（例如上次运行中已结束、从 TaskStore 读出的任务）的静态快照，供会话界面显示历史文件任务。
+         * 进度算法与引擎对非 RUNNING 任务的快照一致，不含速度与剩余时间。
+         */
+        fun settled(task: TransferTask): TransferTaskView {
+            val total = task.files.sumOf { it.size }
+            val done = task.files.sumOf { if (it.state.isTerminal) it.size else it.persisted }
+            val percent = if (total == 0L) {
+                if (task.state == TaskState.COMPLETED) 100 else 0
+            } else {
+                ((done.coerceAtMost(total) * 100) / total).toInt()
+            }
+            val files = task.files.map { f ->
+                val fileDone = if (f.state == FileState.COMPLETED) f.size else f.persisted
+                val filePercent = if (f.size == 0L) {
+                    if (f.state == FileState.COMPLETED) 100 else 0
+                } else {
+                    ((fileDone.coerceAtMost(f.size) * 100) / f.size).toInt()
+                }
+                Progress(filePercent, fileDone, f.size, 0, null)
+            }
+            return TransferTaskView(task, Progress(percent, done, total, 0, null), files, checkingPrefix = false)
+        }
+    }
 }
 
 /** [FileTransferEngine.send] 的结果。 */
@@ -68,7 +96,7 @@ data class TransferTimings(
     val receiverOfferMs: Long = 60_000,
     /** 发送方等待 FILE_OFFER_REPLY 的保底时限（15.4）。 */
     val senderOfferMs: Long = 65_000,
-    /** 点击“继续”后进入 RUNNING 的时限（17.10）。 */
+    /** 点击“继续”后重新建立 Session 的时限（17.10）；Session 建立之后的续传消息交换不计入。 */
     val resumeMs: Long = 10_000,
     /** FILE_CHUNK 的数据长度（C4.5）。 */
     val chunkBytes: Int = 64 * 1024,
@@ -86,4 +114,10 @@ data class TransferTimings(
     val progressNotifyMs: Long = 1_000,
     /** TempFileJanitor 的运行周期（17.7）。 */
     val janitorIntervalMs: Long = 60 * 60 * 1000L,
+    /** 续传时 Session 已重新建立，等待对方下一条续传消息（RESUME_STATE / RESUME_PLAN）的时限；本机重算哈希期间不计时。 */
+    val resumeStepMs: Long = 30_000,
+    /** 发送方等待 RESUME_STATE 时按接收方待重算哈希的字节数延长时限，所按的最低重算速度（字节/秒）。 */
+    val prefixHashBytesPerSec: Long = 16L * 1024 * 1024,
+    /** 内存中保留的已结束任务数；更早结束的任务移出 FileTransferEngine.tasks，界面从 TaskStore 读取。 */
+    val settledKept: Int = 200,
 )

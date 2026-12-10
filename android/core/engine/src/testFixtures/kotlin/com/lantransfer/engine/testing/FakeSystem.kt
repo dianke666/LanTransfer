@@ -34,12 +34,16 @@ class RecordingClipboard(initial: String? = null) : Clipboard {
     var failReads = false
     var failWrites = false
 
+    /** 为 true 时 writeText 抛出异常（模拟端口实现的意外错误）。 */
+    var throwOnWrite = false
+
     override suspend fun readText(): ClipRead = when {
         failReads -> ClipRead.Failed
         else -> content?.let { ClipRead.Text(it) } ?: ClipRead.NoText
     }
 
     override suspend fun writeText(s: String): ClipWrite {
+        if (throwOnWrite) throw IllegalStateException("injected clipboard failure")
         writes += s
         if (failWrites) return ClipWrite.Failed
         content = s

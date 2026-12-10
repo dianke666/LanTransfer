@@ -105,14 +105,18 @@ internal class TlvWriter {
 /**
  * 已解析的 TLV Struct：构造时检查 tag 严格递增、每个字段不越界、字段恰好填满缓冲区（规范 2.2 第 1、5 条）。
  * 读取已知字段时检查类型长度；未知 tag 不会被读取，因而被跳过（第 4 条）。
+ * 字段表的大小等于实际字段数（第一遍校验并计数，第二遍记录位置），按 tag 二分查找；不按 256 个 tag 预分配。
  */
 internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
-    private val starts = IntArray(256) { -1 }
-    private val lengths = IntArray(256)
+    /** 各字段的 tag（严格递增）、值的起点与长度，下标一一对应。 */
+    private val tags: IntArray
+    private val starts: IntArray
+    private val lengths: IntArray
 
     init {
-        var pos = offset
         val end = offset + length
+        var count = 0
+        var pos = offset
         var lastTag = -1
         while (pos < end) {
             if (end - pos < 5) throw MalformedException("truncated field header")
@@ -121,23 +125,43 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
             if (len > (end - pos - 5).toLong()) throw MalformedException("field $tag exceeds buffer")
             if (tag <= lastTag) throw MalformedException("tag $tag not strictly increasing")
             lastTag = tag
-            starts[tag] = pos + 5
-            lengths[tag] = len.toInt()
+            count++
             pos += 5 + len.toInt()
+        }
+        if (count == 0) {
+            tags = EMPTY
+            starts = EMPTY
+            lengths = EMPTY
+        } else {
+            tags = IntArray(count)
+            starts = IntArray(count)
+            lengths = IntArray(count)
+            // 第一遍已校验全部字段头，这里只记录位置
+            pos = offset
+            for (i in 0 until count) {
+                tags[i] = buf[pos].toInt() and 0xFF
+                lengths[i] = readU32(buf, pos + 1).toInt()
+                starts[i] = pos + 5
+                pos += 5 + lengths[i]
+            }
         }
     }
 
-    fun has(tag: Int): Boolean = starts[tag] >= 0
+    /** 字段在表中的下标；不存在时为负数。 */
+    private fun indexOf(tag: Int): Int = java.util.Arrays.binarySearch(tags, tag)
 
-    private fun startOf(tag: Int, name: String): Int {
-        if (!has(tag)) throw MalformedException("missing field $tag ($name)")
-        return starts[tag]
+    fun has(tag: Int): Boolean = indexOf(tag) >= 0
+
+    private fun indexOrThrow(tag: Int, name: String): Int {
+        val i = indexOf(tag)
+        if (i < 0) throw MalformedException("missing field $tag ($name)")
+        return i
     }
 
     private fun fixed(tag: Int, name: String, size: Int): Int {
-        val start = startOf(tag, name)
-        if (lengths[tag] != size) throw MalformedException("field $tag ($name) must be $size bytes, got ${lengths[tag]}")
-        return start
+        val i = indexOrThrow(tag, name)
+        if (lengths[i] != size) throw MalformedException("field $tag ($name) must be $size bytes, got ${lengths[i]}")
+        return starts[i]
     }
 
     fun u8(tag: Int, name: String): Int = buf[fixed(tag, name, 1)].toInt() and 0xFF
@@ -158,19 +182,26 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
     fun optI64(tag: Int, name: String): Long? = if (has(tag)) i64(tag, name) else null
 
     fun bytes(tag: Int, name: String): Bytes {
-        val p = startOf(tag, name)
-        return Bytes.of(buf, p, lengths[tag])
+        val i = indexOrThrow(tag, name)
+        return Bytes.of(buf, starts[i], lengths[i])
     }
 
     fun bytesFixed(tag: Int, name: String, size: Int): Bytes = Bytes.of(buf, fixed(tag, name, size), size)
 
-    fun bytes16(tag: Int, name: String): Bytes16 = Bytes16.of(buf.copyOfRange(fixed(tag, name, 16), starts[tag] + 16))
+    fun bytes16(tag: Int, name: String): Bytes16 {
+        val p = fixed(tag, name, 16)
+        return Bytes16.of(buf.copyOfRange(p, p + 16))
+    }
 
-    fun length(tag: Int): Int = lengths[tag]
+    /** 字段值的长度；字段不存在时为 0。 */
+    fun length(tag: Int): Int {
+        val i = indexOf(tag)
+        return if (i < 0) 0 else lengths[i]
+    }
 
     fun string(tag: Int, name: String): String {
-        val p = startOf(tag, name)
-        return StrictUtf8.decode(buf, p, lengths[tag]) ?: throw MalformedException("field $tag ($name) is not valid UTF-8")
+        val i = indexOrThrow(tag, name)
+        return StrictUtf8.decode(buf, starts[i], lengths[i]) ?: throw MalformedException("field $tag ($name) is not valid UTF-8")
     }
 
     fun optString(tag: Int, name: String): String? = if (has(tag)) string(tag, name) else null
@@ -181,13 +212,21 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
             ?: throw MalformedException("field $tag ($name) has undefined value $code")
     }
 
-    fun list(tag: Int, name: String): List<TlvStruct> {
-        val p = startOf(tag, name)
-        val end = p + lengths[tag]
-        if (lengths[tag] < 4) throw MalformedException("list $tag ($name) truncated")
+    /**
+     * List<Struct>（规范 2.3）。元素数超过 [maxCount] 时在解析任何元素之前报错（D2：每条消息解码的元素数有上限）；
+     * 每个元素至少占 4 字节的长度头，count 超过剩余字节能容纳的个数时同样直接报错。
+     */
+    fun list(tag: Int, name: String, maxCount: Int): List<TlvStruct> {
+        val idx = indexOrThrow(tag, name)
+        val p = starts[idx]
+        val size = lengths[idx]
+        val end = p + size
+        if (size < 4) throw MalformedException("list $tag ($name) truncated")
         val count = readU32(buf, p)
+        if (count > maxCount) throw MalformedException("list $tag ($name) has $count elements, limit $maxCount")
+        if (count > (size - 4) / 4L) throw MalformedException("list $tag ($name) element header truncated")
         var pos = p + 4
-        val items = ArrayList<TlvStruct>()
+        val items = ArrayList<TlvStruct>(count.toInt())
         var i = 0L
         while (i < count) {
             if (end - pos < 4) throw MalformedException("list $tag ($name) element header truncated")
@@ -202,6 +241,8 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
     }
 
     companion object {
+        private val EMPTY = IntArray(0)
+
         fun readU32(b: ByteArray, p: Int): Long =
             ((b[p].toLong() and 0xFF) shl 24) or ((b[p + 1].toLong() and 0xFF) shl 16) or
                 ((b[p + 2].toLong() and 0xFF) shl 8) or (b[p + 3].toLong() and 0xFF)

@@ -93,14 +93,16 @@
       }
     },
     {
-      "name": "非保留名 Com0.txt",
+      "name": "保留名 Com0.txt",
       "input": "Com0.txt",
       "now": "2025-01-01T09:30:05",
       "android": "Com0.txt",
-      "windows": "Com0.txt",
+      "windows": "_Com0.txt",
       "steps": {
         "android": [],
-        "windows": []
+        "windows": [
+          "L3"
+        ]
       }
     },
     {
@@ -433,6 +435,168 @@
         "windows": [
           "S0"
         ]
+      }
+    },
+    {
+      "name": "保留名 COM0",
+      "input": "COM0",
+      "now": "2025-01-01T09:30:05",
+      "android": "COM0",
+      "windows": "_COM0",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 lpt0.log",
+      "input": "lpt0.log",
+      "now": "2025-01-01T09:30:05",
+      "android": "lpt0.log",
+      "windows": "_lpt0.log",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 COM¹.txt（U+00B9）",
+      "input": "COM¹.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "COM¹.txt",
+      "windows": "_COM¹.txt",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 com².log（U+00B2）",
+      "input": "com².log",
+      "now": "2025-01-01T09:30:05",
+      "android": "com².log",
+      "windows": "_com².log",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 LPT³（U+00B3）",
+      "input": "LPT³",
+      "now": "2025-01-01T09:30:05",
+      "android": "LPT³",
+      "windows": "_LPT³",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名后跟空格 Lpt¹ .txt",
+      "input": "Lpt¹ .txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "Lpt¹ .txt",
+      "windows": "_Lpt¹ .txt",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 CONIN$",
+      "input": "CONIN$",
+      "now": "2025-01-01T09:30:05",
+      "android": "CONIN$",
+      "windows": "_CONIN$",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 conout$.txt",
+      "input": "conout$.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "conout$.txt",
+      "windows": "_conout$.txt",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "保留名 CONIN$ 后跟点",
+      "input": "CONIN$.",
+      "now": "2025-01-01T09:30:05",
+      "android": "CONIN$.",
+      "windows": "_CONIN$",
+      "steps": {
+        "android": [],
+        "windows": [
+          "L1",
+          "L3"
+        ]
+      }
+    },
+    {
+      "name": "非保留名 COM10.txt",
+      "input": "COM10.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "COM10.txt",
+      "windows": "COM10.txt",
+      "steps": {
+        "android": [],
+        "windows": []
+      }
+    },
+    {
+      "name": "非保留名 LPT⁴.txt（U+2074）",
+      "input": "LPT⁴.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "LPT⁴.txt",
+      "windows": "LPT⁴.txt",
+      "steps": {
+        "android": [],
+        "windows": []
+      }
+    },
+    {
+      "name": "非保留名 CONIN.txt",
+      "input": "CONIN.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "CONIN.txt",
+      "windows": "CONIN.txt",
+      "steps": {
+        "android": [],
+        "windows": []
+      }
+    },
+    {
+      "name": "非保留名 CONOUT$1",
+      "input": "CONOUT$1",
+      "now": "2025-01-01T09:30:05",
+      "android": "CONOUT$1",
+      "windows": "CONOUT$1",
+      "steps": {
+        "android": [],
+        "windows": []
       }
     }
   ]

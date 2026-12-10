@@ -220,7 +220,9 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
         lock.withLock {
             guard let db = ensureOpenLocked() else { return .failed(detail: openError ?? "db unavailable") }
             guard exec(db, "BEGIN IMMEDIATE;") else { return .failed(detail: lastError(db)) }
-            let seq = allocateSeqLocked(db)
+            guard let seq = allocateSeqLocked(db) else {
+                return rollbackLocked(db, lastError(db))
+            }
             let sql = """
             INSERT INTO text_message
               (seq, peer_id, message_id, direction, peer_name, text_utf8, sent_at, recorded_at, recorded_tz, status)
@@ -228,10 +230,8 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                _ = exec(db, "ROLLBACK;")
-                return .failed(detail: lastError(db))
+                return rollbackLocked(db, lastError(db))
             }
-            defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int64(stmt, 1, seq)
             bindBlob(stmt, 2, record.peer.bytes)
             bindBlob(stmt, 3, record.messageId.bytes)
@@ -244,17 +244,16 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             sqlite3_bind_int(stmt, 10, Int32(record.status.rawValue))
 
             let rc = sqlite3_step(stmt)
+            let stepError = rc == SQLITE_DONE ? nil : lastError(db)
+            sqlite3_finalize(stmt)
             if (rc & 0xFF) == SQLITE_CONSTRAINT {
                 _ = exec(db, "ROLLBACK;")
                 return .duplicate
             }
-            guard rc == SQLITE_DONE else {
-                let err = lastError(db)
-                _ = exec(db, "ROLLBACK;")
-                return .failed(detail: err)
+            if let stepError {
+                return rollbackLocked(db, stepError)
             }
-            _ = exec(db, "COMMIT;")
-            return .ok
+            return commitLocked(db)
         }
     }
 
@@ -277,20 +276,29 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
         .ok
     }
 
+    /// 返回最新的 `limit` 条记录（按 recorded_at、seq），结果按时间升序排列（与 Android / Windows 的 HistoryStore 约定一致）。
     public func list(limit: Int) -> Result<[HistoryRecord], IoError> {
         lock.withLock {
             guard let db = ensureOpenLocked() else { return .failure(IoError(openError ?? "db unavailable")) }
+            guard limit > 0 else { return .success([]) }
             var items: [HistoryRecord] = []
 
             var tStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT seq, peer_id, message_id, direction, peer_name, text_utf8, sent_at, recorded_at, recorded_tz, status FROM text_message ORDER BY recorded_at DESC, seq DESC LIMIT ?;", -1, &tStmt, nil) == SQLITE_OK, let tStmt {
-                defer { sqlite3_finalize(tStmt) }
-                sqlite3_bind_int(tStmt, 1, Int32(limit))
-                while sqlite3_step(tStmt) == SQLITE_ROW {
-                    if let rec = readTextRow(tStmt) {
-                        items.append(.text(rec))
-                    }
+            guard sqlite3_prepare_v2(db, "SELECT seq, peer_id, message_id, direction, peer_name, text_utf8, sent_at, recorded_at, recorded_tz, status FROM text_message ORDER BY recorded_at DESC, seq DESC LIMIT ?;", -1, &tStmt, nil) == SQLITE_OK, let tStmt else {
+                return .failure(IoError(lastError(db)))
+            }
+            sqlite3_bind_int64(tStmt, 1, Int64(limit))
+            var tRc = sqlite3_step(tStmt)
+            while tRc == SQLITE_ROW {
+                if let rec = readTextRow(tStmt) {
+                    items.append(.text(rec))
                 }
+                tRc = sqlite3_step(tStmt)
+            }
+            let tError = tRc == SQLITE_DONE ? nil : lastError(db)
+            sqlite3_finalize(tStmt)
+            if let tError {
+                return .failure(IoError(tError))
             }
 
             let fSql = """
@@ -303,41 +311,49 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             LIMIT ?;
             """
             var fStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, fSql, -1, &fStmt, nil) == SQLITE_OK, let fStmt {
-                defer { sqlite3_finalize(fStmt) }
-                sqlite3_bind_int(fStmt, 1, Int32(limit))
-                while sqlite3_step(fStmt) == SQLITE_ROW {
-                    if let file = readTransferFileRow(fStmt),
-                       let peer = DeviceId(bytes: colBlob(fStmt, 17)),
-                       let dir = Direction(rawValue: Int(sqlite3_column_int(fStmt, 19))),
-                       let tState = TaskState(rawValue: Int(sqlite3_column_int(fStmt, 22))) {
-                        let peerName = colText(fStmt, 18) ?? ""
-                        let recTime = RecordTime(utcMs: sqlite3_column_int64(fStmt, 20), offsetMin: Int(sqlite3_column_int(fStmt, 21)))
-                        let interrupt: InterruptInfo?
-                        if sqlite3_column_type(fStmt, 23) != SQLITE_NULL,
-                           let reason = InterruptReason(rawValue: Int(sqlite3_column_int(fStmt, 23))) {
-                            interrupt = InterruptInfo(reason: reason, detail: colText(fStmt, 24))
-                        } else {
-                            interrupt = nil
-                        }
-                        items.append(.file(FileRecord(
-                            file: file,
-                            peer: peer,
-                            peerName: peerName,
-                            direction: dir,
-                            recordedAt: recTime,
-                            taskState: tState,
-                            interrupt: interrupt
-                        )))
+            guard sqlite3_prepare_v2(db, fSql, -1, &fStmt, nil) == SQLITE_OK, let fStmt else {
+                return .failure(IoError(lastError(db)))
+            }
+            sqlite3_bind_int64(fStmt, 1, Int64(limit))
+            var fRc = sqlite3_step(fStmt)
+            while fRc == SQLITE_ROW {
+                if let file = readTransferFileRow(fStmt),
+                   let peer = DeviceId(bytes: colBlob(fStmt, 17)),
+                   let dir = Direction(rawValue: Int(sqlite3_column_int(fStmt, 19))),
+                   let tState = TaskState(rawValue: Int(sqlite3_column_int(fStmt, 22))) {
+                    let peerName = colText(fStmt, 18) ?? ""
+                    let recTime = RecordTime(utcMs: sqlite3_column_int64(fStmt, 20), offsetMin: Int(sqlite3_column_int(fStmt, 21)))
+                    let interrupt: InterruptInfo?
+                    if sqlite3_column_type(fStmt, 23) != SQLITE_NULL,
+                       let reason = InterruptReason(rawValue: Int(sqlite3_column_int(fStmt, 23))) {
+                        interrupt = InterruptInfo(reason: reason, detail: colText(fStmt, 24))
+                    } else {
+                        interrupt = nil
                     }
+                    items.append(.file(FileRecord(
+                        file: file,
+                        peer: peer,
+                        peerName: peerName,
+                        direction: dir,
+                        recordedAt: recTime,
+                        taskState: tState,
+                        interrupt: interrupt
+                    )))
                 }
+                fRc = sqlite3_step(fStmt)
+            }
+            let fError = fRc == SQLITE_DONE ? nil : lastError(db)
+            sqlite3_finalize(fStmt)
+            if let fError {
+                return .failure(IoError(fError))
             }
 
+            // 先按时间倒序取最新的 limit 条，再反转为升序返回
             items.sort {
                 if $0.recordedAt.utcMs != $1.recordedAt.utcMs { return $0.recordedAt.utcMs > $1.recordedAt.utcMs }
                 return $0.seq > $1.seq
             }
-            return .success(Array(items.prefix(limit)))
+            return .success(Array(items.prefix(limit).reversed()))
         }
     }
 
@@ -358,40 +374,65 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
         lock.withLock {
             guard let db = ensureOpenLocked() else { return .failed(detail: openError ?? "db unavailable") }
             guard exec(db, "BEGIN IMMEDIATE;") else { return .failed(detail: lastError(db)) }
-            var delStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "DELETE FROM transfer_file WHERE transfer_id = ? AND file_index = ?;", -1, &delStmt, nil) == SQLITE_OK, let delStmt {
-                bindBlob(delStmt, 1, transferId.bytes)
-                sqlite3_bind_int(delStmt, 2, Int32(index))
-                _ = sqlite3_step(delStmt)
-                sqlite3_finalize(delStmt)
+            if let err = runLocked(db, "DELETE FROM transfer_file WHERE transfer_id = ? AND file_index = ?;", bind: { stmt in
+                self.bindBlob(stmt, 1, transferId.bytes)
+                sqlite3_bind_int(stmt, 2, Int32(index))
+            }) {
+                return rollbackLocked(db, err)
             }
             var cntStmt: OpaquePointer?
-            var remaining: Int32 = 1
-            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM transfer_file WHERE transfer_id = ?;", -1, &cntStmt, nil) == SQLITE_OK, let cntStmt {
-                bindBlob(cntStmt, 1, transferId.bytes)
-                if sqlite3_step(cntStmt) == SQLITE_ROW {
-                    remaining = sqlite3_column_int(cntStmt, 0)
-                }
-                sqlite3_finalize(cntStmt)
+            guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM transfer_file WHERE transfer_id = ?;", -1, &cntStmt, nil) == SQLITE_OK, let cntStmt else {
+                return rollbackLocked(db, lastError(db))
+            }
+            bindBlob(cntStmt, 1, transferId.bytes)
+            let cntRc = sqlite3_step(cntStmt)
+            let remaining: Int32? = cntRc == SQLITE_ROW ? sqlite3_column_int(cntStmt, 0) : nil
+            let cntError = cntRc == SQLITE_ROW ? nil : lastError(db)
+            sqlite3_finalize(cntStmt)
+            guard let remaining else {
+                return rollbackLocked(db, cntError ?? "count failed")
             }
             if remaining == 0 {
-                var taskDel: OpaquePointer?
-                if sqlite3_prepare_v2(db, "DELETE FROM transfer_task WHERE transfer_id = ?;", -1, &taskDel, nil) == SQLITE_OK, let taskDel {
-                    bindBlob(taskDel, 1, transferId.bytes)
-                    _ = sqlite3_step(taskDel)
-                    sqlite3_finalize(taskDel)
+                if let err = runLocked(db, "DELETE FROM transfer_task WHERE transfer_id = ?;", bind: { stmt in
+                    self.bindBlob(stmt, 1, transferId.bytes)
+                }) {
+                    return rollbackLocked(db, err)
                 }
             }
-            _ = exec(db, "COMMIT;")
-            return .ok
+            return commitLocked(db)
         }
     }
 
     public func clearAll() -> StoreResult {
         lock.withLock {
             guard let db = ensureOpenLocked() else { return .failed(detail: openError ?? "db unavailable") }
-            let ok = exec(db, "BEGIN IMMEDIATE; DELETE FROM text_message; DELETE FROM transfer_file; DELETE FROM transfer_task; COMMIT;")
-            return ok ? .ok : .failed(detail: lastError(db))
+            guard exec(db, "BEGIN IMMEDIATE;") else { return .failed(detail: lastError(db)) }
+            guard exec(db, "DELETE FROM text_message; DELETE FROM transfer_file; DELETE FROM transfer_task;") else {
+                return rollbackLocked(db, lastError(db))
+            }
+            return commitLocked(db)
+        }
+    }
+
+    /// 删除会话：在一个事务内删除与该对端的全部文字、文件任务与文件记录，以及待投递的取消通知。
+    public func deletePeerRecords(peer: DeviceId) -> StoreResult {
+        lock.withLock {
+            guard let db = ensureOpenLocked() else { return .failed(detail: openError ?? "db unavailable") }
+            guard exec(db, "BEGIN IMMEDIATE;") else { return .failed(detail: lastError(db)) }
+            let statements = [
+                "DELETE FROM text_message WHERE peer_id = ?;",
+                "DELETE FROM transfer_file WHERE transfer_id IN (SELECT transfer_id FROM transfer_task WHERE peer_id = ?);",
+                "DELETE FROM transfer_task WHERE peer_id = ?;",
+                "DELETE FROM pending_cancel WHERE peer_id = ?;",
+            ]
+            for sql in statements {
+                if let err = runLocked(db, sql, bind: { stmt in
+                    self.bindBlob(stmt, 1, peer.bytes)
+                }) {
+                    return rollbackLocked(db, err)
+                }
+            }
+            return commitLocked(db)
         }
     }
 
@@ -409,8 +450,7 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, taskSql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                _ = exec(db, "ROLLBACK;")
-                return .failed(detail: lastError(db))
+                return rollbackLocked(db, lastError(db))
             }
             bindBlob(stmt, 1, task.transferId.bytes)
             bindBlob(stmt, 2, task.peer.bytes)
@@ -439,12 +479,19 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             // 查询已有文件序号，保证更新不改变原始 seq
             var existingSeq: [Int: Int64] = [:]
             var qStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT file_index, seq FROM transfer_file WHERE transfer_id = ?;", -1, &qStmt, nil) == SQLITE_OK, let qStmt {
-                bindBlob(qStmt, 1, task.transferId.bytes)
-                while sqlite3_step(qStmt) == SQLITE_ROW {
-                    existingSeq[Int(sqlite3_column_int(qStmt, 0))] = sqlite3_column_int64(qStmt, 1)
-                }
-                sqlite3_finalize(qStmt)
+            guard sqlite3_prepare_v2(db, "SELECT file_index, seq FROM transfer_file WHERE transfer_id = ?;", -1, &qStmt, nil) == SQLITE_OK, let qStmt else {
+                return rollbackLocked(db, lastError(db))
+            }
+            bindBlob(qStmt, 1, task.transferId.bytes)
+            var qRc = sqlite3_step(qStmt)
+            while qRc == SQLITE_ROW {
+                existingSeq[Int(sqlite3_column_int(qStmt, 0))] = sqlite3_column_int64(qStmt, 1)
+                qRc = sqlite3_step(qStmt)
+            }
+            let qError = qRc == SQLITE_DONE ? nil : lastError(db)
+            sqlite3_finalize(qStmt)
+            if let qError {
+                return rollbackLocked(db, qError)
             }
 
             let fileSql = """
@@ -454,11 +501,19 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             for f in task.files {
-                let seq = existingSeq[f.index] ?? (f.seq > 0 ? f.seq : allocateSeqLocked(db))
+                let seq: Int64
+                if let existing = existingSeq[f.index] {
+                    seq = existing
+                } else if f.seq > 0 {
+                    seq = f.seq
+                } else if let allocated = allocateSeqLocked(db) {
+                    seq = allocated
+                } else {
+                    return rollbackLocked(db, lastError(db))
+                }
                 var fStmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, fileSql, -1, &fStmt, nil) == SQLITE_OK, let fStmt else {
-                    _ = exec(db, "ROLLBACK;")
-                    return .failed(detail: lastError(db))
+                    return rollbackLocked(db, lastError(db))
                 }
                 bindBlob(fStmt, 1, f.transferId.bytes)
                 sqlite3_bind_int(fStmt, 2, Int32(f.index))
@@ -478,15 +533,13 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
                 bindOptText(fStmt, 16, f.fullPath)
                 bindOptText(fStmt, 17, f.storedRef?.value)
                 let frc = sqlite3_step(fStmt)
+                let fileError = frc == SQLITE_DONE ? nil : lastError(db)
                 sqlite3_finalize(fStmt)
-                if frc != SQLITE_DONE {
-                    let err = lastError(db)
-                    _ = exec(db, "ROLLBACK;")
-                    return .failed(detail: err)
+                if let fileError {
+                    return rollbackLocked(db, fileError)
                 }
             }
-            _ = exec(db, "COMMIT;")
-            return .ok
+            return commitLocked(db)
         }
     }
 
@@ -517,6 +570,26 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
                 }
             }
             return out
+        }
+    }
+
+    /// 该对端最新的 `limit` 个任务（含已结束的），按记录时间升序返回，供会话页显示上次运行中已结束的文件卡片。
+    public func recentForPeer(peer: DeviceId, limit: Int) -> [TransferTask] {
+        lock.withLock {
+            guard limit > 0, let db = ensureOpenLocked() else { return [] }
+            let sql = "SELECT transfer_id, peer_id, peer_name, direction, state, interrupt_reason, interrupt_detail, receive_dir, recorded_at, recorded_tz, updated_at FROM transfer_task WHERE peer_id = ? ORDER BY recorded_at DESC, rowid DESC LIMIT ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            bindBlob(stmt, 1, peer.bytes)
+            sqlite3_bind_int64(stmt, 2, Int64(limit))
+            var out: [TransferTask] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let t = readTaskRow(db: db, stmt: stmt) {
+                    out.append(t)
+                }
+            }
+            return Array(out.reversed())
         }
     }
 
@@ -563,17 +636,48 @@ public final class SqliteDatabase: TrustStore, HistoryStore, TaskStore, @uncheck
 
     // MARK: - Helpers
 
-    private func allocateSeqLocked(_ db: OpaquePointer) -> Int64 {
-        var seq: Int64 = 1
+    /// 在当前事务内分配下一个历史序号；读取或写回失败时返回 nil，由调用方回滚，避免分配出重复序号。
+    private func allocateSeqLocked(_ db: OpaquePointer) -> Int64? {
         var q: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT value FROM schema_meta WHERE key = '\(Self.nextHistorySeqKey)';", -1, &q, nil) == SQLITE_OK, let q {
-            if sqlite3_step(q) == SQLITE_ROW {
-                seq = sqlite3_column_int64(q, 0)
-            }
-            sqlite3_finalize(q)
+        guard sqlite3_prepare_v2(db, "SELECT value FROM schema_meta WHERE key = '\(Self.nextHistorySeqKey)';", -1, &q, nil) == SQLITE_OK, let q else {
+            return nil
         }
-        _ = exec(db, "UPDATE schema_meta SET value = \(seq + 1) WHERE key = '\(Self.nextHistorySeqKey)';")
+        let rc = sqlite3_step(q)
+        let seq: Int64 = rc == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 1
+        sqlite3_finalize(q)
+        guard rc == SQLITE_ROW || rc == SQLITE_DONE else { return nil }
+        guard exec(db, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('\(Self.nextHistorySeqKey)', \(seq + 1));") else {
+            return nil
+        }
         return seq
+    }
+
+    /// 提交事务；COMMIT 失败时回滚，避免连接停留在未结束的事务中，导致之后所有 `BEGIN` 都失败。
+    private func commitLocked(_ db: OpaquePointer) -> StoreResult {
+        if exec(db, "COMMIT;") {
+            return .ok
+        }
+        let err = lastError(db)
+        _ = exec(db, "ROLLBACK;")
+        return .failed(detail: err)
+    }
+
+    private func rollbackLocked(_ db: OpaquePointer, _ detail: String) -> StoreResult {
+        _ = exec(db, "ROLLBACK;")
+        return .failed(detail: detail)
+    }
+
+    /// 准备、绑定并执行一条不返回结果行的语句；成功返回 nil，失败返回错误描述（由调用方回滚）。
+    private func runLocked(_ db: OpaquePointer, _ sql: String, bind: (OpaquePointer) -> Void) -> String? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return lastError(db)
+        }
+        bind(stmt)
+        let rc = sqlite3_step(stmt)
+        let err = rc == SQLITE_DONE ? nil : lastError(db)
+        sqlite3_finalize(stmt)
+        return err
     }
 
     private static func queryTrustedDevices(db: OpaquePointer) -> [TrustedDevice] {

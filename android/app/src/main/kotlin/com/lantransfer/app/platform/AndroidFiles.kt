@@ -1,14 +1,21 @@
 package com.lantransfer.app.platform
 
+import android.Manifest
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
+import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.DirStatus
 import com.lantransfer.domain.FsProfile
@@ -45,16 +52,26 @@ import java.io.RandomAccessFile
 class AndroidReceiveStorage(
     private val context: Context,
     private val knownDirs: () -> List<DirRef>,
+    /** 已保存的该任务该文件的临时文件引用（进程重启后续传时复用，A1）。 */
+    private val storedTemp: (TransferId, Int) -> TempRef? = { _, _ -> null },
 ) : ReceiveStorage {
     private val resolver = context.applicationContext.contentResolver
     private val tempMeta = HashMap<String, TempRecord>()
 
     private data class TempRecord(val dir: DirRef, val task: TransferId, val index: Int)
 
+    /** API 26–28 接收到默认公共下载目录需要 WRITE_EXTERNAL_STORAGE 运行时权限，且尚未授予（A2）。 */
+    fun needsLegacyWritePermission(dir: DirRef): Boolean =
+        dir == DirRef.Default &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+
     override fun probe(dir: DirRef): DirStatus = when (dir) {
         DirRef.Default -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 DirStatus.USABLE
+            } else if (needsLegacyWritePermission(dir)) {
+                DirStatus.NOT_WRITABLE
             } else {
                 val target = legacyDefaultDir()
                 if (target.exists()) {
@@ -132,8 +149,11 @@ class AndroidReceiveStorage(
         return when (dir) {
             DirRef.Default -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val existing = queryMediaStorePending(partName)
-                    val uri = existing ?: insertMediaStorePending(partName)
+                    // 续传必须写回原来的待定项：先用内存或已保存的引用，再按名称查（含 IS_PENDING=1 的项），都没有才新建
+                    val known = knownTempRef(dir, task, index)?.takeIf { isPendingMediaStoreItem(it) }
+                    val uri = known?.let { Uri.parse(it.value) }
+                        ?: queryMediaStorePending(partName)
+                        ?: insertMediaStorePending(partName)
                     TempRef(uri.toString()).also { synchronized(tempMeta) { tempMeta[it.value] = TempRecord(dir, task, index) } }
                 } else {
                     val tmpDir = File(legacyDefaultDir(), LEGACY_TMP_DIR).apply { mkdirs() }
@@ -155,25 +175,40 @@ class AndroidReceiveStorage(
         }
     }
 
-    override fun openAppend(temp: TempRef, offset: Long): WriteResult<TempWriter> = try {
-        if (temp.value.startsWith("content://")) {
-            val uri = Uri.parse(temp.value)
-            val pfd = resolver.openFileDescriptor(uri, "rw")
-                ?: return WriteResult.Failed("无法打开临时文件")
-            val fos = FileOutputStream(pfd.fileDescriptor)
-            fos.channel.truncate(offset)
-            fos.channel.position(offset)
-            WriteResult.Ok(PfdTempWriter(pfd, fos))
-        } else {
-            val file = File(temp.value)
-            file.parentFile?.mkdirs()
-            val raf = RandomAccessFile(file, "rw")
-            raf.setLength(offset)
-            raf.seek(offset)
-            WriteResult.Ok(RafTempWriter(raf))
+    /**
+     * 截断到 [offset] 后追加。临时文件比 [offset] 短时返回 Failed：
+     * 不能用 0 填充缺失的部分继续写（前缀哈希来自原临时文件，填 0 后校验仍会通过，A1）。
+     */
+    override fun openAppend(temp: TempRef, offset: Long): WriteResult<TempWriter> {
+        return try {
+            if (temp.value.startsWith("content://")) {
+                val uri = Uri.parse(temp.value)
+                val pfd = resolver.openFileDescriptor(uri, "rw")
+                    ?: return WriteResult.Failed("无法打开临时文件")
+                val fos = FileOutputStream(pfd.fileDescriptor)
+                if (offset > 0 && runCatching { fos.channel.size() }.getOrDefault(-1L) < offset) {
+                    runCatching { fos.close() }
+                    runCatching { pfd.close() }
+                    return WriteResult.Failed(UiText.errorTempIncomplete(context))
+                }
+                fos.channel.truncate(offset)
+                fos.channel.position(offset)
+                WriteResult.Ok(PfdTempWriter(pfd, fos))
+            } else {
+                val file = File(temp.value)
+                file.parentFile?.mkdirs()
+                val raf = RandomAccessFile(file, "rw")
+                if (raf.length() < offset) {
+                    runCatching { raf.close() }
+                    return WriteResult.Failed(UiText.errorTempIncomplete(context))
+                }
+                raf.setLength(offset)
+                raf.seek(offset)
+                WriteResult.Ok(RafTempWriter(raf))
+            }
+        } catch (e: Throwable) {
+            WriteResult.Failed(e.message ?: "无法写入临时文件")
         }
-    } catch (e: Throwable) {
-        WriteResult.Failed(e.message ?: "无法写入临时文件")
     }
 
     override fun openRead(temp: TempRef): ReadResult<ChunkReader> {
@@ -269,7 +304,7 @@ class AndroidReceiveStorage(
                     MediaStore.Downloads.DATE_MODIFIED,
                 )
                 val sel = "${MediaStore.Downloads.IS_PENDING} = 1 AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
-                resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj, sel, arrayOf("%$DEFAULT_SUBDIR%"), null)?.use { c ->
+                queryDownloadsIncludingPending(proj, sel, arrayOf("%$DEFAULT_SUBDIR%"))?.use { c ->
                     while (c.moveToNext()) {
                         val id = c.getLong(0)
                         val name = c.getString(1) ?: continue
@@ -323,17 +358,51 @@ class AndroidReceiveStorage(
     private fun queryMediaStorePending(partName: String): Uri? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val proj = arrayOf(MediaStore.Downloads._ID)
-        val sel = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.IS_PENDING} = 1"
-        return resolver.query(
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-            proj,
-            sel,
-            arrayOf(partName),
-            null,
-        )?.use { c ->
+        // MediaProvider 可能给以“.”开头的显示名加“_”前缀（不允许隐藏文件），两种写法都查
+        val sel = "(${MediaStore.Downloads.DISPLAY_NAME} = ? OR ${MediaStore.Downloads.DISPLAY_NAME} = ?) AND " +
+            "${MediaStore.Downloads.IS_PENDING} = 1"
+        return queryDownloadsIncludingPending(proj, sel, arrayOf(partName, "_$partName"))?.use { c ->
             if (c.moveToFirst()) Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0).toString()) else null
         }
     }
+
+    /**
+     * 查询 MediaStore.Downloads 且包含 IS_PENDING=1 的待定项：查询默认排除待定项（A1），
+     * API 30+ 用 QUERY_ARG_MATCH_PENDING = MATCH_INCLUDE，API 29 用 setIncludePending。
+     */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun queryDownloadsIncludingPending(projection: Array<String>, selection: String, args: Array<String>): Cursor? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val queryArgs = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            }
+            resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, queryArgs, null)
+        } else {
+            @Suppress("DEPRECATION")
+            val uri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            resolver.query(uri, projection, selection, args, null)
+        }
+
+    /** 本进程内或已保存的该任务该文件的临时文件引用。 */
+    private fun knownTempRef(dir: DirRef, task: TransferId, index: Int): TempRef? {
+        val inMemory = synchronized(tempMeta) {
+            tempMeta.entries.firstOrNull { (_, r) -> r.dir == dir && r.task == task && r.index == index }?.key
+        }
+        return inMemory?.let { TempRef(it) } ?: runCatching { storedTemp(task, index) }.getOrNull()
+    }
+
+    /** [ref] 是下载集合中仍处于待定状态（IS_PENDING=1，尚未提交）的项。 */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun isPendingMediaStoreItem(ref: TempRef): Boolean = runCatching {
+        // insert 返回的 URI 可能是 external 或 external_primary 卷：按 authority、downloads 段与 id 识别，不比较字面前缀
+        val uri = Uri.parse(ref.value)
+        if (uri.authority != MediaStore.AUTHORITY || "downloads" !in uri.pathSegments) return@runCatching false
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return@runCatching false
+        val sel = "${MediaStore.Downloads._ID} = ? AND ${MediaStore.Downloads.IS_PENDING} = 1"
+        queryDownloadsIncludingPending(arrayOf(MediaStore.Downloads._ID), sel, arrayOf(id.toString()))?.use { it.moveToFirst() } ?: false
+    }.getOrDefault(false)
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun insertMediaStorePending(partName: String): Uri {
@@ -382,7 +451,8 @@ class AndroidReceiveStorage(
         docId.replace("primary:", "内部存储/")
     }.getOrDefault(uriStr)
 
-    private fun parseTransferId(name: String): TransferId? {
+    private fun parseTransferId(rawName: String): TransferId? {
+        val name = rawName.removePrefix("_") // MediaProvider 可能加的前缀，见 queryMediaStorePending
         if (!name.startsWith(".lt-") || !name.endsWith(".part")) return null
         val hex = name.removePrefix(".lt-").substringBefore('-')
         if (hex.length != 32) return null
@@ -456,11 +526,35 @@ private class StreamChunkReader(private val input: java.io.InputStream) : ChunkR
     }
 }
 
-/** Android 源文件读取适配（支持 content:// 与 file://，设计 C5.2、需求 14.4、14.9）。 */
-class ContentResolverSourceFiles(private val context: Context) : SourceFiles {
+/**
+ * Android 源文件读取适配（设计 C5.2、需求 14.4、14.9）：
+ * 读取其他应用提供的 content://；file:// 只接受本应用“以 .txt 文件发送”的缓存文件，
+ * 指向本应用自身 ContentProvider 的 content:// 一律拒绝，避免外部传入的引用读出应用私有文件（A4）。
+ */
+class ContentResolverSourceFiles(
+    private val context: Context,
+    private val textCache: OutgoingTextCache,
+) : SourceFiles {
     private val resolver = context.applicationContext.contentResolver
+    private val ownPackage = context.packageName
+
+    /** [ref] 是否允许作为发送源。 */
+    fun isAllowed(ref: SourceRef): Boolean {
+        val uri = runCatching { Uri.parse(ref.value) }.getOrNull() ?: return false
+        return when (uri.scheme?.lowercase()) {
+            "file" -> textCache.owns(ref)
+            "content" -> {
+                // ContentResolver 接受 “userId@authority” 形式并去掉前缀后再解析：比较前同样去掉，避免绕过检查
+                val authority = uri.authority?.substringAfterLast('@')?.lowercase() ?: return false
+                val own = ownPackage.lowercase()
+                authority != own && !authority.startsWith("$own.")
+            }
+            else -> false
+        }
+    }
 
     override fun describe(ref: SourceRef): SourceMeta? {
+        if (!isAllowed(ref)) return null
         if (ref.value.startsWith("file://")) {
             val file = File(Uri.parse(ref.value).path ?: return null)
             if (!file.exists()) return null
@@ -505,6 +599,7 @@ class ContentResolverSourceFiles(private val context: Context) : SourceFiles {
     override fun stat(ref: SourceRef): SourceStat? = describe(ref)?.let { SourceStat(it.size, it.mtime) }
 
     override fun open(ref: SourceRef, offset: Long): ReadResult<ChunkReader> {
+        if (!isAllowed(ref)) return ReadResult.Failed("无法打开源文件")
         return try {
             val stream = if (ref.value.startsWith("file://")) {
                 val file = File(Uri.parse(ref.value).path ?: return ReadResult.Failed("无效路径"))

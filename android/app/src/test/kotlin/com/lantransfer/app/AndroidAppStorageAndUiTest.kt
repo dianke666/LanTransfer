@@ -20,6 +20,7 @@ import com.lantransfer.domain.TextStatus
 import com.lantransfer.domain.TransferFile
 import com.lantransfer.domain.TrustedDevice
 import com.lantransfer.engine.ports.Clock
+import com.lantransfer.engine.ports.HistoryRecord
 import com.lantransfer.engine.ports.ListResult
 import com.lantransfer.engine.ports.StoreResult
 import com.lantransfer.protocol.Bytes
@@ -139,6 +140,63 @@ class AndroidAppStorageAndUiTest {
         assertNotNull(trustStore.get(peer))
         assertEquals(listOf(tid), taskStore.takePendingCancels(peer))
         assertNull(taskStore.get(tid))
+    }
+
+    @Test
+    fun deletePeerRecords_removesOnlyThatPeer_andRecentForPeerKeepsFinishedTasks() {
+        val peerA = DeviceId(Bytes16.of(ByteArray(16) { 1 }))
+        val peerB = DeviceId(Bytes16.of(ByteArray(16) { 2 }))
+        fun text(peer: DeviceId, b: Byte) = TextRecord(
+            seq = 0L,
+            peer = peer,
+            peerName = "p",
+            messageId = MessageId(Bytes16.of(ByteArray(16) { b })),
+            direction = Direction.SEND,
+            textUtf8 = Bytes.of("hi".toByteArray()),
+            sentAtUtcMs = 1L,
+            recordedAt = RecordTime(1L, 0),
+            status = TextStatus.DELIVERED,
+        )
+        fun task(peer: DeviceId, b: Byte, at: Long, state: TaskState): TaskRecord {
+            val tid = TransferId(Bytes16.of(ByteArray(16) { b }))
+            return TaskRecord(
+                transferId = tid,
+                peer = peer,
+                peerName = "p",
+                direction = Direction.RECEIVE,
+                state = state,
+                interrupt = null,
+                receiveDir = DirRef.Default,
+                recordedAt = RecordTime(at, 0),
+                updatedAtUtcMs = at,
+                files = listOf(TransferFile(tid, 0, 0L, "f$b.bin", 8L, "application/octet-stream", null, FileState.COMPLETED, 8L)),
+            )
+        }
+        assertEquals(StoreResult.Ok, historyStore.appendText(text(peerA, 10)))
+        assertEquals(StoreResult.Ok, historyStore.appendText(text(peerB, 11)))
+        val a1 = task(peerA, 20, 100L, TaskState.COMPLETED)
+        val a2 = task(peerA, 21, 200L, TaskState.COMPLETED)
+        val b1 = task(peerB, 22, 150L, TaskState.COMPLETED)
+        listOf(a1, a2, b1).forEach { assertEquals(StoreResult.Ok, taskStore.save(it)) }
+
+        // 已结束的任务也能按对端取出，按记录时间升序，limit 取最近的
+        assertEquals(listOf(a1.transferId, a2.transferId), taskStore.recentForPeer(peerA, 10).map { it.transferId })
+        assertEquals(listOf(a2.transferId), taskStore.recentForPeer(peerA, 1).map { it.transferId })
+        assertEquals(1, taskStore.recentForPeer(peerA, 10).first().files.size)
+
+        assertEquals(StoreResult.Ok, historyStore.deletePeerRecords(peerA))
+        assertTrue(taskStore.recentForPeer(peerA, 10).isEmpty())
+        val left = (historyStore.list() as ListResult.Ok).items
+        assertEquals(2, left.size)
+        assertTrue(
+            left.all {
+                when (it) {
+                    is HistoryRecord.Text -> it.record.peer == peerB
+                    is HistoryRecord.File -> it.record.peer == peerB
+                }
+            },
+        )
+        assertNotNull(taskStore.get(b1.transferId))
     }
 
     @Test

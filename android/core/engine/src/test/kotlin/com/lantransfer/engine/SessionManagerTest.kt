@@ -2,15 +2,25 @@
 
 package com.lantransfer.engine
 
+import com.lantransfer.domain.DeviceIdentity
 import com.lantransfer.domain.Ipv4
+import com.lantransfer.domain.TrustedDevice
+import com.lantransfer.engine.ports.ConnectResult
+import com.lantransfer.engine.ports.SocketAddr
+import com.lantransfer.engine.ports.TcpConn
 import com.lantransfer.engine.testing.ConnectBehavior
 import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.engine.testing.InMemoryNetwork
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
+import com.lantransfer.protocol.DeviceType
+import com.lantransfer.protocol.EphemeralKeySource
 import com.lantransfer.protocol.Fingerprint
+import com.lantransfer.protocol.HandshakeIdentity
+import com.lantransfer.protocol.HandshakeIdentityCodec
 import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageId
+import com.lantransfer.protocol.NoiseXX
 import com.lantransfer.protocol.PairComplete
 import com.lantransfer.protocol.PairRequest
 import com.lantransfer.protocol.PreambleCodec
@@ -56,6 +66,22 @@ private class Pair2(scope: TestScope, timings: SessionTimings = SessionTimings()
 private fun TestScope.advance(ms: Long) {
     testScheduler.advanceTimeBy(ms)
     testScheduler.runCurrent()
+}
+
+/**
+ * 只完成前导与 msg2 的“接收方”：以 [identity] 出示身份，写出 msg2 后立即关闭连接，使发起方写 msg3 失败（S4）。
+ */
+private suspend fun respondThenClose(conn: TcpConn, identity: DeviceIdentity) {
+    val reader = ConnReader(conn)
+    val mine = PreambleCodec.encode(ProtocolVersion.CURRENT)
+    conn.write(mine)
+    val theirs = reader.readExactly(PreambleCodec.SIZE)!!
+    val noise = NoiseXX(Role.RESPONDER, identity.keyPair, NoiseXX.prologue(theirs, mine), EphemeralKeySource.secure())
+    val len = reader.readExactly(2)!!
+    noise.readMessage(reader.readExactly(((len[0].toInt() and 0xFF) shl 8) or (len[1].toInt() and 0xFF))!!)
+    val msg2 = noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(identity.deviceId, identity.displayName, DeviceType.ANDROID)))
+    conn.write(byteArrayOf((msg2.size ushr 8).toByte(), msg2.size.toByte()) + msg2)
+    conn.close()
 }
 
 class SessionManagerTest : FunSpec({
@@ -118,6 +144,7 @@ class SessionManagerTest : FunSpec({
                 mine.send(req)
                 theirs.incoming.receive() shouldBe req
                 p.a.manager.sessions.value shouldBe emptyMap()
+                theirs.expectComplete()
                 mine.send(PairComplete)
                 theirs.incoming.receive() shouldBe PairComplete
                 val sb = theirs.promote().shouldNotBeNull()
@@ -301,6 +328,44 @@ class SessionManagerTest : FunSpec({
         }
     }
 
+    context("出站尝试的登记与注销（S4）") {
+        test("手动地址连接在 msg2 之后失败（写 msg3 失败）：尝试被注销，之后按设备 ID 打开不会无限等待") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val net = InMemoryNetwork()
+                val a = TestDevice("A", 1, ifA, net, clock, backgroundScope)
+                val bIdentity = DeviceIdentity(deviceIdOf(2), keyPairOf(2), "B")
+                a.trust.upsert(TrustedDevice(bIdentity.deviceId, "B", DeviceType.ANDROID, bIdentity.keyPair.publicKey, pairedAtUtcMs = 1))
+                a.addressBook[bIdentity.deviceId] = SocketAddr(ifB.address, 42580)
+                val raw = net.host("raw", setOf(ifB))
+                val l = raw.listen(listOf(42580))!!
+                backgroundScope.launch { respondThenClose(l.accept()!!, bIdentity) }
+                a.manager.open(Target.Address(ifB.address, 42580)) shouldBe OpenResult.Failed(OpenFailure.ProtocolError)
+                // 第二次按设备 ID 打开：新的尝试（对方不再应答前导），在 10 s 预算内失败，而不是等待已失败的旧尝试
+                val t0 = testScheduler.currentTime
+                val r = async { a.manager.open(Target.Device(bIdentity.deviceId)) }
+                advance(10_000)
+                r.isCompleted shouldBe true
+                r.await() shouldBe OpenResult.Failed(OpenFailure.NoVersionResponse)
+                (testScheduler.currentTime - t0) shouldBe 10_000L
+            }
+        }
+
+        test("按设备 ID 打开时加入进行中的手动地址连接：得到它的结果") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                val viaAddress = async { p.a.manager.open(Target.Address(ifB.address, p.b.port)) }
+                // 等到手动地址连接读完 msg2、以 SESSION 登记为出站尝试，再按设备 ID 打开
+                p.b.manager.sessions.first { p.a.id in it }
+                val viaDevice = async { p.a.manager.open(Target.Device(p.b.id)) }
+                val s = viaAddress.await().shouldBeInstanceOf<OpenResult.Ok>().session
+                viaDevice.await() shouldBe OpenResult.Ok(s)
+                p.net.connections.size shouldBe 1
+            }
+        }
+    }
+
     context("扫码目标（8.5）") {
         test("跳过不在本机子网内的候选地址；每个候选 5 s，两个都无应答时第 10 000 ms 失败") {
             runTest {
@@ -386,4 +451,100 @@ class SessionManagerTest : FunSpec({
             }
         }
     }
+
+    context("R1：未建立信任的入站连接名额") {
+        test("每个来源 IP 至多 4 条、总数至多 16 条握手中的入站连接；超出的立即关闭；连接结束后归还名额") {
+            runTest {
+                val p = Pair2(this)
+                val ifs = (11..15).map { iface("e$it", 192, 168, 1, it) }
+                val c = p.net.host("C", ifs.toSet())
+                suspend fun raw(via: Int): TcpConn = (c.connect(ifs[via], ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn
+                val first = List(5) { raw(0) }
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 4
+                first.map { closedByPeer(it) } shouldBe listOf(false, false, false, false, true)
+                first[0].close()
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 3
+                val again = raw(0)
+                runCurrent()
+                closedByPeer(again) shouldBe false
+                p.b.manager.preTrustCount shouldBe 4
+                val others = (1..4).flatMap { v -> List(4) { raw(v) } }
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe SessionManager.MAX_PRETRUST_INBOUND
+                others.count { closedByPeer(it) } shouldBe 4
+                // 握手 10 s 到期：全部失败，名额全部归还
+                advance(SessionTimings().inboundHandshakeMs)
+                p.b.manager.preTrustCount shouldBe 0
+            }
+        }
+
+        test("名额在注册为 Session（接受 SESSION、配对 promote）或 Pending 连接关闭时归还") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 0
+                p.a.manager.close(p.b.id, SessionCloseReason.NORMAL)
+                runCurrent()
+                p.b.trust.delete(p.a.id)
+                p.a.trust.delete(p.b.id)
+                val inbound = async { p.b.manager.pendingInbound.first() }
+                val mine = p.a.manager.open(Target.Address(ifB.address, p.b.port)).shouldBeInstanceOf<OpenResult.Pairing>().connection
+                val theirs = inbound.await()
+                p.b.manager.preTrustCount shouldBe 1
+                theirs.expectComplete()
+                mine.send(PairComplete)
+                theirs.incoming.receive() shouldBe PairComplete
+                theirs.promote().shouldNotBeNull()
+                p.b.manager.preTrustCount shouldBe 0
+                val inbound2 = async { p.b.manager.pendingInbound.first() }
+                val mine2 = p.a.manager.open(Target.Address(ifB.address, p.b.port), Intent.PAIR).shouldBeInstanceOf<OpenResult.Pairing>().connection
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 1
+                inbound2.await().intent shouldBe Intent.PAIR
+                mine2.close()
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 0
+            }
+        }
+    }
+
+    context("R2：注册时重新检查信任") {
+        test("发起方在 msg2 之后、收到 ACCEPTED 之前删除了信任：不注册 Session，以 SESSION_CLOSE(UNPAIRED) 关闭") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                var armed = true
+                // decide() 读取信任之后立即删除，模拟并发的解除配对
+                p.a.trust.afterGet = { id ->
+                    if (armed && id == p.b.id) {
+                        armed = false
+                        p.a.trust.delete(id)
+                    }
+                }
+                val closedOnB = async { p.b.manager.events.first { it is SessionEvent.Closed } as SessionEvent.Closed }
+                p.a.manager.open(Target.Device(p.b.id)) shouldBe OpenResult.Failed(OpenFailure.Unreachable)
+                runCurrent()
+                armed shouldBe false
+                p.a.manager.session(p.b.id).shouldBeNull()
+                p.a.manager.sessions.value shouldBe emptyMap()
+                closedOnB.await().reason shouldBe CloseReason.PeerClosed(SessionCloseReason.UNPAIRED)
+                p.b.manager.sessions.value shouldBe emptyMap()
+            }
+        }
+    }
 })
+
+/** 对方是否已关闭 [c]（读到 EOF）；读到的数据丢弃。仍在等待数据时返回 false。 */
+private fun TestScope.closedByPeer(c: TcpConn): Boolean {
+    val eof = backgroundScope.async {
+        val buf = ByteArray(256)
+        while (c.read(buf) >= 0) Unit
+        true
+    }
+    testScheduler.runCurrent()
+    return eof.isCompleted.also { if (!it) eof.cancel() }
+}

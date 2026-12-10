@@ -100,6 +100,7 @@ public sealed class SessionManagerTests
         mine.Send(req);
         Assert.Equal(req, await theirs.Incoming.ReadAsync(Kit.Ct));
         Assert.Empty(p.A.Manager.Sessions.Value);
+        theirs.ExpectComplete();
         mine.Send(PairComplete.Instance);
         Assert.Equal(PairComplete.Instance, await theirs.Incoming.ReadAsync(Kit.Ct));
         var sb = theirs.Promote()!;
@@ -210,6 +211,58 @@ public sealed class SessionManagerTests
         await Kit.WaitUntilAsync(() => clock.PendingTimers > 0, "handshake timer");
         clock.AdvanceBy(10_000);
         Assert.Equal(new OpenFailure.Timeout(), Failure(await Kit.Within(r2)));
+    }
+
+    /// <summary>只完成前导与 msg2 的“接收方”：以 <paramref name="identity"/> 出示身份，写出 msg2 后立即关闭连接，使发起方写 msg3 失败（S4）。</summary>
+    private static async Task RespondThenCloseAsync(ITcpConn conn, DeviceIdentity identity)
+    {
+        var reader = new ConnReader(conn);
+        var mine = PreambleCodec.Encode(ProtocolVersion.Current);
+        await conn.WriteAsync(mine, Kit.Ct);
+        var theirs = (await reader.ReadExactlyAsync(PreambleCodec.Size, Kit.Ct))!;
+        var noise = new NoiseXX(Role.Responder, identity.KeyPair, NoiseXX.Prologue(theirs, mine), EphemeralKeySource.Secure);
+        var len = (await reader.ReadExactlyAsync(2, Kit.Ct))!;
+        noise.ReadMessage((await reader.ReadExactlyAsync((len[0] << 8) | len[1], Kit.Ct))!);
+        var msg2 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(identity.DeviceId, identity.DisplayName, DeviceType.Android)));
+        await conn.WriteAsync((byte[])[(byte)(msg2.Length >> 8), (byte)msg2.Length, .. msg2], Kit.Ct);
+        conn.Close();
+    }
+
+    [Fact]
+    public async Task S4_address_connect_failing_after_msg2_unregisters_the_attempt_so_device_open_does_not_hang()
+    {
+        var clock = new FakeClock();
+        var net = new InMemoryNetwork(clock.Time);
+        var a = new TestDevice("A", 1, IfA, net, clock);
+        var bIdentity = new DeviceIdentity(Kit.DeviceIdOf(2), Kit.KeyPairOf(2), "B");
+        a.Trust.Upsert(new TrustedDevice(bIdentity.DeviceId, "B", DeviceType.Android, bIdentity.KeyPair.PublicKey, AutoAccept: false, PairedAtUtcMs: 1));
+        a.AddressBook[bIdentity.DeviceId] = new SocketAddr(IfB.Address, 42580);
+        var raw = net.Host("raw", [IfB]);
+        var l = raw.Listen([42580])!;
+        var responder = Task.Run(async () => await RespondThenCloseAsync((await l.AcceptAsync(Kit.Ct))!, bIdentity), Kit.Ct);
+        Assert.Equal(new OpenFailure.ProtocolError(), Failure(await Kit.Within(a.Manager.OpenAsync(new Target.Address(IfB.Address, 42580)))));
+        await responder.WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
+
+        // 第二次按设备 ID 打开：新的尝试（对方不再应答前导），在 10 s 预算内失败，而不是等待已失败的旧尝试
+        var accepted = l.AcceptAsync(Kit.Ct).AsTask();
+        var r = a.Manager.OpenAsync(new Target.Device(bIdentity.DeviceId));
+        await Kit.Within(accepted);
+        await Kit.WaitUntilAsync(() => clock.PendingTimers > 0, "preamble timer");
+        clock.AdvanceBy(10_000);
+        Assert.Equal(new OpenFailure.NoVersionResponse(), Failure(await Kit.Within(r)));
+    }
+
+    [Fact]
+    public async Task S4_device_open_joining_an_address_connect_gets_its_result()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var viaAddress = p.A.Manager.OpenAsync(new Target.Address(IfB.Address, p.B.Port));
+        await Kit.WaitUntilAsync(() => p.B.Manager.GetSession(p.A.Id) is not null, "B registers");
+        var viaDevice = p.A.Manager.OpenAsync(new Target.Device(p.B.Id));
+        var s = Assert.IsType<OpenResult.Ok>(await Kit.Within(viaAddress)).Session;
+        Assert.Equal(new OpenResult.Ok(s), await Kit.Within(viaDevice));
+        Assert.Single(p.Net.Connections);
     }
 
     [Fact]
@@ -378,5 +431,134 @@ public sealed class SessionManagerTests
         Assert.Equal(new CloseReason.LocalNetworkLost(), await Kit.Within(s.Closed));
         Assert.Equal(new CloseReason.PeerClosed(null), await Kit.Within(sb.Closed));
         Assert.Equal(0, p.Clock.MonotonicMs());
+    }
+
+    // ---- R1：未建立信任的入站连接名额 ----
+
+    /// <summary>对方是否在 <paramref name="timeoutMs"/> 内关闭了 <paramref name="c"/>（读到 EOF）；读到的数据丢弃。</summary>
+    private static async Task<bool> ClosedByPeerAsync(ITcpConn c, int timeoutMs = 2_000)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Kit.Ct);
+        cts.CancelAfter(timeoutMs);
+        var buf = new byte[256];
+        try
+        {
+            while (await c.ReadAsync(buf, cts.Token) >= 0)
+            {
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException) when (!Kit.Ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    [Fact]
+    public async Task R1_inbound_handshakes_are_limited_per_source_ip_and_in_total_and_slots_are_released()
+    {
+        var p = new Pair2();
+        var ifs = Enumerable.Range(11, 5).Select(i => Kit.Iface($"e{i}", 192, 168, 1, (byte)i)).ToArray();
+        var c = p.Net.Host("C", ifs);
+        async Task<ITcpConn> Raw(int via) =>
+            Assert.IsType<ConnectResult.Ok>(await c.ConnectAsync(ifs[via], IfB.Address, p.B.Port, TimeSpan.FromSeconds(1), Kit.Ct)).Conn;
+
+        var first = new List<ITcpConn>();
+        for (var i = 0; i < 5; i++)
+        {
+            first.Add(await Raw(0));
+        }
+
+        // 先等名额统计到位，再检查哪条被关闭（真实时间下的等待留足余量，避免机器负载高时误判）
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == SessionManager.MaxPreTrustInboundPerIp, "per-IP slots held");
+        var closed = await Task.WhenAll(first.Select(x => ClosedByPeerAsync(x)));
+        Assert.Equal(1, closed.Count(x => x));
+        Assert.Equal(SessionManager.MaxPreTrustInboundPerIp, p.B.Manager.PreTrustCount);
+        first.First(x => !closed[first.IndexOf(x)]).Close();
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == SessionManager.MaxPreTrustInboundPerIp - 1, "slot released");
+        var again = await Raw(0);
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == SessionManager.MaxPreTrustInboundPerIp, "released slot reused");
+        Assert.False(await ClosedByPeerAsync(again, 300));
+        var others = new List<ITcpConn>();
+        for (var v = 1; v <= 4; v++)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                others.Add(await Raw(v));
+            }
+        }
+
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == SessionManager.MaxPreTrustInbound, "total slots held");
+        var closedOthers = await Task.WhenAll(others.Select(x => ClosedByPeerAsync(x)));
+        Assert.Equal(4, closedOthers.Count(x => x));
+        Assert.Equal(SessionManager.MaxPreTrustInbound, p.B.Manager.PreTrustCount);
+        foreach (var x in first.Concat(others).Append(again))
+        {
+            x.Close();
+        }
+
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == 0, "all slots released");
+    }
+
+    [Fact]
+    public async Task R1_slot_is_released_on_session_registration_promotion_and_pending_close()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        await OpenOk(p.A, new Target.Device(p.B.Id));
+        await Kit.WaitUntilAsync(() => p.B.Manager.GetSession(p.A.Id) is not null, "B registers");
+        Assert.Equal(0, p.B.Manager.PreTrustCount);
+        await p.A.Manager.CloseAsync(p.B.Id, SessionCloseReason.Normal).WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
+        await Kit.WaitUntilAsync(() => p.B.Manager.Sessions.Value.Count == 0, "B unregisters");
+        p.A.Trust.Delete(p.B.Id);
+        p.B.Trust.Delete(p.A.Id);
+        var mine = Assert.IsType<OpenResult.Pairing>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Address(IfB.Address, p.B.Port)))).Connection;
+        var theirs = await p.B.Manager.PendingInbound.ReadAsync(Kit.Ct);
+        Assert.Equal(1, p.B.Manager.PreTrustCount);
+        theirs.ExpectComplete();
+        mine.Send(PairComplete.Instance);
+        Assert.Equal(PairComplete.Instance, await theirs.Incoming.ReadAsync(Kit.Ct));
+        Assert.NotNull(theirs.Promote());
+        Assert.Equal(0, p.B.Manager.PreTrustCount);
+        var mine2 = Assert.IsType<OpenResult.Pairing>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Address(IfB.Address, p.B.Port), Intent.Pair))).Connection;
+        var theirs2 = await p.B.Manager.PendingInbound.ReadAsync(Kit.Ct);
+        Assert.Equal(Intent.Pair, theirs2.Intent);
+        Assert.Equal(1, p.B.Manager.PreTrustCount);
+        mine2.Close();
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == 0, "pending slot released");
+    }
+
+    // ---- R2：注册时重新检查信任 ----
+
+    [Fact]
+    public async Task R2_initiator_trust_deleted_between_msg2_and_accepted_does_not_register_and_closes_with_unpaired()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var armed = 1;
+        // decide() 读取信任之后立即删除，模拟并发的解除配对
+        p.A.Trust.AfterGet = id =>
+        {
+            if (id == p.B.Id && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                p.A.Trust.Delete(id);
+            }
+        };
+        var closedOnB = new TaskCompletionSource<CloseReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = p.B.Manager.Events.Subscribe(e =>
+        {
+            if (e is SessionEvent.Closed c)
+            {
+                closedOnB.TrySetResult(c.Reason);
+            }
+        });
+        var r = await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id)));
+        Assert.Equal(new OpenFailure.Unreachable(), Assert.IsType<OpenResult.Failed>(r).Failure);
+        Assert.Equal(0, Volatile.Read(ref armed));
+        Assert.Null(p.A.Manager.GetSession(p.B.Id));
+        Assert.Empty(p.A.Manager.Sessions.Value);
+        Assert.Equal(new CloseReason.PeerClosed(SessionCloseReason.Unpaired), await Kit.Within(closedOnB.Task));
+        await Kit.WaitUntilAsync(() => p.B.Manager.Sessions.Value.Count == 0, "B unregisters");
     }
 }

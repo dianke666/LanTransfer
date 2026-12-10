@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
@@ -189,6 +190,28 @@ data class PendingCancelEntity(
     override fun hashCode(): Int = 31 * peerId.contentHashCode() + transferId.contentHashCode()
 }
 
+/** 传输记录列表用：一个文件行加上所属任务的列（任务列以 t_ 前缀区分）。 */
+class FileWithTaskRow(
+    @Embedded
+    val file: TransferFileEntity,
+    @ColumnInfo(name = "t_peer_id", typeAffinity = ColumnInfo.BLOB)
+    val peerId: ByteArray,
+    @ColumnInfo(name = "t_peer_name")
+    val peerName: String,
+    @ColumnInfo(name = "t_direction")
+    val direction: Int,
+    @ColumnInfo(name = "t_state")
+    val state: Int,
+    @ColumnInfo(name = "t_interrupt_reason")
+    val interruptReason: Int?,
+    @ColumnInfo(name = "t_interrupt_detail")
+    val interruptDetail: String?,
+    @ColumnInfo(name = "t_recorded_at")
+    val recordedAt: Long,
+    @ColumnInfo(name = "t_recorded_tz")
+    val recordedTz: Int,
+)
+
 @Dao
 interface LanTransferDao {
     // ---- schema_meta ----
@@ -230,7 +253,11 @@ interface LanTransferDao {
     @Query("UPDATE text_message SET status = :status WHERE peer_id = :peerId AND message_id = :msgId")
     fun updateTextStatus(peerId: ByteArray, msgId: ByteArray, status: Int)
 
-    @Query("SELECT * FROM text_message ORDER BY recorded_at ASC, seq ASC LIMIT :limit")
+    /** 最新的 [limit] 条文字记录（按 recorded_at、seq 取最新，结果仍按升序返回，需求 20.2）。 */
+    @Query(
+        "SELECT * FROM (SELECT * FROM text_message ORDER BY recorded_at DESC, seq DESC LIMIT :limit) " +
+            "ORDER BY recorded_at ASC, seq ASC",
+    )
     fun listTexts(limit: Int): List<TextMessageEntity>
 
     @Query("DELETE FROM text_message WHERE seq = :seq")
@@ -261,6 +288,16 @@ interface LanTransferDao {
     @Query("SELECT * FROM transfer_file")
     fun allFiles(): List<TransferFileEntity>
 
+    /** 最新的 [limit] 个文件行及其所属任务（按任务 recorded_at、文件 seq 取最新，降序返回）。 */
+    @Query(
+        "SELECT f.*, t.peer_id AS t_peer_id, t.peer_name AS t_peer_name, t.direction AS t_direction, " +
+            "t.state AS t_state, t.interrupt_reason AS t_interrupt_reason, t.interrupt_detail AS t_interrupt_detail, " +
+            "t.recorded_at AS t_recorded_at, t.recorded_tz AS t_recorded_tz " +
+            "FROM transfer_file f INNER JOIN transfer_task t ON t.transfer_id = f.transfer_id " +
+            "ORDER BY t.recorded_at DESC, f.seq DESC LIMIT :limit",
+    )
+    fun recentFilesWithTask(limit: Int): List<FileWithTaskRow>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun upsertFile(entity: TransferFileEntity)
 
@@ -278,6 +315,19 @@ interface LanTransferDao {
 
     @Query("DELETE FROM transfer_task")
     fun clearTasks()
+
+    @Query("SELECT * FROM transfer_task WHERE peer_id = :peerId ORDER BY recorded_at DESC LIMIT :limit")
+    fun recentTasksForPeer(peerId: ByteArray, limit: Int): List<TransferTaskEntity>
+
+    // ---- 按对端删除（设备列表“删除会话”） ----
+    @Query("DELETE FROM text_message WHERE peer_id = :peerId")
+    fun deleteTextsForPeer(peerId: ByteArray)
+
+    @Query("DELETE FROM transfer_file WHERE transfer_id IN (SELECT transfer_id FROM transfer_task WHERE peer_id = :peerId)")
+    fun deleteFilesForPeer(peerId: ByteArray)
+
+    @Query("DELETE FROM transfer_task WHERE peer_id = :peerId")
+    fun deleteTasksForPeer(peerId: ByteArray)
 
     // ---- pending_cancel ----
     @Insert(onConflict = OnConflictStrategy.IGNORE)

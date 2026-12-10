@@ -1,6 +1,5 @@
 package com.lantransfer.app.ui.screens
 
-import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -58,7 +57,7 @@ fun SettingsScreen(
     state: MainUiState,
     onSetTheme: (ThemeMode) -> Unit,
     onSaveDeviceName: (String) -> String?,
-    onSelectReceiveTreeUri: (android.net.Uri) -> String?,
+    onSelectReceiveTreeUri: (android.net.Uri, (String?) -> Unit) -> Unit,
     onOpenReceiveDir: () -> Unit,
     onSetAutoCopy: (Boolean) -> Unit,
     onSetBackgroundReceive: (Boolean) -> Unit,
@@ -80,11 +79,8 @@ fun SettingsScreen(
 
     val dirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            runCatching {
-                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                ctx.contentResolver.takePersistableUriPermission(uri, flags)
-            }
-            dirError = onSelectReceiveTreeUri(uri)
+            // 持久化授权与探写在 ViewModel 的 IO 线程完成，结果回到主线程（A16）
+            onSelectReceiveTreeUri(uri) { err -> dirError = err }
         }
     }
 

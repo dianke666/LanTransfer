@@ -7,7 +7,10 @@ import com.lantransfer.protocol.DecodeBatch
 import com.lantransfer.protocol.EncodeResult
 import com.lantransfer.protocol.FrameDecoder
 import com.lantransfer.protocol.FrameEncoder
+import com.lantransfer.protocol.FrameGate
+import com.lantransfer.protocol.FrameHeader
 import com.lantransfer.protocol.Heartbeat
+import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageType
 import com.lantransfer.protocol.PairComplete
 import com.lantransfer.protocol.ProtocolMessage
@@ -70,6 +73,8 @@ class Connection internal constructor(
     private val clock: Clock,
     parentScope: CoroutineScope,
     private val timings: SessionTimings = SessionTimings(),
+    /** 握手时协商的 intent：只有 SESSION 的发起方连接在收到 SESSION_RESULT(ACCEPTED) 时切换为 Active（R4）。 */
+    private val intent: Intent = Intent.SESSION,
 ) {
     private val job = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + job)
@@ -94,6 +99,13 @@ class Connection internal constructor(
     @Volatile
     private var heartbeatQueued = false
 
+    /** 配对状态机正在等待 PAIR_COMPLETE（接收方 / 显示方进入 AwaitingComplete，D3）；只有这时收到的 PAIR_COMPLETE 才切换为 Active。 */
+    @Volatile
+    private var completeExpected = false
+
+    /** Pending 阶段已交付的消息数（只在读循环中访问）。 */
+    private var pendingDelivered = 0
+
     private class Outgoing(val message: ProtocolMessage?, val closeAfter: CloseReason?)
 
     val state: StateFlow<ConnState> get() = stateFlow
@@ -115,6 +127,11 @@ class Connection internal constructor(
 
     /** Pending → Active（SESSION_RESULT(ACCEPTED) 或配对完成）。 */
     fun activate(): Boolean = stateFlow.compareAndSet(ConnState.Pending, ConnState.Active)
+
+    /** 配对状态机已进入 AwaitingComplete：之后收到的 PAIR_COMPLETE 由读循环切换为 Active。须在发出让对方发送 PAIR_COMPLETE 的消息之前调用。 */
+    internal fun expectPairComplete() {
+        completeExpected = true
+    }
 
     /** 入队一条消息；连接正在关闭或已关闭时返回 false。 */
     fun enqueue(msg: ProtocolMessage, priority: Priority): Boolean {
@@ -182,6 +199,7 @@ class Connection internal constructor(
 
     private suspend fun readLoop() {
         val decoder = FrameDecoder(version)
+        decoder.gate = pendingGate
         val buf = ByteArray(READ_BUFFER)
         while (true) {
             val n = reader.readSome(buf)
@@ -206,10 +224,41 @@ class Connection internal constructor(
             lastReceivedMs = clock.monotonicMs()
             if (!dispatch(m)) return false
         }
+        batch.rejected?.let { h ->
+            rejectPending(h)
+            return false
+        }
         val e = batch.error ?: return true
         terminate(CloseReason.ProtocolError(e.toString()))
         return false
     }
+
+    /**
+     * Pending 阶段在帧头就检查（R1）：类型不在白名单或载荷超过 PENDING_MAX_PAYLOAD 时拒绝，不缓存载荷。
+     * 本次输入中排在前面、尚未分发的消息会让连接切换为 Active 时照常放行（与 [dispatch] 的判断一致）。
+     */
+    private val pendingGate = FrameGate { h, decoded ->
+        stateFlow.value != ConnState.Pending || decoded.any { activates(it) } ||
+            (h.type in PENDING_ALLOWED && h.length <= PENDING_MAX_PAYLOAD)
+    }
+
+    /** 帧头被 [pendingGate] 拒绝：白名单以外的类型按 Pending 违规处理（同 [dispatch]），超长按协议错误关闭。 */
+    private fun rejectPending(h: FrameHeader) {
+        if (closing.get()) return
+        if (h.type !in PENDING_ALLOWED) {
+            sendAndClose(SessionResult(SessionResultCode.NOT_TRUSTED), CloseReason.PendingViolation)
+        } else {
+            terminate(CloseReason.ProtocolError("frame too large while pending"))
+        }
+    }
+
+    /**
+     * 由读循环原子地切换为 Active 的消息，使对方紧随其后的应用消息不会被当成 Pending 违规：intent 为 SESSION 的发起方收到 ACCEPTED（R4）；
+     * 接收方在等待 PAIR_COMPLETE 时收到它（之后的信任提交失败时由 PairingService 关闭连接）。配对连接的发起方由 PendingConnection.promote 切换。
+     */
+    private fun activates(m: ProtocolMessage): Boolean =
+        (role == Role.INITIATOR && intent == Intent.SESSION && m is SessionResult && m.result == SessionResultCode.ACCEPTED) ||
+            (m === PairComplete && role == Role.RESPONDER && completeExpected)
 
     private fun dispatch(m: ProtocolMessage): Boolean {
         if (closing.get()) return false
@@ -226,11 +275,18 @@ class Connection internal constructor(
                 sendAndClose(SessionResult(SessionResultCode.NOT_TRUSTED), CloseReason.PendingViolation)
                 return false
             }
-            // 由读循环原子地切换为 Active，使对方紧随其后的应用消息不会被当成 Pending 违规：
-            // 发起方收到 ACCEPTED；接收方收到 PAIR_COMPLETE（之后的信任提交失败时由 PairingService 关闭连接）
-            val activates = (role == Role.INITIATOR && m is SessionResult && m.result == SessionResultCode.ACCEPTED) ||
-                (role == Role.RESPONDER && m === PairComplete)
-            if (activates) activate()
+            // Pending 阶段的合法消息只有寥寥几条（配对 4–5 条、SESSION_RESULT 1 条）：超过上限即按协议错误关闭，
+            // 对方无法在无人读取的 Pending 连接上堆积数据（D3）
+            if (++pendingDelivered > PENDING_INBOX_LIMIT) {
+                terminate(CloseReason.ProtocolError("too many messages while pending"))
+                return false
+            }
+            // 配对状态机不在等待 PAIR_COMPLETE 时（例如接收方仍在等用户确认）收到 PAIR_COMPLETE：协议错误（D3）
+            if (m === PairComplete && !(role == Role.RESPONDER && completeExpected)) {
+                terminate(CloseReason.ProtocolError("unexpected PAIR_COMPLETE"))
+                return false
+            }
+            if (activates(m)) activate()
         }
         inbox.trySend(m)
         return true
@@ -323,6 +379,12 @@ class Connection internal constructor(
 
     internal companion object {
         const val READ_BUFFER = 64 * 1024
+
+        /** Pending 阶段最多交付的消息数（HEARTBEAT 与 SESSION_CLOSE 不计）。 */
+        const val PENDING_INBOX_LIMIT = 32
+
+        /** Pending 阶段单帧载荷上限（R1）：白名单中最大的配对消息只有几十字节。 */
+        const val PENDING_MAX_PAYLOAD = 64 * 1024
 
         /** Pending 阶段允许的消息（C1.11 白名单，另加 HEARTBEAT 与 SESSION_CLOSE）。 */
         val PENDING_ALLOWED: Set<MessageType> = setOf(

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LanTransfer.App.Services;
@@ -34,37 +35,98 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     private readonly Func<HistoryItemVm, bool, Task<DeleteFileChoice>> _confirmDeleteFile;
     private readonly Func<int, Task<bool>> _confirmClearAll;
     private readonly Action<LocateResult, StoredFileRef?, DirRef?> _handleLocateResult;
+    private readonly Action _onStoreFailed;
+
+    /// <summary>引擎任务列表变化后延迟重新读取记录的时间，合并短时间内的多次变化。</summary>
+    private static readonly TimeSpan LiveReloadDelay = TimeSpan.FromMilliseconds(300);
 
     private readonly List<HistoryItemVm> _all = [];
     private readonly List<IDisposable> _subs = [];
+    private readonly DispatcherTimer _liveReloadTimer;
+    private IDisposable? _tasksSub;
+    private EngineServices? _boundServices;
     private Dictionary<TransferId, TaskState> _liveStates = new();
+    private HashSet<(TransferId Id, TaskState State, string Files)> _liveSignature = [];
+    private int _reloadVersion;
+    private bool _disposed;
 
     public HistoryViewModel(
         AppController app,
         Action<string> showToast,
         Func<HistoryItemVm, bool, Task<DeleteFileChoice>> confirmDeleteFile,
         Func<int, Task<bool>> confirmClearAll,
-        Action<LocateResult, StoredFileRef?, DirRef?> handleLocateResult)
+        Action<LocateResult, StoredFileRef?, DirRef?> handleLocateResult,
+        Action onStoreFailed)
     {
         _app = app;
         _showToast = showToast;
         _confirmDeleteFile = confirmDeleteFile;
         _confirmClearAll = confirmClearAll;
         _handleLocateResult = handleLocateResult;
+        _onStoreFailed = onStoreFailed;
 
-        if (_app.Services is { } svc)
+        _liveReloadTimer = new DispatcherTimer { Interval = LiveReloadDelay };
+        _liveReloadTimer.Tick += (_, _) =>
         {
-            _subs.Add(svc.Files.Tasks.Subscribe(tasks =>
-            {
-                _liveStates = tasks.ToDictionary(t => t.Id, t => t.Task.State);
-                Dispatch(Reload);
-            }));
-        }
+            _liveReloadTimer.Stop();
+            Reload();
+        };
+
+        // 引擎服务在身份载入后才创建（构造时通常还是 null）：订阅 Host.Services，服务出现后再订阅任务列表
+        _subs.Add(_app.Host.Services.Subscribe(svc => Dispatch(() => BindTasks(svc))));
 
         Reload();
     }
 
+    private void BindTasks(EngineServices? svc)
+    {
+        if (_disposed || ReferenceEquals(svc, _boundServices))
+        {
+            return;
+        }
+
+        _boundServices = svc;
+        _tasksSub?.Dispose();
+        _tasksSub = svc?.Files.Tasks.Subscribe(tasks => Dispatch(() => OnLiveTasks(tasks)));
+    }
+
+    /// <summary>
+    /// 任务状态或文件状态变化时才重新读取记录（进度刷新每秒数次，只改变已传输字节数，不影响记录页显示），
+    /// 并合并短时间内的多次变化。
+    /// </summary>
+    private void OnLiveTasks(ValueList<TransferTaskView> tasks)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var signature = tasks
+            .Select(t => (t.Id, t.Task.State, string.Join(",", t.Task.Files.Select(f => (int)f.State))))
+            .ToHashSet();
+        _liveStates = tasks.ToDictionary(t => t.Id, t => t.Task.State);
+        if (signature.SetEquals(_liveSignature))
+        {
+            return;
+        }
+
+        _liveSignature = signature;
+        if (!IsPageActive)
+        {
+            return;
+        }
+
+        // 节流而不是去抖：计时器已在运行时不重新计时，频繁变化（例如多文件传输中逐个完成）时仍每 300 ms 刷新一次
+        if (!_liveReloadTimer.IsEnabled)
+        {
+            _liveReloadTimer.Start();
+        }
+    }
+
     public ObservableCollection<HistoryItemVm> Items { get; } = [];
+
+    /// <summary>“传输记录”页当前是否可见。不可见时只记下任务变化，切换到该页时由 MainViewModel 调用 Reload。</summary>
+    public bool IsPageActive { get; set; }
 
     [ObservableProperty]
     private HistoryFilter _filter = HistoryFilter.All;
@@ -104,13 +166,33 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         };
     }
 
+    /// <summary>在后台线程读取最新的 10,000 条记录，读完后在界面线程替换列表；较早发起的读取结果被丢弃。</summary>
     public void Reload()
     {
+        var version = ++_reloadVersion;
+        _ = Task.Run(() =>
+        {
+            var result = _app.HistoryStore.List(10_000);
+            Dispatch(() =>
+            {
+                if (_disposed || version != _reloadVersion)
+                {
+                    return;
+                }
+
+                ApplyRecords(result);
+            });
+        });
+    }
+
+    private void ApplyRecords(ListResult<HistoryRecord> result)
+    {
         _all.Clear();
-        switch (_app.HistoryStore.List(10_000))
+        switch (result)
         {
             case ListResult<HistoryRecord>.Failed:
                 HasStoreError = true;
+                _onStoreFailed();
                 break;
             case ListResult<HistoryRecord>.Ok ok:
                 HasStoreError = false;
@@ -266,7 +348,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
 
         if (item.IsText && item.TextRecordId is { } rid)
         {
-            _app.HistoryStore.Delete(rid);
+            ReportIfFailed(await Task.Run(() => _app.HistoryStore.Delete(rid)));
             if (item.TextKey is { } key && _app.Services is { } svc)
             {
                 await svc.Text.ForgetAsync(new HashSet<TextKey> { key });
@@ -320,7 +402,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
             }
         }
 
-        _app.HistoryStore.DeleteFileRecord(tid, item.FileIndex);
+        ReportIfFailed(await Task.Run(() => _app.HistoryStore.DeleteFileRecord(tid, item.FileIndex)));
         Reload();
     }
 
@@ -336,21 +418,34 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         if (_app.Services is { } svc)
         {
             await svc.Files.AbandonAllAsync();
-            _app.HistoryStore.ClearAll();
+            ReportIfFailed(await Task.Run(_app.HistoryStore.ClearAll));
             await svc.Text.ForgetAllAsync();
         }
         else
         {
-            _app.HistoryStore.ClearAll();
+            ReportIfFailed(await Task.Run(_app.HistoryStore.ClearAll));
         }
 
         Reload();
+    }
+
+    /// <summary>删除或清空记录失败时显示“记录读写失败”横幅（20.8）。</summary>
+    private void ReportIfFailed(StoreResult result)
+    {
+        if (result is StoreResult.Failed)
+        {
+            _onStoreFailed();
+        }
     }
 
     private static void Dispatch(Action a) => Application.Current?.Dispatcher.BeginInvoke(a);
 
     public void Dispose()
     {
+        _disposed = true;
+        _liveReloadTimer.Stop();
+        _tasksSub?.Dispose();
+        _tasksSub = null;
         foreach (var s in _subs)
         {
             s.Dispose();

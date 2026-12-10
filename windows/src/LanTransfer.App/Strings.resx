@@ -89,6 +89,7 @@
   <data name="btn_qr_pair" xml:space="preserve"><value>二维码配对</value></data>
   <data name="btn_manual_connect" xml:space="preserve"><value>手动连接</value></data>
   <data name="btn_unpair" xml:space="preserve"><value>解除配对</value></data>
+  <data name="btn_delete_conversation" xml:space="preserve"><value>删除会话</value></data>
   <data name="btn_repair_pair" xml:space="preserve"><value>重新配对</value></data>
   <data name="btn_open_file" xml:space="preserve"><value>打开文件</value></data>
   <data name="btn_reveal_in_folder" xml:space="preserve"><value>打开所在位置</value></data>
@@ -101,6 +102,8 @@
   <data name="btn_clear_history" xml:space="preserve"><value>清空记录</value></data>
   <data name="btn_clear" xml:space="preserve"><value>清空</value></data>
   <data name="btn_repair_firewall" xml:space="preserve"><value>修复防火墙规则</value></data>
+  <data name="toast_unexpected_error" xml:space="preserve"><value>程序出现意外错误，已记录到日志。</value></data>
+  <data name="dialog_startup_failed" xml:space="preserve"><value>程序启动失败，详细信息已记录到日志。</value></data>
   <data name="btn_open_notification_settings" xml:space="preserve"><value>去开启</value></data>
   <data name="btn_receive_dir_settings" xml:space="preserve"><value>去设置</value></data>
   <data name="btn_open_main_window" xml:space="preserve"><value>打开主窗口</value></data>
@@ -195,12 +198,15 @@
   <data name="toast_pair_busy" xml:space="preserve"><value>对方正忙</value></data>
   <data name="toast_pair_failed" xml:space="preserve"><value>配对失败，请重试</value></data>
   <data name="toast_delete_local_failed" xml:space="preserve"><value>本地文件删除失败，记录已保留。</value></data>
+  <data name="toast_conversation_deleted" xml:space="preserve"><value>会话已删除</value></data>
   <data name="toast_pending_cancel_failed" xml:space="preserve"><value>取消通知可能无法送达对方。</value></data>
   <data name="dialog_text_too_long" xml:space="preserve"><value>文字超过长度上限（1 MB），无法直接发送。可以改为以 .txt 文件发送。</value></data>
   <data name="dialog_unpaired_surrogate" xml:space="preserve"><value>文本包含无法编码的字符</value></data>
   <data name="dialog_unpaired_surrogate_desc" xml:space="preserve"><value>可以选择将无法编码的字符替换为占位符（）后继续发送，或取消发送。</value></data>
   <data name="dialog_unpair_title" xml:space="preserve"><value>确认解除配对</value></data>
   <data name="dialog_unpair_desc" xml:space="preserve"><value>解除与“{0}”的配对后，将删除其信任信息与自动接收设置，并停止进行中的传输。</value></data>
+  <data name="dialog_delete_conversation_title" xml:space="preserve"><value>删除会话</value></data>
+  <data name="dialog_delete_conversation_desc" xml:space="preserve"><value>将解除与“{0}”的配对，并删除与其的全部文字和文件记录，已接收的文件不受影响。之后需要重新配对才能再次传输。</value></data>
   <data name="dialog_delete_file_title" xml:space="preserve"><value>删除文件记录</value></data>
   <data name="dialog_delete_file_desc" xml:space="preserve"><value>是否同时删除本机保存的文件？</value></data>
   <data name="dialog_delete_interrupted" xml:space="preserve"><value>删除此记录将取消整个传输任务，任务中未完成的文件不再继续传输。</value></data>

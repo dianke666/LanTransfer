@@ -46,11 +46,19 @@ public sealed class RecordingClipboard(string? initial = null) : IClipboard
 
     public bool FailWrites { get; set; }
 
+    /// <summary>为 true 时 WriteTextAsync 抛出异常（模拟端口实现的意外错误）。</summary>
+    public bool ThrowOnWrite { get; set; }
+
     public Task<ClipRead> ReadTextAsync(CancellationToken ct = default) =>
         Task.FromResult<ClipRead>(FailReads ? new ClipRead.Failed() : Content is { } s ? new ClipRead.Text(s) : new ClipRead.NoText());
 
     public Task<ClipWrite> WriteTextAsync(string s, CancellationToken ct = default)
     {
+        if (ThrowOnWrite)
+        {
+            throw new InvalidOperationException("injected clipboard failure");
+        }
+
         lock (_writes)
         {
             _writes.Add(s);

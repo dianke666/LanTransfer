@@ -4,6 +4,9 @@ import LanTransferProtocol
 
 /// 配对协调服务（actor）：驱动 `PairingReducer` 与 `PairingTokenRegistry`，处理点选 SAS 配对、二维码配对与解除信任。
 public actor PairingService {
+    /// 入站配对连接在握手后这么久仍未发来请求时关闭（与 Android/Windows 的 REQUEST_WAIT_MS 一致）。
+    public static let requestWaitMs: Int64 = 10_000
+
     private let sessionManager: SessionManager
     private let trustStore: any TrustStore
     private let notifier: any Notifier
@@ -16,6 +19,8 @@ public actor PairingService {
     private var state = PairingState()
     private var connections: [ConnId: PendingConnection] = [:]
     private var readerTasks: [ConnId: Task<Void, Never>] = [:]
+    /// 尚未收到第一条请求（PAIR_REQUEST / QR_PAIR_REQUEST）的入站配对连接。
+    private var awaitingRequest: Set<ConnId> = []
     private var stagedTrust: [DeviceId: PeerInfo] = [:]
     private var connectCancel: (@Sendable () -> Void)?
     private var timerTask: Task<Void, Never>?
@@ -162,10 +167,19 @@ public actor PairingService {
         await apply(.userCancel(now: clock.monotonicMs()))
     }
 
+    /// 解除配对（9.3、10.8）：删除信任（含“自动接收文件”设置），先对进行中的任务按本机取消处理（发送 TRANSFER_CANCEL(UNPAIRED)），
+    /// 再发送 SESSION_CLOSE(UNPAIRED)，与 Android/Windows 的顺序一致。
+    /// 返回删除信任的结果（R3）：删除失败时同样取消任务并关闭 Session，由调用方提示存储失败。
     public func unpair(peer: DeviceId) async -> StoreResult {
+        // R2：先让 SessionManager 拒绝与该对端登记 Session，再删除信任：与正在进行的建连交错时也不会留下 Session
+        await sessionManager.revoke(peer: peer)
         let res = await trustStore.delete(peer)
-        await sessionManager.closeSession(peer: peer, reason: .unpaired)
         await onUnpairedPeer?(peer)
+        await sessionManager.closeSession(peer: peer, reason: .unpaired)
+        if case .failed = res {
+            // 信任仍在：不再拒绝之后的会话
+            await sessionManager.unrevoke(peer: peer)
+        }
         await onTrustChanged?()
         return res
     }
@@ -173,6 +187,7 @@ public actor PairingService {
     /// 由 SessionManager 转交的入站配对连接。
     public func handleInboundPairing(_ pending: PendingConnection) async {
         connections[pending.connId] = pending
+        awaitingRequest.insert(pending.connId)
         let reader = Task { [weak self] in
             guard let first = await pending.connection.nextMessage() else {
                 await self?.handleDisconnected(pending.connId)
@@ -192,6 +207,31 @@ public actor PairingService {
             }
         }
         readerTasks[pending.connId] = reader
+        // 握手后 10 s 内仍未发来请求：关闭连接
+        let connId = pending.connId
+        Task { [weak self] in
+            do {
+                try await self?.clock.sleep(milliseconds: PairingService.requestWaitMs)
+                await self?.closeIfNoRequest(connId)
+            } catch {}
+        }
+    }
+
+    private func closeIfNoRequest(_ connId: ConnId) async {
+        guard awaitingRequest.remove(connId) != nil, let pending = connections[connId] else { return }
+        await pending.connection.close(reason: .local(.normal))
+    }
+
+    /// 对方信息；只有本机发起时记录端口（入站连接的对端端口是临时端口，不是监听端口；与 Android/Windows 一致）。
+    private func infoOf(_ pending: PendingConnection) -> PeerInfo {
+        PeerInfo(
+            deviceId: pending.peer.deviceId,
+            displayName: pending.peer.displayName,
+            deviceType: pending.peer.deviceType,
+            publicKey: pending.peer.publicKey,
+            ip: pending.peer.remoteAddr.ip,
+            port: pending.role == .initiator ? pending.peer.remoteAddr.port : nil
+        )
     }
 
     // MARK: - Internal Reducer Execution
@@ -205,7 +245,7 @@ public actor PairingService {
         let nI = rng.nextBytes(count: 32)
         await apply(.connected(
             conn: pending.connId,
-            info: pending.peer.toPeerInfo(),
+            info: infoOf(pending),
             localPublicKey: local.keyPair.publicKey,
             nI: nI,
             now: clock.monotonicMs()
@@ -233,6 +273,7 @@ public actor PairingService {
     }
 
     private func handleFirstInboundMessage(pending: PendingConnection, message: ProtocolMessage) async {
+        awaitingRequest.remove(pending.connId)
         guard let local = localIdentity else {
             await pending.connection.close(reason: .local(.normal))
             return
@@ -243,7 +284,7 @@ public actor PairingService {
             let nR = rng.nextBytes(count: 32)
             await apply(.pairRequestReceived(
                 conn: pending.connId,
-                info: pending.peer.toPeerInfo(),
+                info: infoOf(pending),
                 localPublicKey: local.keyPair.publicKey,
                 commitment: commitment,
                 nR: nR,
@@ -255,7 +296,7 @@ public actor PairingService {
             case .ok(let l): lease = l
             case .invalid: lease = nil
             }
-            await apply(.qrRequestChecked(conn: pending.connId, info: pending.peer.toPeerInfo(), lease: lease, now: now))
+            await apply(.qrRequestChecked(conn: pending.connId, info: infoOf(pending), lease: lease, now: now))
         default:
             await pending.connection.close(reason: .protocolError)
             connections.removeValue(forKey: pending.connId)
@@ -267,6 +308,7 @@ public actor PairingService {
     }
 
     private func handleDisconnected(_ connId: ConnId) async {
+        awaitingRequest.remove(connId)
         readerTasks.removeValue(forKey: connId)
         connections.removeValue(forKey: connId)
         await apply(.disconnected(conn: connId, now: clock.monotonicMs()))
@@ -275,6 +317,10 @@ public actor PairingService {
     private func apply(_ event: PairingEvent) async {
         let step = PairingReducer.reduce(state, event)
         state = step.state
+        // 接收方 / 显示方进入 AwaitingComplete：先让连接接受 PAIR_COMPLETE，再执行发出 PAIR_DECISION(ACCEPTED) / QR_PAIR_RESULT(OK) 的 effects（D3）
+        if case .awaitingComplete(_, let c, _, _, _, _) = state.session, let pending = connections[c] {
+            await pending.connection.expectPairComplete()
+        }
         await onStateChange?(deriveUiState())
         for fx in step.effects {
             await execute(fx)
@@ -285,6 +331,10 @@ public actor PairingService {
         switch effect {
         case .send(let connId, let msg):
             if let pending = connections[connId] {
+                if case .pairComplete = msg {
+                    // 发起方 / 扫描方信任已保存：先转为 Active 再发出 PAIR_COMPLETE，对方随后立即发来的应用消息不会被当成 Pending 违规
+                    await pending.connection.promoteToActive()
+                }
                 await pending.connection.send(msg, priority: .control)
             }
         case .close(let connId):
@@ -352,19 +402,21 @@ public actor PairingService {
         }
     }
 
+    /// 整条替换同一设备 ID 的旧条目（9.9）：“自动接收文件”回到默认的关闭；只有已知对方监听端口时才记录地址。
     private func persistTrust(_ info: PeerInfo) async -> Bool {
-        let existingAutoAccept = await trustStore.get(info.deviceId)?.autoAccept ?? false
         let device = TrustedDevice(
             deviceId: info.deviceId,
             displayName: info.displayName,
             deviceType: info.deviceType,
             publicKey: info.publicKey,
-            autoAccept: existingAutoAccept,
+            autoAccept: false,
             pairedAtUtcMs: clock.wallMs(),
-            lastAddress: info.ip,
+            lastAddress: info.port != nil ? info.ip : nil,
             lastPort: info.port
         )
         if case .ok = await trustStore.upsert(device) {
+            // 重新配对成功：不再拒绝与该对端的会话（R2）。连接在 promote 之前断开时也不能一直留在拒绝列表中
+            await sessionManager.unrevoke(peer: info.deviceId)
             await onTrustChanged?()
             return true
         }

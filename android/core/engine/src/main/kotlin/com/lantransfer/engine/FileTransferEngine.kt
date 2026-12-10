@@ -64,18 +64,25 @@ import com.lantransfer.protocol.ResumeState
 import com.lantransfer.protocol.TransferCancel
 import com.lantransfer.protocol.TransferCancelReason
 import com.lantransfer.protocol.TransferId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -91,6 +98,9 @@ import kotlin.coroutines.EmptyCoroutineContext
 //   actor 在入队前检查 offset 连续性与 4 MiB 窗口（违反时按 PROTOCOL_ERROR 关闭连接，E3）；写盘结果按顺序回到 actor，
 //   再交给 TransferReducer，因此 ChunkWritten 总是先于同一文件的 EndReceived。
 // - 读写盘协程运行在 [io] 上（生产环境传 Dispatchers.IO，测试用调用方的调度器）。
+// - [dispatcherReportsClose] 为 true 时（EngineHost）不直接订阅 SessionEvent.Closed，由分发器在该 Session 已收到的消息全部
+//   交给 [onMessage] 之后调用 [onSessionClosed]：关闭不会越过它之前收到的 FILE_END、FILE_RESULT 等消息（S3）。
+// - 内存中只保留全部未结束的任务与最近结束的 [TransferTimings.settledKept] 个任务；更早结束的任务移出 [tasks]，界面从 TaskStore 读取。
 
 class FileTransferEngine(
     private val sessions: SessionManager,
@@ -108,6 +118,7 @@ class FileTransferEngine(
     private val profile: FsProfile,
     private val io: CoroutineContext = EmptyCoroutineContext,
     private val timings: TransferTimings = TransferTimings(),
+    private val dispatcherReportsClose: Boolean = false,
 ) {
     private val inbox = Channel<Cmd>(Channel.UNLIMITED)
     private val tasksFlow = MutableStateFlow<List<TransferTaskView>>(emptyList())
@@ -118,6 +129,12 @@ class FileTransferEngine(
 
     /** 按创建顺序。 */
     private val entries = LinkedHashMap<TransferId, Entry>()
+
+    /** 已结束的任务，按结束的先后顺序（T6：超过 settledKept 时移出最早结束的）。 */
+    private val settled = LinkedHashSet<TransferId>()
+
+    /** 每个对端最近发出过的任务 / 文件通知（R7）：任务移出内存时不清除，删除会话时全部撤销。 */
+    private val notifiedKeys = HashMap<DeviceId, LinkedHashSet<NotifyKey>>()
     private var publishScheduled = false
     private var janitorStarted = false
 
@@ -128,7 +145,7 @@ class FileTransferEngine(
             sessions.events.collect { e ->
                 when (e) {
                     is SessionEvent.Opened -> inbox.send(Cmd.SessionOpened(e.session))
-                    is SessionEvent.Closed -> inbox.send(Cmd.SessionClosed(e.session, e.reason))
+                    is SessionEvent.Closed -> if (!dispatcherReportsClose) inbox.send(Cmd.SessionClosed(e.session, e.reason))
                 }
             }
         }
@@ -161,7 +178,15 @@ class FileTransferEngine(
         }
         val done = CompletableDeferred<TransferId>()
         inbox.send(Cmd.StartSend(session, metas.map { (ref, m) -> ref to m!! }, done))
-        return SendOfferResult.Sent(done.await())
+        val id = try {
+            done.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 创建任务时出现未预期的异常（已发出 StoreFailed 提示）：按未发出 Offer 处理，调用方保留待发送列表（T8）
+            return SendOfferResult.ConnectFailed(OpenFailure.ProtocolError)
+        }
+        return SendOfferResult.Sent(id)
     }
 
     /** 接收方点击“接收”（15.6）：固定当前接收目录（16.3），写第一个字节之前创建目录（16.14）。 */
@@ -179,7 +204,10 @@ class FileTransferEngine(
         inbox.trySend(Cmd.Cancel(id))
     }
 
-    /** “继续”（17.4、17.10）：10 s 内重新建立 Session 并交换 RESUME_STATE / RESUME_PLAN。 */
+    /**
+     * “继续”（17.4、17.10）：10 s 内重新建立 Session，之后交换 RESUME_STATE / RESUME_PLAN（接收方重算临时文件哈希不计入 10 s）。
+     * Session 建立后返回 [ResumeResult.Started]；连接阶段被取消或中止时返回 [ResumeResult.NotResumable]。
+     */
     suspend fun resume(id: TransferId): ResumeResult {
         val d = CompletableDeferred<ResumeResult>()
         inbox.send(Cmd.Resume(id, d))
@@ -198,6 +226,13 @@ class FileTransferEngine(
     /** 解除配对（Q7）：对该对端全部未结束的任务按本机取消处理，并发送 TRANSFER_CANCEL(UNPAIRED)。供 PairingService.unpair 使用。 */
     suspend fun cancelPeer(peer: DeviceId) = request { Cmd.CancelPeer(peer, it) }
 
+    /**
+     * 删除与该对端的会话（设备列表“删除会话”，D8）：对该对端未结束的任务按本机取消处理，然后把该对端的全部任务移出 [tasks]，
+     * 删除这些任务的临时文件与“以 .txt 文件发送”的缓存，并撤销它们的系统通知；已收到的文件保留。
+     * 调用方随后删除 History_Store 中该对端的记录。
+     */
+    suspend fun forgetPeer(peer: DeviceId) = request { Cmd.ForgetPeer(peer, it) }
+
     /** 分发器交来的应用消息；文件传输相关的消息返回 true。 */
     fun onMessage(session: Session, msg: ProtocolMessage): Boolean {
         when (msg) {
@@ -207,6 +242,14 @@ class FileTransferEngine(
             else -> return false
         }
         return true
+    }
+
+    /**
+     * 分发器在 [session] 已收到的消息全部交给 [onMessage] 之后调用（S3）：此后才把该 Session 上进行中的任务按断开处理。
+     * 与 [dispatcherReportsClose] 配合使用；重复调用无副作用。
+     */
+    fun onSessionClosed(session: Session) {
+        scope.launch { inbox.send(Cmd.SessionClosed(session, session.closed.await())) }
     }
 
     /** 立即运行一次 TempFileJanitor（测试与宿主使用）。 */
@@ -221,7 +264,10 @@ class FileTransferEngine(
     // ---- 命令 ----
 
     private sealed interface Cmd {
-        class StartSend(val session: Session, val files: List<Pair<SourceRef, SourceMeta>>, val done: CompletableDeferred<TransferId>) : Cmd
+        class StartSend(val session: Session, val files: List<Pair<SourceRef, SourceMeta>>, val done: CompletableDeferred<TransferId>) : Cmd {
+            /** 已创建的任务（处理中途出现异常时仍把它交给调用方，T8）。 */
+            var created: TransferId? = null
+        }
 
         class Accept(val id: TransferId) : Cmd
 
@@ -233,7 +279,10 @@ class FileTransferEngine(
 
         class ResumeOpened(val id: TransferId, val attempt: Any, val result: OpenResult, val done: CompletableDeferred<ResumeResult>?) : Cmd
 
-        class ResumeStateReady(val id: TransferId, val attempt: Any, val session: Session, val states: List<ResumeFileState>, val digests: Map<Int, Pair<Long, MessageDigest>>) : Cmd
+        /** 接收方：上一次的写盘协程已结束、它的结果都已回到 actor，可以读取文件列表并重算哈希（T5）。 */
+        class ResumeCapture(val id: TransferId, val attempt: Any, val session: Session) : Cmd
+
+        class ResumeStateReady(val id: TransferId, val attempt: Any, val session: Session, val states: List<ResumeFileState>, val digests: Map<Int, PrefixDigest>) : Cmd
 
         class ResumeTimeout(val id: TransferId, val attempt: Any) : Cmd
 
@@ -244,6 +293,8 @@ class FileTransferEngine(
         class Abandon(val id: TransferId, val done: CompletableDeferred<Unit>) : Cmd
 
         class CancelPeer(val peer: DeviceId, val done: CompletableDeferred<Unit>) : Cmd
+
+        class ForgetPeer(val peer: DeviceId, val done: CompletableDeferred<Unit>) : Cmd
 
         class Janitor(val done: CompletableDeferred<Unit>?) : Cmd
 
@@ -265,8 +316,14 @@ class FileTransferEngine(
 
         class TempReady(val receiver: Receiver, val index: Int, val ref: TempRef) : Cmd
 
+        /** 写盘协程结束时当前文件的哈希状态（与临时文件 [PrefixDigest.length] 字节对应），供下次续传复用（T1）。 */
+        class DigestKept(val receiver: Receiver, val index: Int, val digest: PrefixDigest) : Cmd
+
         data object Publish : Cmd
     }
+
+    /** 临时文件 [ref] 前 [length] 字节的哈希状态；只读，使用时先 clone。 */
+    private class PrefixDigest(val ref: TempRef, val length: Long, val md: MessageDigest)
 
     /** 一个任务的运行期状态。 */
     private inner class Entry(var task: TransferTask) {
@@ -285,18 +342,35 @@ class FileTransferEngine(
         var lastSaved: TransferTask? = null
         var lastSavedAt = Long.MIN_VALUE
 
-        /** 当前这次续传尝试的标识（过期的结果按它丢弃）与续传前的中断原因（10 s 内未完成时恢复，17.10）。 */
+        /** 当前这次续传尝试的标识（过期的结果按它丢弃）与续传前的中断原因（续传未完成时恢复，17.10）。 */
         var resumeAttempt: Any? = null
+
+        /** 接收方准备 RESUME_STATE 的协程（等待旧写盘协程、重算哈希）；续传被中止时取消。 */
         var resumeJob: Job? = null
+
+        /** 续传计时：连接阶段 10 s（17.10），Session 建立后为等待对方下一条续传消息的时限；本机重算哈希期间不计时（T1）。 */
         var resumeTimer: Job? = null
         var resumeReason: InterruptReason? = null
 
-        /** 接收方续传前预先计算的临时文件哈希：index → (长度, 哈希状态)。 */
-        var prefixDigests: Map<Int, Pair<Long, MessageDigest>> = emptyMap()
+        /** 用户点击“继续”的调用方在等的结果；连接阶段结束或续传被中止时完成（T7）。 */
+        var resumeDone: CompletableDeferred<ResumeResult>? = null
+
+        /** 接收方正在为这条 Session 准备 RESUME_STATE；同一 Session 上重复的 RESUME_REQUEST 等它准备好后一并回复。 */
+        var preparingOn: Session? = null
+
+        /** 已知的临时文件前缀哈希（index → 哈希状态）：临时文件长度不变时续传不再从头重算（T1）。 */
+        val digests = HashMap<Int, PrefixDigest>()
 
         /** 后台进度通知（21.1）。 */
         var progressNotifiedAt = Long.MIN_VALUE
         var progressShown = false
+
+        /** 已发出的任务级通知（中断提示）与文件级通知（完成、失败）；删除会话时撤销（D8）。 */
+        var transferNotified = false
+        val filesNotified = HashSet<Int>()
+
+        /** 已结束任务的快照（不再变化，发布时复用，T6）。 */
+        var settledView: TransferTaskView? = null
 
         val id: TransferId get() = task.transferId
         val peer: DeviceId get() = task.peer
@@ -307,9 +381,32 @@ class FileTransferEngine(
     private fun handle(cmd: Cmd) {
         try {
             dispatch(cmd)
-        } catch (e: RuntimeException) {
-            // 兜底（设计“处理原则”）：未预期的异常不让 actor 退出
+            trimSettled()
+        } catch (e: Exception) {
+            // 只有 scope 已取消时 CancellationException 才表示关闭；端口抛出的按这一条命令失败处理，actor 继续运行（R8）
+            if (e is CancellationException && !scope.isActive) throw e
+            // 兜底（设计“处理原则”）：未预期的异常不让 actor 退出，并完成该命令的等待方（T8）
             noticeFlow.tryEmit(TransferNotice.StoreFailed("internal error: ${e.javaClass.simpleName}"))
+            release(cmd)
+        }
+    }
+
+    /** 处理命令时出现异常：完成该命令的等待方，调用方（含在互斥锁内等待恢复的 EngineHost.startNetworking）不会一直等待。 */
+    private fun release(cmd: Cmd) {
+        when (cmd) {
+            is Cmd.StartSend -> {
+                val id = cmd.created
+                if (id != null) cmd.done.complete(id) else cmd.done.completeExceptionally(IllegalStateException("start send failed"))
+            }
+            is Cmd.Resume -> cmd.done.complete(ResumeResult.NotResumable)
+            is Cmd.ResumeOpened -> cmd.done?.complete(ResumeResult.NotResumable)
+            is Cmd.Restore -> cmd.done.complete(Unit)
+            is Cmd.AbandonAll -> cmd.done.complete(Unit)
+            is Cmd.Abandon -> cmd.done.complete(Unit)
+            is Cmd.CancelPeer -> cmd.done.complete(Unit)
+            is Cmd.ForgetPeer -> cmd.done.complete(Unit)
+            is Cmd.Janitor -> cmd.done?.complete(Unit)
+            else -> Unit
         }
     }
 
@@ -323,10 +420,18 @@ class FileTransferEngine(
             is Cmd.Cancel -> entries[cmd.id]?.let { localCancel(it, TransferCancelReason.USER) }
             is Cmd.Resume -> startResumeByUser(cmd)
             is Cmd.ResumeOpened -> onResumeOpened(cmd)
+            is Cmd.ResumeCapture -> onResumeCapture(cmd)
             is Cmd.ResumeStateReady -> onResumeStateReady(cmd)
             is Cmd.ResumeTimeout -> entries[cmd.id]?.let { e ->
                 if (e.resumeAttempt === cmd.attempt && e.task.state == TaskState.RESUMING) {
+                    // 连接阶段到期：10 s 内未能重新建立 Session，调用方显示无法连接的提示（17.10）；
+                    // Session 建立之后到期：对方没有回应续传消息。两种情况都回到“已中断”并保留临时文件
+                    val done = e.resumeDone
+                    e.resumeDone = null
+                    e.resumeAttempt = null
                     step(e, TransferEvent.ResumeFailed(e.resumeReason ?: InterruptReason.PEER_UNRESPONSIVE))
+                    // 先更新状态再完成：调用方拿到结果时任务已是“已中断”
+                    done?.complete(ResumeResult.ConnectFailed(OpenFailure.Timeout))
                 }
             }
             is Cmd.Restore -> {
@@ -337,6 +442,7 @@ class FileTransferEngine(
                 entries.values.toList().forEach { if (!it.task.state.isTerminal) localCancel(it, TransferCancelReason.USER) }
                 entries.values.toList().forEach { dispose(it) }
                 entries.clear()
+                settled.clear()
                 publish()
                 cmd.done.complete(Unit)
             }
@@ -346,6 +452,10 @@ class FileTransferEngine(
             }
             is Cmd.CancelPeer -> {
                 entries.values.filter { it.peer == cmd.peer && !it.task.state.isTerminal }.forEach { localCancel(it, TransferCancelReason.UNPAIRED) }
+                cmd.done.complete(Unit)
+            }
+            is Cmd.ForgetPeer -> {
+                forgetPeerNow(cmd.peer)
                 cmd.done.complete(Unit)
             }
             is Cmd.Janitor -> {
@@ -374,6 +484,10 @@ class FileTransferEngine(
                     save(e, force = true)
                 }
             }
+            is Cmd.DigestKept -> entries[cmd.receiver.id]?.let { e ->
+                val f = e.task.files.firstOrNull { it.index == cmd.index }
+                if (!e.task.state.isTerminal && f != null && !f.state.isTerminal) e.digests[cmd.index] = cmd.digest
+            }
             Cmd.Publish -> {
                 publishScheduled = false
                 publish()
@@ -401,6 +515,7 @@ class FileTransferEngine(
         val e = Entry(task)
         e.session = cmd.session
         entries[id] = e
+        cmd.created = id
         save(e, force = true)
         val offer = FileOffer(id, files.map { FileEntry(it.originalName, it.size.toULong(), it.mime, it.mtime) })
         e.offerTimer = timer(timings.senderOfferMs) { Cmd.OfferTimeout(id) }
@@ -413,7 +528,8 @@ class FileTransferEngine(
 
     private fun inbound(session: Session, msg: ProtocolMessage) {
         if (msg is FileOffer) {
-            onOffer(session, msg)
+            // S3：Session 关闭之后才分发到的 Offer 不创建任务（发送方已按“连接已断开”结束）
+            if (session.isOpen) onOffer(session, msg)
             return
         }
         val id = when (msg) {
@@ -432,6 +548,14 @@ class FileTransferEngine(
         // 只有该任务的对端才能操作它
         val e = entries[id]?.takeIf { it.peer == session.peer.deviceId }
         if (e == null) {
+            // R6：已移出内存（T6）或应用重启过的已结束任务，按 TaskStore 中的记录回复续传请求，与内存中已结束的任务相同
+            if (msg is ResumeRequest) {
+                val stored = store.get(id)?.takeIf { it.peer == session.peer.deviceId && it.state.isTerminal }
+                if (stored != null) {
+                    answerSettled(session, stored, msg)
+                    return
+                }
+            }
             // E3：未知任务的 FILE_*、RESUME_* 回复 UNKNOWN_TRANSFER；TRANSFER_CANCEL、FILE_ACK、FILE_RESULT、FILE_OFFER_REPLY 忽略
             when (msg) {
                 is FileChunk, is FileEnd, is FileReadFailed, is ResumeRequest, is ResumeState, is ResumePlan ->
@@ -441,15 +565,7 @@ class FileTransferEngine(
             return
         }
         if (e.task.state.isTerminal) {
-            // 迟到的消息忽略。已结束的任务被请求续传时：本机作为接收方已完成（对方没收到最后的 FILE_RESULT）→ 回复全部已结束的
-            // RESUME_STATE，对方据此全部 SKIP 并完成；其他情况告知对方已取消。
-            if (msg is ResumeRequest && e.task.direction == Direction.RECEIVE && e.task.state == TaskState.COMPLETED) {
-                session.send(ResumeState(id, e.task.files.map { f ->
-                    ResumeFileState(f.index.toUInt(), if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
-                }))
-            } else if (msg is ResumeRequest || msg is ResumeState) {
-                session.send(TransferCancel(id, TransferCancelReason.USER))
-            }
+            answerSettled(session, e.task, msg)
             return
         }
         when (msg) {
@@ -462,10 +578,25 @@ class FileTransferEngine(
             is FileResult -> if (e.session === session) step(e, TransferEvent.ResultReceived(msg.fileIndex.toInt(), msg.status, msg.detail))
             is TransferCancel -> step(e, TransferEvent.PeerCancelled(msg.reason))
             is FileChunk, is FileEnd, is FileReadFailed -> if (e.session === session) onWireFileMessage(e, session, msg)
-            is ResumeRequest -> onResumeRequest(e, session)
-            is ResumeState -> onResumeState(e, session, msg)
+            // 已关闭的 Session 上的续传请求不再开始交换（回复无法送达）
+            is ResumeRequest -> if (session.isOpen) onResumeRequest(e, session)
+            is ResumeState -> if (session.isOpen) onResumeState(e, session, msg)
             is ResumePlan -> onResumePlan(e, session, msg)
             else -> Unit
+        }
+    }
+
+    /**
+     * 已结束的任务 [t]（在内存中，或 R6 从 TaskStore 读出）收到的消息：迟到的消息忽略。被请求续传时：本机作为接收方已完成
+     * （对方没收到最后的 FILE_RESULT）→ 回复全部已结束的 RESUME_STATE，对方据此全部 SKIP 并完成；其他情况告知对方已取消。
+     */
+    private fun answerSettled(session: Session, t: TransferTask, msg: ProtocolMessage) {
+        if (msg is ResumeRequest && t.direction == Direction.RECEIVE && t.state == TaskState.COMPLETED) {
+            session.send(ResumeState(t.transferId, t.files.map { f ->
+                ResumeFileState(f.index.toUInt(), if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
+            }))
+        } else if (msg is ResumeRequest || msg is ResumeState) {
+            session.send(TransferCancel(t.transferId, TransferCancelReason.USER))
         }
     }
 
@@ -488,6 +619,7 @@ class FileTransferEngine(
         val e = Entry(task)
         e.session = session
         entries[offer.transferId] = e
+        if (state.isTerminal) settled += offer.transferId
         save(e, force = true)
         when (decision) {
             is PrecheckDecision.Reject -> session.send(FileOfferReply(offer.transferId, decision.reply))
@@ -499,6 +631,7 @@ class FileTransferEngine(
                 e.offerTimer = timer(timings.receiverOfferMs) { Cmd.OfferTimeout(offer.transferId) }
                 if (lifecycle.background.value) {
                     notifier.request(NotifyKey.Transfer(offer.transferId), task.peerName, RequestKind.FILE_OFFER, files.size)
+                    rememberNotified(peer, NotifyKey.Transfer(offer.transferId))
                     e.requestShown = true
                 }
             }
@@ -572,24 +705,30 @@ class FileTransferEngine(
     private fun onReceiverEvent(cmd: Cmd.ReceiverEvent) {
         val e = entries[cmd.receiver.id] ?: return
         val ev = cmd.event
-        // 断开后写盘协程仍可能完成提交：文件已经以最终名称保存，按已完成记录（否则续传会重复接收）
-        val committed = (ev as? TransferEvent.VerifyDone)?.outcome as? VerifyOutcome.Committed
-        if (ev is TransferEvent.VerifyDone && committed != null && e.task.state == TaskState.INTERRUPTED) {
-            val pos = e.task.files.indexOfFirst { it.index == ev.index && it.state == FileState.VERIFYING }
-            if (pos >= 0) {
-                val o = committed
-                val f = e.task.files[pos]
-                e.task = e.task.copy(files = e.task.files.toMutableList().also { it[pos] = f.copy(state = FileState.COMPLETED, persisted = f.size, finalName = o.finalName, fullPath = o.fullPath, storedRef = o.storedRef) })
-                save(e, force = true)
-                publish()
-            }
+        if (e.task.state == TaskState.RUNNING) {
+            // 传输中只接受当前写盘协程的结果（续传前已等旧的写盘协程结束，见 prepareResumeState）
+            if (e.receiver === cmd.receiver) step(e, ev)
             return
         }
-        if (e.receiver !== cmd.receiver) return
-        step(e, ev)
+        // 写盘协程的提交结果晚于断开、取消或新一轮续传到达（T5）：文件已经以最终名称保存，只要它在当前任务中尚未结束，
+        // 就按已完成记录（否则续传会把它再收一遍，取消后文件也会留在记录之外）
+        val vd = ev as? TransferEvent.VerifyDone ?: return
+        val committed = vd.outcome as? VerifyOutcome.Committed ?: return
+        val pos = e.task.files.indexOfFirst { it.index == vd.index }
+        if (pos < 0 || e.task.files[pos].state.isTerminal) return
+        val before = e.task
+        val f = before.files[pos]
+        val done = f.copy(state = FileState.COMPLETED, persisted = f.size, finalName = committed.finalName, fullPath = committed.fullPath, storedRef = committed.storedRef)
+        e.task = before.copy(files = before.files.toMutableList().also { it[pos] = done })
+        e.digests.remove(vd.index)
+        afterStep(e, before, vd)
     }
 
     // ---- 续传 ----
+    //
+    // 计时（T1）：用户点击“继续”后 10 s 内必须重新建立 Session（17.10）；Session 建立之后，等待对方下一条续传消息
+    // （RESUME_STATE / RESUME_PLAN）的时限为 resumeStepMs，发送方等待 RESUME_STATE 时按接收方待重算哈希的字节数延长；
+    // 接收方本机重算临时文件哈希期间不计时，续传被中止时取消重算。
 
     private fun startResumeByUser(cmd: Cmd.Resume) {
         val e = entries[cmd.id]
@@ -602,13 +741,41 @@ class FileTransferEngine(
         if (!cmd.done.isCompleted && e.task.state != TaskState.RESUMING) cmd.done.complete(ResumeResult.NotResumable)
     }
 
-    /** 用户点击“继续”：在 10 s 预算内重新建立 Session。 */
+    /** 用户点击“继续”：在 10 s 预算内重新建立 Session。连接协程不随续传中止而取消，它的结果按 attempt 丢弃。 */
     private fun openForResume(e: Entry, done: CompletableDeferred<ResumeResult>?) {
         val attempt = Any()
+        val id = e.id
+        val peer = e.peer
         e.resumeAttempt = attempt
+        e.resumeDone = done
+        armResumeTimer(e, attempt, timings.resumeMs)
+        scope.launch {
+            val r = try {
+                sessions.open(Target.Device(peer))
+            } catch (x: CancellationException) {
+                throw x
+            } catch (x: Exception) {
+                OpenResult.Failed(OpenFailure.Unreachable)
+            }
+            inbox.send(Cmd.ResumeOpened(id, attempt, r, done))
+        }
+    }
+
+    private fun armResumeTimer(e: Entry, attempt: Any, ms: Long) {
         e.resumeTimer?.cancel()
-        e.resumeTimer = timer(timings.resumeMs) { Cmd.ResumeTimeout(e.id, attempt) }
-        e.resumeJob = scope.launch { inbox.send(Cmd.ResumeOpened(e.id, attempt, sessions.open(Target.Device(e.peer)), done)) }
+        val id = e.id
+        e.resumeTimer = timer(ms) { Cmd.ResumeTimeout(id, attempt) }
+    }
+
+    private fun stopResumeTimer(e: Entry) {
+        e.resumeTimer?.cancel()
+        e.resumeTimer = null
+    }
+
+    /** 发送方等待 RESUME_STATE 的时限：接收方先要重算未完成文件的临时文件哈希（长度最多为已确认字节数加一个窗口）。 */
+    private fun stateWaitMs(e: Entry): Long {
+        val bytes = e.task.files.filter { !it.state.isTerminal }.sumOf { minOf(it.size, it.persisted + timings.windowBytes) }
+        return timings.resumeStepMs + bytes / timings.prefixHashBytesPerSec.coerceAtLeast(1) * 1000
     }
 
     private fun onResumeOpened(cmd: Cmd.ResumeOpened) {
@@ -618,11 +785,18 @@ class FileTransferEngine(
             cmd.done?.complete(ResumeResult.NotResumable)
             return
         }
+        e.resumeDone = null
         when (val r = cmd.result) {
             is OpenResult.Ok -> {
+                // Session 已重新建立：10 s 预算到此为止（17.10）
+                stopResumeTimer(e)
                 e.session = r.session
                 if (e.task.direction == Direction.SEND) {
-                    if (!r.session.send(ResumeRequest(e.id))) step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
+                    if (!r.session.send(ResumeRequest(e.id))) {
+                        step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
+                    } else {
+                        armResumeTimer(e, cmd.attempt, stateWaitMs(e))
+                    }
                 } else {
                     prepareResumeState(e, r.session, cmd.attempt)
                 }
@@ -640,9 +814,20 @@ class FileTransferEngine(
         }
     }
 
+    /**
+     * 任务仍按“传输中”绑定在已关闭的旧 Session 上，而对方已在新的 Session 上发来续传消息（旧 Session 的关闭还没处理到）：
+     * 先按断开处理，再按“已中断”响应。
+     */
+    private fun detachStale(e: Entry, session: Session) {
+        if (e.task.state == TaskState.RUNNING && e.session !== session && e.session?.isOpen != true) {
+            step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
+        }
+    }
+
     /** 对方发来 RESUME_REQUEST：本机是接收方，回复 RESUME_STATE（17.4，不需要再次确认）。 */
     private fun onResumeRequest(e: Entry, session: Session) {
         if (e.task.direction != Direction.RECEIVE) return
+        detachStale(e, session)
         when (e.task.state) {
             TaskState.INTERRUPTED -> {
                 e.resumeReason = e.task.interrupt?.reason
@@ -650,69 +835,111 @@ class FileTransferEngine(
                 e.resumeAttempt = attempt
                 e.session = session
                 stepWith(e, TransferEvent.ResumeRequested) { f -> if (f != TransferEffect.StartResume) execute(e, f) }
-                e.resumeTimer = timer(timings.resumeMs) { Cmd.ResumeTimeout(e.id, attempt) }
                 prepareResumeState(e, session, attempt)
             }
             TaskState.RESUMING -> {
-                // 双方同时点击“继续”：用对方的这条 Session 回复
+                // 正在为这条 Session 准备 RESUME_STATE：准备好后一并回复
+                if (e.preparingOn === session) return
+                // 双方同时点击“继续”，或对方重发了请求：用对方的这条 Session 回复
                 val attempt = Any()
                 e.resumeAttempt = attempt
                 e.session = session
+                e.resumeDone?.complete(ResumeResult.Started)
+                e.resumeDone = null
                 prepareResumeState(e, session, attempt)
             }
             else -> Unit
         }
     }
 
-    /** 接收方：在 io 上读取临时文件长度并预先计算其哈希（之后续传从这里接着计算），再回到 actor 发送 RESUME_STATE。 */
+    /**
+     * 接收方准备 RESUME_STATE：先等上一次的写盘协程写完已收到的数据、它的结果（如迟到的提交）回到 actor（T5），
+     * 再读取文件列表并在 io 上重算临时文件哈希。本机计算期间不计时。
+     */
     private fun prepareResumeState(e: Entry, session: Session, attempt: Any) {
+        stopResumeTimer(e)
+        e.resumeJob?.cancel()
         e.checkingPrefix = true
+        e.preparingOn = session
         publish()
+        val previous = e.receiver?.job
+        val id = e.id
+        e.resumeJob = scope.launch {
+            previous?.join()
+            inbox.send(Cmd.ResumeCapture(id, attempt, session))
+        }
+    }
+
+    private fun onResumeCapture(cmd: Cmd.ResumeCapture) {
+        val e = entries[cmd.id] ?: return
+        if (e.resumeAttempt !== cmd.attempt || e.task.state != TaskState.RESUMING) return
         val files = e.task.files
-        val previous = e.receiver
+        val known = HashMap(e.digests)
         e.resumeJob = scope.launch(io) {
-            previous?.job?.join() // 先等上一次的写盘协程写完已收到的数据
             val states = ArrayList<ResumeFileState>(files.size)
-            val digests = HashMap<Int, Pair<Long, MessageDigest>>()
+            val digests = HashMap<Int, PrefixDigest>()
             for (f in files) {
                 val u = f.index.toUInt()
                 if (f.state.isTerminal) {
                     states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
                     continue
                 }
-                val temp = f.tempRef
-                val hashed = temp?.let { hashTemp(it, null) }
-                if (temp == null || hashed == null) {
+                val d = f.tempRef?.let { prefixOf(it, known[f.index]) }
+                if (d == null) {
                     states += ResumeFileState(u, ResumeFileStatus.NONE, 0u)
                 } else {
-                    digests[f.index] = hashed
-                    states += ResumeFileState(u, ResumeFileStatus.PARTIAL, hashed.first.toULong())
+                    digests[f.index] = d
+                    states += ResumeFileState(u, ResumeFileStatus.PARTIAL, d.length.toULong())
                 }
             }
-            inbox.send(Cmd.ResumeStateReady(e.id, attempt, session, states, digests))
+            inbox.send(Cmd.ResumeStateReady(cmd.id, cmd.attempt, cmd.session, states, digests))
         }
+    }
+
+    /** 临时文件 [ref] 全部内容的哈希：长度与已知的哈希状态一致时直接复用，否则从头重算；读不出时为 null（E4：按 NONE 处理）。 */
+    private suspend fun prefixOf(ref: TempRef, known: PrefixDigest?): PrefixDigest? {
+        if (known != null && known.ref == ref) {
+            val length = try {
+                storage.length(ref)
+            } catch (x: CancellationException) {
+                throw x
+            } catch (x: Exception) {
+                null
+            }
+            if (length == known.length) return known
+        }
+        return hashTemp(ref, null)?.let { (n, md) -> PrefixDigest(ref, n, md) }
     }
 
     private fun onResumeStateReady(cmd: Cmd.ResumeStateReady) {
         val e = entries[cmd.id] ?: return
         if (e.resumeAttempt !== cmd.attempt || e.task.state != TaskState.RESUMING) return
         e.checkingPrefix = false
-        e.prefixDigests = cmd.digests
+        e.preparingOn = null
+        e.digests.clear()
+        e.digests.putAll(cmd.digests)
         publish()
-        if (!cmd.session.send(ResumeState(e.id, cmd.states))) step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
+        if (!cmd.session.send(ResumeState(e.id, cmd.states))) {
+            step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
+        } else {
+            armResumeTimer(e, cmd.attempt, timings.resumeStepMs)
+        }
     }
 
     /** 本机是发送方：收到 RESUME_STATE，由 ResumePlanner 生成计划（17.4、17.5）。 */
     private fun onResumeState(e: Entry, session: Session, msg: ResumeState) {
         if (e.task.direction != Direction.SEND) return
+        detachStale(e, session)
         if (e.task.state == TaskState.INTERRUPTED) {
-            // 接收方点击了“继续”
+            // 接收方点击了“继续”（或本机等待超时之后 RESUME_STATE 才到达）
             e.resumeReason = e.task.interrupt?.reason
             stepWith(e, TransferEvent.ResumeRequested) { f -> if (f != TransferEffect.StartResume) execute(e, f) }
         }
         if (e.task.state != TaskState.RESUMING) return
-        e.resumeTimer?.cancel()
+        stopResumeTimer(e)
         e.resumeAttempt = null
+        e.resumeDone?.complete(ResumeResult.Started)
+        e.resumeDone = null
         e.session = session
         val stats = e.task.files.map { f -> f.sourceRef?.let { sources.stat(it) } }
         step(e, TransferEvent.ResumePlanned(ResumePlanner.plan(e.task, msg.files, stats)))
@@ -720,10 +947,21 @@ class FileTransferEngine(
 
     /** 本机是接收方：收到 RESUME_PLAN。 */
     private fun onResumePlan(e: Entry, session: Session, msg: ResumePlan) {
-        if (e.task.direction != Direction.RECEIVE || e.task.state != TaskState.RESUMING || e.session !== session) return
-        e.resumeTimer?.cancel()
+        if (e.task.direction != Direction.RECEIVE || e.session !== session) return
+        if (e.task.state == TaskState.INTERRUPTED && session.isOpen) {
+            // 本机等待 RESUME_PLAN 超时之后计划才到达（对方已按计划开始发送）：接着续传
+            e.resumeReason = e.task.interrupt?.reason
+            stepWith(e, TransferEvent.ResumeRequested) { f -> if (f != TransferEffect.StartResume) execute(e, f) }
+        }
+        if (e.task.state != TaskState.RESUMING) return
+        stopResumeTimer(e)
         e.resumeAttempt = null
+        e.resumeJob?.cancel()
+        e.resumeJob = null
+        e.preparingOn = null
         e.checkingPrefix = false
+        e.resumeDone?.complete(ResumeResult.Started)
+        e.resumeDone = null
         val plan = msg.files.map { ResumePlanEntry(it.fileIndex.toInt(), it.action, it.start.toLong(), it.size?.toLong(), it.mtime) }
         step(e, TransferEvent.ResumePlanned(plan))
         val rx = e.receiver ?: return
@@ -817,6 +1055,7 @@ class FileTransferEngine(
             is TransferEffect.DeleteTemp -> {
                 val rx = e.receiver
                 val ref = e.task.files.firstOrNull { it.index == f.index }?.tempRef
+                e.digests.remove(f.index)
                 if (rx != null && rx.isOpen) {
                     rx.dropped.add(f.index)
                     rx.submit(WriteCmd.Delete(f.index, ref))
@@ -824,11 +1063,7 @@ class FileTransferEngine(
                     // RESUMING → RUNNING（RESTART）：由即将创建的写盘协程在写入之前删除
                     if (ref != null) e.pendingDeletes += f.index to ref
                 } else if (ref != null) {
-                    val previous = rx?.job
-                    scope.launch(io) {
-                        previous?.join()
-                        storage.delete(ref)
-                    }
+                    deleteAfter(rx, listOf(f.index to ref))
                 }
             }
             is TransferEffect.AddPendingCancel -> addPendingCancel(e)
@@ -841,10 +1076,26 @@ class FileTransferEngine(
             TransferEffect.AbortResume -> {
                 e.resumeAttempt = null
                 e.resumeJob?.cancel()
-                e.resumeTimer?.cancel()
+                e.resumeJob = null
+                stopResumeTimer(e)
+                e.preparingOn = null
                 e.checkingPrefix = false
+                // 连接阶段被中止：调用方不再等待连接结果（T7）
+                e.resumeDone?.complete(ResumeResult.NotResumable)
+                e.resumeDone = null
             }
             TransferEffect.ProtocolViolation -> e.session?.connection?.close(CloseReason.ProtocolError("transfer ${e.id}"))
+        }
+    }
+
+    /** 等 [rx] 的写盘协程结束后删除这些临时文件；它已经提交的文件不删（临时文件可能就是最终文件，T5）。删除失败由 TempFileJanitor 兜底。 */
+    private fun deleteAfter(rx: Receiver?, temps: List<Pair<Int, TempRef>>) {
+        scope.launch(io) {
+            rx?.job?.join()
+            for ((index, ref) in temps) {
+                if (rx != null && index in rx.committed) continue
+                runCatching { storage.delete(ref) }
+            }
         }
     }
 
@@ -880,11 +1131,10 @@ class FileTransferEngine(
                 if (t.direction == Direction.RECEIVE && session != null && dir != null) {
                     val previous = e.receiver
                     previous?.close()
-                    val rx = Receiver(e.id, session, dir, e.prefixDigests, previous?.job)
+                    val rx = Receiver(e.id, session, dir, HashMap(e.digests), previous?.job)
                     e.receiver = rx
                     for ((index, ref) in e.pendingDeletes) rx.submit(WriteCmd.Delete(index, ref))
                     e.pendingDeletes.clear()
-                    e.prefixDigests = emptyMap()
                     advanceWire(e, rx, 0)
                 }
             }
@@ -893,6 +1143,7 @@ class FileTransferEngine(
                 e.requestShown = false
             }
             if (t.state.isTerminal || t.state == TaskState.INTERRUPTED) stopRuntime(e)
+            if (t.state.isTerminal) settled += t.transferId
             if (t.state.isTerminal && t.direction == Direction.SEND) {
                 // 发送任务结束后删除“以 .txt 文件发送”的缓存（M4）
                 for (f in t.files) f.sourceRef?.let { if (textCache.owns(it)) textCache.delete(it) }
@@ -920,12 +1171,17 @@ class FileTransferEngine(
     private fun stopRuntime(e: Entry) {
         e.offerTimer?.cancel()
         e.offerTimer = null
-        e.resumeTimer?.cancel()
-        e.resumeJob?.takeIf { e.task.state.isTerminal }?.cancel()
+        stopResumeTimer(e)
+        e.resumeJob?.cancel()
+        e.resumeJob = null
+        e.preparingOn = null
+        e.resumeDone?.complete(ResumeResult.NotResumable)
+        e.resumeDone = null
         e.sender?.close()
         e.sender = null
         e.receiver?.close()
         e.checkingPrefix = false
+        if (e.task.state.isTerminal) e.digests.clear()
         if (e.progressShown) {
             notifier.cancel(NotifyKey.Transfer(e.id))
             e.progressShown = false
@@ -935,7 +1191,60 @@ class FileTransferEngine(
     /** 释放一个将被移出内存的任务。 */
     private fun dispose(e: Entry) {
         stopRuntime(e)
-        e.resumeJob?.cancel()
+    }
+
+    /**
+     * 删除会话（D8）：取消该对端未结束的任务，把它的全部任务移出内存，删除这些任务未完成文件的临时文件和
+     * 不再被其他未结束任务引用的 .txt 缓存，撤销它们的系统通知。已收到的文件保留。
+     */
+    private fun forgetPeerNow(peer: DeviceId) {
+        val mine = entries.values.filter { it.peer == peer }
+        mine.forEach { if (!it.task.state.isTerminal) localCancel(it, TransferCancelReason.USER) }
+        for (e in mine) {
+            dispose(e)
+            entries.remove(e.id)
+            settled.remove(e.id)
+        }
+        val inUse = entries.values.filter { it.task.direction == Direction.SEND && !it.task.state.isTerminal }
+            .flatMapTo(HashSet()) { it.task.files.mapNotNull { f -> f.sourceRef } }
+        for (e in mine) {
+            val t = e.task
+            if (t.direction == Direction.SEND) {
+                for (f in t.files) f.sourceRef?.let { if (it !in inUse && textCache.owns(it)) textCache.delete(it) }
+            } else {
+                // 取消时已删除的临时文件再删一次没有副作用
+                val temps = t.files.filter { it.state != FileState.COMPLETED }.mapNotNull { f -> f.tempRef?.let { f.index to it } }
+                if (temps.isNotEmpty()) deleteAfter(e.receiver, temps)
+            }
+        }
+        // 撤销通知：内存中任务记下的，加上按对端记下的（含已移出内存的任务，R7）
+        val keys = notifiedKeys.remove(peer) ?: LinkedHashSet()
+        for (e in mine) {
+            if (e.transferNotified || e.requestShown) keys += NotifyKey.Transfer(e.id)
+            for (i in e.filesNotified) keys += NotifyKey.File(e.id, i)
+        }
+        keys.forEach { notifier.cancel(it) }
+        publish()
+    }
+
+    /** 记下发给 [peer] 的任务 / 文件通知（R7）；每个对端只保留最近 [NOTIFIED_KEYS_PER_PEER] 个。 */
+    private fun rememberNotified(peer: DeviceId, key: NotifyKey) {
+        val keys = notifiedKeys.getOrPut(peer) { LinkedHashSet() }
+        keys.remove(key)
+        keys += key
+        if (keys.size > NOTIFIED_KEYS_PER_PEER) keys.remove(keys.first())
+    }
+
+    /** T6：内存中只保留全部未结束的任务和最近结束的 settledKept 个任务；更早结束的移出 [tasks]（界面从 TaskStore 读取）。 */
+    private fun trimSettled() {
+        if (settled.size <= timings.settledKept) return
+        val it = settled.iterator()
+        while (settled.size > timings.settledKept && it.hasNext()) {
+            val id = it.next()
+            it.remove()
+            entries.remove(id)?.let { e -> dispose(e) }
+        }
+        publish()
     }
 
     private fun transferred(t: TransferTask): Long = t.files.sumOf { if (it.state.isTerminal) it.size else it.persisted }
@@ -964,16 +1273,25 @@ class FileTransferEngine(
             if (old == f.state) continue
             when (f.state) {
                 FileState.COMPLETED -> if (t.direction == Direction.RECEIVE) {
-                    f.storedRef?.let { notifier.fileCompleted(NotifyKey.File(t.transferId, f.index), name, f.finalName ?: f.originalName, it) }
+                    f.storedRef?.let {
+                        notifier.fileCompleted(NotifyKey.File(t.transferId, f.index), name, f.finalName ?: f.originalName, it)
+                        rememberNotified(t.peer, NotifyKey.File(t.transferId, f.index))
+                        e.filesNotified += f.index
+                    }
                 }
-                FileState.READ_FAILED, FileState.CHECKSUM_FAILED, FileState.WRITE_FAILED ->
+                FileState.READ_FAILED, FileState.CHECKSUM_FAILED, FileState.WRITE_FAILED -> {
                     notifier.problem(NotifyKey.File(t.transferId, f.index), name, f.originalName, f.state.name)
+                    rememberNotified(t.peer, NotifyKey.File(t.transferId, f.index))
+                    e.filesNotified += f.index
+                }
                 else -> Unit
             }
         }
         if (before.state != t.state && t.state == TaskState.INTERRUPTED) {
             val file = t.files.firstOrNull { !it.state.isTerminal }?.originalName
             notifier.problem(NotifyKey.Transfer(t.transferId), name, file, "INTERRUPTED:${t.interrupt?.reason?.name}")
+            rememberNotified(t.peer, NotifyKey.Transfer(t.transferId))
+            e.transferNotified = true
         }
         if (t.state == TaskState.RUNNING) {
             val now = clock.monotonicMs()
@@ -1003,6 +1321,8 @@ class FileTransferEngine(
 
     private fun view(e: Entry, now: Long): TransferTaskView {
         val t = e.task
+        // 已结束的任务快照不再变化：复用，发布的开销只随未结束的任务增长（T6）
+        if (t.state.isTerminal) e.settledView?.takeIf { it.task === t }?.let { return it }
         val total = t.files.sumOf { it.size }
         val done = transferred(t)
         val running = t.state == TaskState.RUNNING
@@ -1022,7 +1342,7 @@ class FileTransferEngine(
                 Progress(filePercent, fileDone, f.size, 0, null)
             }
         }
-        return TransferTaskView(t, p, files, e.checkingPrefix)
+        return TransferTaskView(t, p, files, e.checkingPrefix).also { if (t.state.isTerminal) e.settledView = it }
     }
 
     private fun timer(ms: Long, make: () -> Cmd): Job = scope.launch {
@@ -1069,7 +1389,16 @@ class FileTransferEngine(
             this.index = index
             acked = offset
             val g = synchronized(buffer) { gen }
-            job = scope.launch(io) { run(g, index, ref, offset) }
+            job = scope.launch(io) {
+                try {
+                    run(g, index, ref, offset)
+                } catch (x: CancellationException) {
+                    throw x
+                } catch (x: Exception) {
+                    // 源文件端口抛出异常：按读取失败处理（14.7），不让异常结束进程
+                    if (synchronized(buffer) { gen == g }) post(TransferEvent.SourceReadFailed(index))
+                }
+            }
         }
 
         fun stop() {
@@ -1149,7 +1478,7 @@ class FileTransferEngine(
                 if (!push(g, FileEnd(id, index.toUInt(), sha))) return
                 post(TransferEvent.FileEndSent(index, sha))
             } finally {
-                reader.close()
+                runCatching { reader.close() }
             }
         }
 
@@ -1180,7 +1509,8 @@ class FileTransferEngine(
         val id: TransferId,
         val session: Session,
         private val dir: com.lantransfer.domain.DirRef,
-        private val prefix: Map<Int, Pair<Long, MessageDigest>>,
+        /** 续传前得到的临时文件哈希状态（index → 状态），长度与续传起点一致时接着计算。 */
+        private val prefix: Map<Int, PrefixDigest>,
         /** 上一次的写盘协程（续传时先等它写完）。 */
         private val previous: Job?,
     ) {
@@ -1191,6 +1521,9 @@ class FileTransferEngine(
 
         /** 已判定结束的文件：队列中它的数据直接丢弃。 */
         val dropped: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+
+        /** 已提交为最终文件的文件：之后的删除命令不再删除它的临时文件引用（可能就是最终文件，T5）。 */
+        val committed: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
         // ---- 以下三项只在 actor 中访问 ----
 
@@ -1232,13 +1565,18 @@ class FileTransferEngine(
 
         private suspend fun post(ev: TransferEvent) = inbox.send(Cmd.ReceiverEvent(this, ev))
 
+        @OptIn(ExperimentalCoroutinesApi::class)
         private suspend fun loop() {
             previous?.join()
             try {
                 while (true) {
-                    val c = if (writer != null && persisted > ackedBytes) {
+                    // 等待新命令最多到下一次定时 ACK：用 select 而不是 withTimeoutOrNull，超时不会丢掉刚取出的命令（T3）
+                    val c: ChannelResult<WriteCmd>? = if (writer != null && persisted > ackedBytes) {
                         val wait = (ackedAt + timings.ackIntervalMs - clock.monotonicMs()).coerceAtLeast(1)
-                        withTimeoutOrNull(wait) { queue.receiveCatching() }
+                        select {
+                            queue.onReceiveCatching { it }
+                            onTimeout(wait) { null }
+                        }
                     } else {
                         queue.receiveCatching()
                     }
@@ -1247,11 +1585,45 @@ class FileTransferEngine(
                         continue
                     }
                     val cmd = c.getOrNull() ?: break
-                    process(cmd)
+                    try {
+                        process(cmd)
+                    } catch (x: CancellationException) {
+                        throw x
+                    } catch (x: Exception) {
+                        fail(cmd, x)
+                    }
                 }
             } finally {
-                closeWriter()
+                keepDigest()
+                runCatching { closeWriter() }
             }
+        }
+
+        /**
+         * 处理一条命令时存储端口抛出异常（T2）：数据、结束与校验命令按该文件写入失败上报（任务进入“已中断”，保留临时文件），
+         * 其余命令忽略（删除失败由 TempFileJanitor 兜底）。
+         */
+        private suspend fun fail(c: WriteCmd, x: Exception) {
+            val index = when (c) {
+                is WriteCmd.Chunk -> c.index
+                is WriteCmd.End -> c.index
+                is WriteCmd.Verify -> c.index
+                else -> return
+            }
+            if (failed) return
+            failed = true
+            runCatching { closeWriter() }
+            post(TransferEvent.WriteFailed(index, x.message ?: x.javaClass.simpleName))
+        }
+
+        /** 结束时把当前文件的哈希状态交回 actor：临时文件长度不变时，下次续传不必从头重算（T1）。 */
+        private fun keepDigest() {
+            val w = writer
+            val m = md
+            val t = temp
+            if (w == null || m == null || t == null || cur < 0) return
+            val copy = runCatching { m.clone() as MessageDigest }.getOrNull() ?: return
+            inbox.trySend(Cmd.DigestKept(this, cur, PrefixDigest(t, persisted, copy)))
         }
 
         private suspend fun process(c: WriteCmd) {
@@ -1288,8 +1660,10 @@ class FileTransferEngine(
                 }
                 is WriteCmd.Verify -> verify(c)
                 is WriteCmd.Delete -> {
+                    if (c.index in committed) return
+                    val ref = c.ref ?: temp.takeIf { cur == c.index }
                     if (cur == c.index) closeWriter()
-                    (c.ref ?: temp.takeIf { cur == c.index })?.let { storage.delete(it) }
+                    ref?.let { storage.delete(it) }
                 }
             }
         }
@@ -1300,9 +1674,10 @@ class FileTransferEngine(
             closeWriter()
             val ref = storage.createTemp(dir, id, index)
             inbox.send(Cmd.TempReady(this, index, ref))
+            val known = prefix[index]?.takeIf { it.ref == ref && it.length == offset }
             val digest = when {
                 offset == 0L -> MessageDigest.getInstance("SHA-256")
-                prefix[index]?.first == offset -> prefix[index]!!.second.clone() as MessageDigest
+                known != null -> known.md.clone() as MessageDigest
                 else -> hashTemp(ref, offset)?.second
             }
             if (digest == null) {
@@ -1356,7 +1731,10 @@ class FileTransferEngine(
                 VerifyOutcome.ChecksumMismatch
             } else {
                 when (val r = storage.commit(ref, c.name)) {
-                    is CommitResult.Ok -> VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)
+                    is CommitResult.Ok -> {
+                        committed += c.index
+                        VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)
+                    }
                     is CommitResult.Failed -> VerifyOutcome.CommitFailed(r.detail)
                 }
             }
@@ -1371,17 +1749,27 @@ class FileTransferEngine(
         }
     }
 
-    /** 读出临时文件 [0, upTo)（null 表示全部）的哈希；读不出或长度不足时返回 null（E4：按 NONE 处理）。 */
-    private fun hashTemp(ref: TempRef, upTo: Long?): Pair<Long, MessageDigest>? {
-        val reader = when (val r = storage.openRead(ref)) {
-            is ReadResult.Ok -> r.value
-            is ReadResult.Failed -> return null
+    /**
+     * 读出临时文件 [0, upTo)（null 表示全部）的哈希；读不出、端口抛出异常或长度不足时返回 null（E4：按 NONE 处理）。
+     * 每读一块检查一次取消：续传被中止时尽快停止（T1）。
+     */
+    private suspend fun hashTemp(ref: TempRef, upTo: Long?): Pair<Long, MessageDigest>? {
+        val reader = try {
+            when (val r = storage.openRead(ref)) {
+                is ReadResult.Ok -> r.value
+                is ReadResult.Failed -> return null
+            }
+        } catch (x: CancellationException) {
+            throw x
+        } catch (x: Exception) {
+            return null
         }
         try {
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(timings.chunkBytes)
             var total = 0L
             while (upTo == null || total < upTo) {
+                currentCoroutineContext().ensureActive()
                 val want = if (upTo == null) buf.size else minOf(buf.size.toLong(), upTo - total).toInt()
                 val n = when (val r = reader.read(buf, 0, want)) {
                     is ReadResult.Ok -> r.value
@@ -1393,13 +1781,20 @@ class FileTransferEngine(
             }
             if (upTo != null && total < upTo) return null
             return total to md
+        } catch (x: CancellationException) {
+            throw x
+        } catch (x: Exception) {
+            return null
         } finally {
-            reader.close()
+            runCatching { reader.close() }
         }
     }
 
-    private companion object {
+    internal companion object {
         /** FileSender 的缓冲容量（C4.5）。 */
         const val BUFFER_CAPACITY = 2
+
+        /** 每个对端记下的通知键数上限（R7）。 */
+        const val NOTIFIED_KEYS_PER_PEER = 500
     }
 }

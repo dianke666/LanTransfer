@@ -54,6 +54,7 @@ import com.lantransfer.app.ui.theme.MonoTextStyle
 fun DevicesScreen(
     state: MainUiState,
     onSelectDevice: (DeviceUiItem) -> Unit,
+    onDeleteConversation: (DeviceUiItem) -> Unit,
     onCopyAddress: (String) -> Unit,
     onOpenScanQr: () -> Unit,
     onOpenShowQr: () -> Unit,
@@ -392,14 +393,18 @@ fun DevicesScreen(
             }
         } else {
             items(state.devices, key = { it.deviceId.value.toHex() }) { item ->
-                DeviceCard(item = item, onClick = { onSelectDevice(item) })
+                DeviceCard(
+                    item = item,
+                    onClick = { onSelectDevice(item) },
+                    onDelete = if (item.isTrusted) ({ onDeleteConversation(item) }) else null,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun DeviceCard(item: DeviceUiItem, onClick: () -> Unit) {
+private fun DeviceCard(item: DeviceUiItem, onClick: () -> Unit, onDelete: (() -> Unit)?) {
     val ctx = LocalContext.current
     val colors = LocalLanColors.current
     val devAccent = colors.deviceAccent(item.deviceType)
@@ -465,6 +470,16 @@ private fun DeviceCard(item: DeviceUiItem, onClick: () -> Unit) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        imageVector = AppIcons.Trash,
+                        contentDescription = UiText.btnDeleteConversation(ctx),
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }

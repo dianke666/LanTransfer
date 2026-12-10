@@ -94,7 +94,10 @@ class InMemoryTrustStore : TrustStore {
 
     override fun all(): List<TrustedDevice> = synchronized(this) { devices.values.toList() }
 
-    override fun get(id: DeviceId): TrustedDevice? = synchronized(this) { devices[id] }
+    /** 每次 [get] 读取之后调用（测试用：在读取之后改动信任，模拟并发的解除配对）。 */
+    var afterGet: (DeviceId) -> Unit = {}
+
+    override fun get(id: DeviceId): TrustedDevice? = synchronized(this) { devices[id] }.also { afterGet(id) }
 
     override fun upsert(d: TrustedDevice): StoreResult = write("upsert") { devices[d.deviceId] = d }
 
@@ -180,7 +183,8 @@ class InMemoryHistoryStore(private val db: InMemoryDatabase) : HistoryStore {
             for (t in tasks.values) {
                 t.files.mapTo(all) { f -> HistoryRecord.File(FileRecord(f, t.peer, t.peerName, t.direction, t.recordedAt, t.state, t.interrupt)) }
             }
-            ListResult.Ok(all.sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq })).take(limit))
+            // 与正式存储一致（D5）：取最新的 limit 条，按记录时间、再按插入顺序升序返回
+            ListResult.Ok(all.sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq })).takeLast(limit))
         }
     }
 
@@ -200,6 +204,14 @@ class InMemoryHistoryStore(private val db: InMemoryDatabase) : HistoryStore {
     override fun clearAll(): StoreResult = write("clearAll") {
         texts.clear()
         tasks.clear()
+        StoreResult.Ok
+    }
+
+    /** 删除会话（D8）：该对端的全部文字、任务与文件行，以及它的 pending_cancel 行；与正式存储的同名方法一致。 */
+    fun deletePeerRecords(peer: DeviceId): StoreResult = write("deletePeerRecords") {
+        texts.keys.removeAll { it.first == peer }
+        tasks.values.removeAll { it.peer == peer }
+        pendingCancels.keys.removeAll { it.first == peer }
         StoreResult.Ok
     }
 }

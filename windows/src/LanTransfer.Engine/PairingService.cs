@@ -289,12 +289,14 @@ public sealed class PairingService : IDisposable
     /// <summary>
     /// 解除配对（9.3、10.8）：删除信任（含“自动接收文件”设置），对进行中的任务按本机取消处理，再发送 SESSION_CLOSE(UNPAIRED)。
     /// Session 关闭最多等待 CloseGraceMs，整个过程在 2 s 内完成。
+    /// 返回删除信任的结果（R3）：删除失败时同样取消任务并关闭 Session，由调用方提示存储失败。
     /// </summary>
-    public async Task UnpairAsync(DeviceId peer)
+    public async Task<StoreResult> UnpairAsync(DeviceId peer)
     {
-        _trust.Delete(peer);
+        var r = _trust.Delete(peer);
         await _cancelTransfers(peer).ConfigureAwait(false);
         await _sessions.CloseAsync(peer, SessionCloseReason.Unpaired).ConfigureAwait(false);
+        return r;
     }
 
     // ---- actor ----
@@ -542,6 +544,12 @@ public sealed class PairingService : IDisposable
         if (_pairing.Session is PairingSession.Saving { Role: PairingRole.Initiator or PairingRole.QrScanner } saving && _conns.TryGetValue(saving.Conn, out var entry))
         {
             entry.Reader.Cancel();
+        }
+
+        // 进入 AwaitingComplete：在发出 PAIR_DECISION(ACCEPTED) / QR_PAIR_RESULT(OK) 之前告诉连接可以接受 PAIR_COMPLETE（D3）
+        if (_pairing.Session is PairingSession.AwaitingComplete awaiting && _conns.TryGetValue(awaiting.Conn, out var target))
+        {
+            target.Pending.ExpectComplete();
         }
 
         _ui.Value = UiOf(_pairing.Session);

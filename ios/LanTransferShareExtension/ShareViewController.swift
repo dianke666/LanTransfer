@@ -6,18 +6,23 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// iOS 系统分享扩展入口：从 App Group 只读加载已信任设备列表，复制附件至共享暂存目录并通过 `lantransfer://share` 唤起主应用。
+/// 即使唤起失败，主应用下次启动或回到前台时也会扫描交接目录并处理该批次。
 @MainActor
 final class ShareViewController: UIViewController {
     private var extractedText: String?
     private var extractedFileURLs: [URL] = []
+    /// 本扩展自己导出到临时目录的副本（`tmp/<UUID>/<文件名>`），交接或取消后删除。
+    private var ownedTempURLs: Set<URL> = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        let trusted = SqliteDatabase.readTrustedDevicesSnapshot()
+        let groupAvailable = AppGroupConfig.isSharedContainerAvailable
+        let trusted = groupAvailable ? SqliteDatabase.readTrustedDevicesSnapshot() : []
         let hosting = UIHostingController(
             rootView: ShareExtensionPickerView(
                 trustedDevices: trusted,
+                shareUnavailable: !groupAvailable,
                 loadSummary: { [weak self] in
                     await self?.extractSharedItems() ?? UiText.shareTextSummary
                 },
@@ -25,7 +30,7 @@ final class ShareViewController: UIViewController {
                     await self?.handoverAndOpenHost(to: device)
                 },
                 onCancel: { [weak self] in
-                    self?.extensionContext?.completeRequest(returningItems: nil)
+                    self?.finish()
                 }
             )
         )
@@ -57,10 +62,12 @@ final class ShareViewController: UIViewController {
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
                     if let url = await loadFileRepresentation(provider: provider, typeId: UTType.movie.identifier) {
                         files.append(url)
+                        ownedTempURLs.insert(url)
                     }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                     if let url = await loadFileRepresentation(provider: provider, typeId: UTType.image.identifier) {
                         files.append(url)
+                        ownedTempURLs.insert(url)
                     }
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
                     if let str = await loadText(provider: provider) {
@@ -85,17 +92,36 @@ final class ShareViewController: UIViewController {
     }
 
     private func handoverAndOpenHost(to device: TrustedDevice) async {
+        guard let inbox = AppGroupConfig.shareInboxDirectoryURL() else {
+            finish()
+            return
+        }
         let batchId = UUID().uuidString
-        let batchDir = AppGroupConfig.shareInboxDirectoryURL().appendingPathComponent(batchId, isDirectory: true)
-        try? FileManager.default.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        let batchDir = inbox.appendingPathComponent(batchId, isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: batchDir, withIntermediateDirectories: true)) != nil else {
+            finish()
+            return
+        }
 
+        // 每个文件放在独立的序号子目录中（`<序号>/<文件名>`），同名文件不会互相覆盖，也不会与 manifest.json 冲突
         var stagedPaths: [String] = []
-        for src in extractedFileURLs {
-            let dst = batchDir.appendingPathComponent(src.lastPathComponent)
-            try? FileManager.default.removeItem(at: dst)
-            if (try? FileManager.default.copyItem(at: src, to: dst)) != nil {
-                stagedPaths.append(dst.path)
+        for (index, src) in extractedFileURLs.enumerated() {
+            let entryDir = batchDir.appendingPathComponent(String(index), isDirectory: true)
+            let fileName = src.lastPathComponent
+            let dst = entryDir.appendingPathComponent(fileName, isDirectory: false)
+            guard (try? FileManager.default.createDirectory(at: entryDir, withIntermediateDirectories: true)) != nil else {
+                continue
             }
+            if Self.transfer(src, to: dst, move: ownedTempURLs.contains(src)) {
+                stagedPaths.append("\(index)/\(fileName)")
+            }
+        }
+
+        let hasText = !(extractedText ?? "").isEmpty
+        guard !stagedPaths.isEmpty || hasText else {
+            try? FileManager.default.removeItem(at: batchDir)
+            finish()
+            return
         }
 
         let manifest = ShareHandoverManifest(
@@ -106,14 +132,47 @@ final class ShareViewController: UIViewController {
             createdAtUtcMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
         let manifestURL = batchDir.appendingPathComponent("manifest.json")
-        if let encoded = try? JSONEncoder().encode(manifest) {
-            try? encoded.write(to: manifestURL, options: .atomic)
+        // manifest 最后以原子方式写入：主应用只处理已有 manifest 的批次
+        guard let encoded = try? JSONEncoder().encode(manifest),
+              (try? encoded.write(to: manifestURL, options: .atomic)) != nil else {
+            try? FileManager.default.removeItem(at: batchDir)
+            finish()
+            return
         }
 
         if let openURL = URL(string: "\(AppGroupConfig.urlScheme)://share?batch=\(batchId)&peer=\(device.deviceId.hexString)") {
             openHostApp(url: openURL)
         }
+        finish()
+    }
+
+    /// 删除本扩展导出的临时副本（连同其 UUID 子目录）并结束扩展。
+    private func finish() {
+        for url in ownedTempURLs {
+            try? FileManager.default.removeItem(at: url)
+            let parent = url.deletingLastPathComponent()
+            if UUID(uuidString: parent.lastPathComponent) != nil {
+                try? FileManager.default.removeItem(at: parent)
+            }
+        }
+        ownedTempURLs.removeAll()
         extensionContext?.completeRequest(returningItems: nil)
+    }
+
+    /// 移动（本扩展自己的临时副本）或复制（其他应用提供的文件）到交接目录。
+    private static func transfer(_ src: URL, to dst: URL, move: Bool) -> Bool {
+        let fm = FileManager.default
+        try? fm.removeItem(at: dst)
+        if move, (try? fm.moveItem(at: src, to: dst)) != nil {
+            return true
+        }
+        let accessed = src.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                src.stopAccessingSecurityScopedResource()
+            }
+        }
+        return (try? fm.copyItem(at: src, to: dst)) != nil
     }
 
     private func openHostApp(url: URL) {
@@ -152,12 +211,16 @@ final class ShareViewController: UIViewController {
                     cont.resume(returning: nil)
                     return
                 }
-                let tempDst = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(UUID().uuidString)-\(url.lastPathComponent)")
+                // 放在独立的 UUID 子目录中，保留原文件名（对端看到的文件名不带随机前缀）
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let tempDst = tempDir.appendingPathComponent(url.lastPathComponent, isDirectory: false)
                 do {
+                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
                     try FileManager.default.copyItem(at: url, to: tempDst)
                     cont.resume(returning: tempDst)
                 } catch {
+                    try? FileManager.default.removeItem(at: tempDir)
                     cont.resume(returning: nil)
                 }
             }
@@ -167,6 +230,7 @@ final class ShareViewController: UIViewController {
 
 private struct ShareExtensionPickerView: View {
     let trustedDevices: [TrustedDevice]
+    let shareUnavailable: Bool
     let loadSummary: @MainActor () async -> String
     let onSelectDevice: @MainActor (TrustedDevice) async -> Void
     let onCancel: @MainActor () -> Void
@@ -203,7 +267,9 @@ private struct ShareExtensionPickerView: View {
                             .fill(palette.accentSoft)
                     )
 
-                    if trustedDevices.isEmpty {
+                    if shareUnavailable {
+                        unavailableCard
+                    } else if trustedDevices.isEmpty {
                         VStack(spacing: LanSpacing.sm) {
                             Image(systemName: "laptopcomputer.and.iphone")
                                 .font(.largeTitle)
@@ -268,5 +334,20 @@ private struct ShareExtensionPickerView: View {
             }
         }
         .environment(\.locale, Locale(identifier: "zh-Hans-CN"))
+    }
+
+    /// App Group 共享容器不可用：扩展与主应用无法交换数据，不提供设备列表，提示用户在主应用内直接发送。
+    private var unavailableCard: some View {
+        VStack(spacing: LanSpacing.sm) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle)
+                .foregroundStyle(palette.warning)
+            Text(UiText.iosLabelShareUnavailable)
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(palette.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .lanCard(padding: LanSpacing.xl)
     }
 }

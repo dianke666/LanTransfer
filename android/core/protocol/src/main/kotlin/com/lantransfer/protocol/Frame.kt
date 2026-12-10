@@ -51,15 +51,28 @@ sealed interface DecodeError {
     data class MalformedPayload(val type: Int, val detail: String) : DecodeError
 }
 
-/** 一次 [FrameDecoder.feed] 的结果：按到达顺序的完整消息，以及（若出错）错误。出错时错误之前的消息照常给出。 */
-data class DecodeBatch(val messages: List<ProtocolMessage>, val error: DecodeError?)
+/**
+ * 一次 [FrameDecoder.feed] 的结果：按到达顺序的完整消息，以及（若出错）错误。出错时错误之前的消息照常给出。
+ * [rejected] 是被 [FrameGate] 拒绝的那一帧的帧头（其载荷没有缓存）；拒绝之前的消息照常给出。
+ */
+data class DecodeBatch(val messages: List<ProtocolMessage>, val error: DecodeError?, val rejected: FrameHeader? = null)
+
+/** 一帧的帧头：消息类型与载荷长度。 */
+data class FrameHeader(val type: MessageType, val length: Long)
+
+/** 帧头检查（[FrameDecoder.gate]）：收齐帧头、magic / type / length 检查通过之后，分配载荷缓冲之前调用。 */
+fun interface FrameGate {
+    /** [decoded] 是本次 feed 中排在这一帧之前、尚未交给调用方的消息。返回 false 时拒绝这一帧，解码器随即停止。 */
+    fun admit(header: FrameHeader, decoded: List<ProtocolMessage>): Boolean
+}
 
 /**
  * 流式 Frame 解码器（规范第 8 节，需求 22.3–22.6、22.10、22.13）。
  *
  * - 收齐 7 字节帧头后立即检查 magic、type、length，不等待载荷；
  * - 出错后不再接受输入：之后的 [feed] 忽略输入并返回空结果，[error] 保留第一次的错误；
- * - [bufferedBytes] 不超过 7 + [maxPayload]；[close] 丢弃未完整到达的残留字节。
+ * - [bufferedBytes] 不超过 7 + [maxPayload]；[close] 丢弃未完整到达的残留字节；
+ * - 设置了 [gate] 时，每一帧在缓存载荷之前先经它检查；被拒绝后与出错一样不再接受输入，[rejected] 保留被拒绝的帧头。
  */
 class FrameDecoder(
     private val version: ProtocolVersion = ProtocolVersion.CURRENT,
@@ -68,6 +81,7 @@ class FrameDecoder(
     private val header = ByteArray(ProtocolConstants.FRAME_HEADER_SIZE)
     private var headerFill = 0
     private var type: MessageType? = null
+    private var frameLength = 0L
     private var payload: ByteArray? = null
     private var payloadFill = 0
     private var closed = false
@@ -76,13 +90,20 @@ class FrameDecoder(
     var error: DecodeError? = null
         private set
 
+    /** 帧头检查；为 null 时不检查。可随时更换，对之后到达的帧头生效。 */
+    var gate: FrameGate? = null
+
+    /** 被 [gate] 拒绝的帧头；未拒绝时为 null。 */
+    var rejected: FrameHeader? = null
+        private set
+
     val bufferedBytes: Int get() = headerFill + payloadFill
 
     val isClosed: Boolean get() = closed
 
     fun feed(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): DecodeBatch {
         require(offset >= 0 && length >= 0 && offset + length <= bytes.size) { "range out of bounds" }
-        if (error != null || closed) return DecodeBatch(emptyList(), null)
+        if (error != null || rejected != null || closed) return DecodeBatch(emptyList(), null)
         val out = ArrayList<ProtocolMessage>()
         var i = offset
         val end = offset + length
@@ -96,6 +117,9 @@ class FrameDecoder(
                 if (headerFill < ProtocolConstants.FRAME_HEADER_SIZE) break
                 val failure = startFrame()
                 if (failure != null) return fail(out, failure)
+                if (!admitted(out)) return DecodeBatch(out, null, rejected)
+                payload = ByteArray(frameLength.toInt())
+                payloadFill = 0
             }
             val p = payload!!
             if (payloadFill < p.size) {
@@ -132,9 +156,18 @@ class FrameDecoder(
         val len = TlvStruct.readU32(header, 3)
         if (len > maxPayload) return DecodeError.PayloadTooLarge(len)
         type = t
-        payload = ByteArray(len.toInt())
-        payloadFill = 0
+        frameLength = len
         return null
+    }
+
+    /** 已读完帧头、尚未分配载荷缓冲时调用 [gate]；拒绝时记下帧头并丢弃本帧。 */
+    private fun admitted(out: List<ProtocolMessage>): Boolean {
+        val g = gate ?: return true
+        val h = FrameHeader(type!!, frameLength)
+        if (g.admit(h, out)) return true
+        rejected = h
+        reset()
+        return false
     }
 
     private fun fail(out: List<ProtocolMessage>, e: DecodeError): DecodeBatch {
@@ -146,6 +179,7 @@ class FrameDecoder(
     private fun reset() {
         headerFill = 0
         type = null
+        frameLength = 0L
         payload = null
         payloadFill = 0
     }

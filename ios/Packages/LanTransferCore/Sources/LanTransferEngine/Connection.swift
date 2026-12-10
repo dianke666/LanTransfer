@@ -23,6 +23,12 @@ public actor Connection {
         .qrPairRequest, .qrPairResult,
     ]
 
+    /// Pending 连接最多缓存这么多条尚未取走的消息；超过时按协议错误关闭，防止对方无限堆积数据（D3）。
+    internal static let pendingInboxLimit = 32
+
+    /// Pending 阶段单帧载荷上限（R1）：白名单中最大的配对消息只有几十字节。
+    internal static let pendingMaxPayload = 64 * 1024
+
     public nonisolated let peer: PeerIdentity
     public nonisolated let role: HandshakeRole
     public nonisolated let version: ProtocolVersion
@@ -34,6 +40,8 @@ public actor Connection {
     private let decoder: FrameDecoder
     private let clock: any ClockPort
     private let timings: SessionTimings
+    /// 握手时协商的 intent：只有 SESSION 的发起方连接在收到 SESSION_RESULT(ACCEPTED) 时升级为 Active（R4）。
+    private let intent: Intent
 
     private var state: ConnectionState = .pending
     private var incomingQueue: [ProtocolMessage] = []
@@ -49,6 +57,8 @@ public actor Connection {
     private var writeTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var closeCallbacks: [@Sendable (CloseReason) -> Void] = []
+    /// 接收方 / 显示方的配对状态机正在等待 PAIR_COMPLETE（AwaitingComplete）；只有此时收到 PAIR_COMPLETE 才升级为 Active（D3）。
+    private var pairCompleteExpected = false
 
     public init(
         sock: any TcpConn,
@@ -59,7 +69,8 @@ public actor Connection {
         sendCipher: RecordCipher,
         receiveCipher: RecordCipher,
         clock: any ClockPort,
-        timings: SessionTimings = .default
+        timings: SessionTimings = .default,
+        intent: Intent = .session
     ) {
         self.sock = sock
         self.reader = reader
@@ -71,6 +82,7 @@ public actor Connection {
         self.decoder = FrameDecoder(version: version)
         self.clock = clock
         self.timings = timings
+        self.intent = intent
         let now = clock.monotonicMs()
         self.lastSentMs = now
         self.lastReceivedMs = now
@@ -131,6 +143,25 @@ public actor Connection {
         }
     }
 
+    /// 配对状态机进入 AwaitingComplete（接收方已接受 / 显示方令牌已通过）时由 PairingService 调用，此后的 PAIR_COMPLETE 才有效。
+    public func expectPairComplete() {
+        pairCompleteExpected = true
+    }
+
+    /// 丢弃写队列中尚未写出的某个传输任务的 FILE_CHUNK / FILE_END（发送方停止该任务时调用）。
+    public func dropQueuedChunks(transferId: TransferId) {
+        p2Queue.removeAll { msg in
+            switch msg {
+            case .fileChunk(let tid, _, _, _):
+                return tid == transferId
+            case .fileEnd(let tid, _, _):
+                return tid == transferId
+            default:
+                return false
+            }
+        }
+    }
+
     public func send(_ message: ProtocolMessage, priority: SendPriority = .control) {
         if case .closed = state { return }
         switch priority {
@@ -176,38 +207,102 @@ public actor Connection {
                 await close(reason: .peerClosed(nil))
                 return
             }
-            lastReceivedMs = clock.monotonicMs()
             let fed = recvStream.feed(encrypted)
-            if fed.integrityError {
-                await close(reason: .integrityFailed)
-                return
-            }
+            // 完整性错误之前已解密的记录照常处理（与 Android 一致），之后再关闭
             for plain in fed.chunks {
-                let batch = decoder.feed(plain)
+                let batch = decoder.feed([UInt8](plain)) { header, decoded in
+                    self.admitsWhilePending(header, after: decoded)
+                }
                 for msg in batch.messages {
+                    // 只有完整的帧才刷新“最近收到”时刻（18.6）：零散字节不能让连接一直保持
+                    lastReceivedMs = clock.monotonicMs()
                     if !acceptIncoming(msg) {
                         return
                     }
+                }
+                if let rejected = batch.rejected {
+                    await rejectPending(rejected)
+                    return
                 }
                 if batch.error != nil {
                     await close(reason: .protocolError)
                     return
                 }
             }
+            if fed.integrityError {
+                await close(reason: .integrityFailed)
+                return
+            }
+        }
+    }
+
+    /// Pending 阶段在帧头就检查（R1）：类型不在白名单或载荷超过 pendingMaxPayload 时拒绝，不缓存载荷。
+    /// 本次输入中排在前面、尚未分发的消息会让连接升级为 Active 时照常放行（与 acceptIncoming 的判断一致）。
+    private func admitsWhilePending(_ header: FrameHeader, after decoded: [ProtocolMessage]) -> Bool {
+        guard case .pending = state else { return true }
+        if Self.pendingAllowed.contains(header.type) && Int(header.length) <= Self.pendingMaxPayload {
+            return true
+        }
+        for msg in decoded where activates(msg) {
+            return true
+        }
+        return false
+    }
+
+    /// 帧头被拒绝：白名单以外的类型按 Pending 违规处理（同 acceptIncoming），超长按协议错误关闭。
+    private func rejectPending(_ header: FrameHeader) async {
+        if case .closed = state { return }
+        if !Self.pendingAllowed.contains(header.type) {
+            Task { await self.sendAndClose(.sessionResult(result: .notTrusted), reason: .pendingViolation) }
+        } else {
+            await close(reason: .protocolError)
+        }
+    }
+
+    /// 由读循环原子升级为 Active 的消息：intent 为 SESSION 的发起方收到 ACCEPTED（R4）；接收方在等待 PAIR_COMPLETE 时收到它。
+    /// 配对连接的发起方由 SessionManager.promote 升级。
+    private func activates(_ msg: ProtocolMessage) -> Bool {
+        switch msg {
+        case .sessionResult(let res):
+            return res == .accepted && role == .initiator && intent == .session
+        case .pairComplete:
+            return role == .responder && pairCompleteExpected
+        default:
+            return false
         }
     }
 
     private func acceptIncoming(_ msg: ProtocolMessage) -> Bool {
-        if case .pending = state, !Self.pendingAllowed.contains(msg.type) {
-            Task { await self.close(reason: .pendingViolation) }
+        if case .closed = state {
             return false
         }
-        // 原子升级：防止对方紧随 SESSION_RESULT(ACCEPTED) / PAIR_COMPLETE 后的业务帧被误判为 Pending 违规
+        if case .pending = state {
+            if !Self.pendingAllowed.contains(msg.type) {
+                // 白名单以外的消息：回复 SESSION_RESULT(NOT_TRUSTED) 后关闭（C1.11、10.4），与 Android/Windows 一致
+                Task { await self.sendAndClose(.sessionResult(result: .notTrusted), reason: .pendingViolation) }
+                return false
+            }
+            if incomingQueue.count >= Self.pendingInboxLimit {
+                Task { await self.close(reason: .protocolError) }
+                return false
+            }
+        }
+        // 原子升级：防止对方紧随 SESSION_RESULT(ACCEPTED) / PAIR_COMPLETE 后的业务帧被误判为 Pending 违规。
+        // 只有 intent 为 SESSION 的发起方收到 ACCEPTED（R4）、接收方在等待 PAIR_COMPLETE 时收到 PAIR_COMPLETE 才升级（D3）
         switch msg {
-        case .sessionResult(let res) where res == .accepted:
-            state = .active
+        case .sessionResult(let res):
+            if res == .accepted, role == .initiator, intent == .session, case .pending = state {
+                state = .active
+            }
         case .pairComplete:
-            state = .active
+            if case .pending = state {
+                guard role == .responder, pairCompleteExpected else {
+                    // 意外的 PAIR_COMPLETE（例如仍在等待用户确认）：按协议错误关闭
+                    Task { await self.close(reason: .protocolError) }
+                    return false
+                }
+                state = .active
+            }
         case .sessionClose(let reason):
             deliverIncoming(msg)
             Task { await self.close(reason: .peerClosed(reason)) }

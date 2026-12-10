@@ -3,6 +3,12 @@ namespace LanTransfer.Protocol;
 /// <summary>各消息类型的载荷（Struct）编解码（规范第 9 节），与 Kotlin 侧 <c>MessageCodec</c> 对应。</summary>
 internal static class MessageCodec
 {
+    /// <summary>
+    /// 1.0 中的列表都是同一个传输任务的文件（FILE_OFFER、RESUME_STATE、RESUME_PLAN 各至多 1 个列表），元素数不超过单个 Offer 的文件数上限；
+    /// 超过时按 MalformedPayload 处理，不再逐个解析元素（D2）。
+    /// </summary>
+    private const int MaxFileList = ProtocolConstants.MaxFilesPerOffer;
+
     public static byte[] EncodePayload(ProtocolMessage msg)
     {
         var w = new TlvWriter();
@@ -134,7 +140,7 @@ internal static class MessageCodec
             MessageType.TextCorrupt => new TextCorrupt(new MessageId(s.Bytes16(1, "message_id"))),
             MessageType.FileOffer => new FileOffer(
                 TransferIdOf(s),
-                new ValueList<FileEntry>(s.List(2, "files").Select(e =>
+                new ValueList<FileEntry>(s.List(2, "files", MaxFileList).Select(e =>
                     new FileEntry(e.String(1, "name"), e.U64(2, "size"), e.String(3, "mime"), e.OptI64(4, "mtime"))))),
             MessageType.FileOfferReply => new FileOfferReply(TransferIdOf(s), s.Enum<OfferDecision>(2, "decision", v)),
             MessageType.FileChunk => DecodeChunk(s),
@@ -146,11 +152,11 @@ internal static class MessageCodec
             MessageType.ResumeRequest => new ResumeRequest(TransferIdOf(s)),
             MessageType.ResumeState => new ResumeState(
                 TransferIdOf(s),
-                new ValueList<ResumeFileState>(s.List(2, "files").Select(e =>
+                new ValueList<ResumeFileState>(s.List(2, "files", MaxFileList).Select(e =>
                     new ResumeFileState(e.U32(1, "file_index"), e.Enum<ResumeFileStatus>(2, "state", v), e.U64(3, "persisted"))))),
             MessageType.ResumePlan => new ResumePlan(
                 TransferIdOf(s),
-                new ValueList<ResumeFilePlan>(s.List(2, "files").Select(e =>
+                new ValueList<ResumeFilePlan>(s.List(2, "files", MaxFileList).Select(e =>
                     new ResumeFilePlan(e.U32(1, "file_index"), e.Enum<ResumeAction>(2, "action", v), e.U64(3, "start"), e.OptU64(4, "size"), e.OptI64(5, "mtime"))))),
             _ => throw new MalformedException($"unsupported type {type}"),
         };

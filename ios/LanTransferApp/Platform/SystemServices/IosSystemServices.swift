@@ -36,7 +36,7 @@ public final class IosFileLocator: FileLocator, @unchecked Sendable {
     }
 
     public func openFile(_ ref: StoredFileRef, mime: String) async -> LocateResult {
-        let url = URL(fileURLWithPath: ref.value)
+        let url = ContainerPaths.resolve(ref.value)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .notFound
         }
@@ -47,7 +47,7 @@ public final class IosFileLocator: FileLocator, @unchecked Sendable {
     }
 
     public func revealInFolder(_ ref: StoredFileRef) async -> LocateResult {
-        let url = URL(fileURLWithPath: ref.value)
+        let url = ContainerPaths.resolve(ref.value)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .notFound
         }
@@ -145,11 +145,43 @@ public final class IosNotifier: Notifier, @unchecked Sendable {
     }
 }
 
-/// iOS 前后台与防熄屏协调器：传输期间保持亮屏；切后台申请 `beginBackgroundTask` 宽限期并在到期前优雅暂停传输。
+/// 在主线程持有 `beginBackgroundTask` 标识：到期回调中必须同步调用 `endBackgroundTask`，否则系统会直接终止应用。
+@MainActor
+private final class BackgroundTaskHandle {
+    private var taskId: UIBackgroundTaskIdentifier = .invalid
+
+    var isRunning: Bool {
+        taskId != .invalid
+    }
+
+    func begin(name: String, onExpired: @escaping @MainActor @Sendable () -> Void) {
+        end()
+        // 系统在主线程调用到期回调
+        taskId = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            let handle = self
+            MainActor.assumeIsolated {
+                onExpired()
+                handle?.end()
+            }
+        }
+    }
+
+    func end() {
+        let current = taskId
+        taskId = .invalid
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+}
+
+/// iOS 前后台与防熄屏协调器：传输期间保持亮屏；切后台（或在后台开始传输）时申请 `beginBackgroundTask` 宽限期，
+/// 到期时同步结束后台任务并异步优雅暂停传输。
 public actor IosAppLifecycle: AppLifecycle {
     private var background: Bool = false
     private var transferActive: Bool = false
-    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var graceExpired: Bool = false
+    private var bgTask: BackgroundTaskHandle?
     private var onBackgroundExpiring: (@Sendable () async -> Void)?
 
     public init() {}
@@ -169,11 +201,14 @@ public actor IosAppLifecycle: AppLifecycle {
         }
         if !active {
             await endBackgroundTaskIfNeeded()
+        } else if background && bgTask == nil && !graceExpired {
+            await beginBackgroundGracePeriod()
         }
     }
 
     public func didEnterBackground() async {
         background = true
+        graceExpired = false
         if transferActive {
             await beginBackgroundGracePeriod()
         }
@@ -181,32 +216,46 @@ public actor IosAppLifecycle: AppLifecycle {
 
     public func willEnterForeground() async {
         background = false
+        graceExpired = false
         await endBackgroundTaskIfNeeded()
     }
 
     private func beginBackgroundGracePeriod() async {
         await endBackgroundTaskIfNeeded()
-        let taskId = await MainActor.run { () -> UIBackgroundTaskIdentifier in
-            UIApplication.shared.beginBackgroundTask(withName: "LanTransferActive") { [weak self] in
+        let handle = await MainActor.run { () -> BackgroundTaskHandle in
+            let created = BackgroundTaskHandle()
+            created.begin(name: "LanTransferActive") { [weak self] in
                 guard let lifecycle = self else { return }
                 Task { await lifecycle.handleBackgroundExpired() }
             }
+            return created
         }
-        bgTaskId = taskId
+        // 等待主线程期间可能有另一次调用（didEnterBackground 与 setTransferActive(true) 交错）已登记了句柄，
+        // 或已回到前台 / 传输已结束：结束这次新建的后台任务，不能覆盖仍在运行的句柄（否则它永远不会结束，系统会终止应用，IA-R1）
+        if bgTask != nil || !background || !transferActive || graceExpired {
+            await handle.end()
+            return
+        }
+        bgTask = handle
     }
 
+    /// 到期回调已在主线程同步结束后台任务，这里只做异步收尾。
     private func handleBackgroundExpired() async {
+        if let handle = bgTask {
+            let running = await handle.isRunning
+            if !running {
+                bgTask = nil
+            }
+        }
+        // 回调排队期间可能已回到前台：这时不能停止网络（IA-R2）
+        guard background else { return }
+        graceExpired = true
         await onBackgroundExpiring?()
-        await endBackgroundTaskIfNeeded()
     }
 
     private func endBackgroundTaskIfNeeded() async {
-        let id = bgTaskId
-        bgTaskId = .invalid
-        if id != .invalid {
-            await MainActor.run {
-                UIApplication.shared.endBackgroundTask(id)
-            }
-        }
+        guard let handle = bgTask else { return }
+        bgTask = nil
+        await handle.end()
     }
 }

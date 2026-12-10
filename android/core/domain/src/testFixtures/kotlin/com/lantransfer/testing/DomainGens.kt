@@ -15,8 +15,10 @@ import java.time.ZoneOffset
 
 // 领域层共享生成器：文件名、IPv4 与接口集合、本地时间。与协议层的 Gens 同属一个对象命名空间。
 
+private val reservedDigits: List<String> = ('0'..'9').map { it.toString() } + listOf("\u00B9", "\u00B2", "\u00B3")
+
 private val reservedStems: List<String> =
-    listOf("CON", "PRN", "AUX", "NUL") + (1..9).map { "COM$it" } + (1..9).map { "LPT$it" }
+    listOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") + reservedDigits.map { "COM$it" } + reservedDigits.map { "LPT$it" }
 
 private val extensions: List<String> =
     listOf("", ".txt", ".TXT", ".tar.gz", ".jpg", ".pdf", ".中文", ".", ". txt", ".a.b.c", ".longextension")

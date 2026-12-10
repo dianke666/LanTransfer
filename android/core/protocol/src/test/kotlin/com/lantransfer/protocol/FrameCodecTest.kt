@@ -10,6 +10,8 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.property.RandomSource
 import io.kotest.property.arbitrary.take
 
+private fun u32(v: Long) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+
 /** Frame / TLV / StrictUtf8 的示例测试（属性测试见 Property 1–4、6、7）。 */
 class FrameCodecTest : FunSpec({
     fun encode(m: ProtocolMessage) = FrameEncoder.encodeOrThrow(m)
@@ -40,6 +42,36 @@ class FrameCodecTest : FunSpec({
         FrameDecoder().feed(Bytes.ofHex("4c550100000001").toByteArray()).error shouldBe DecodeError.BadMagic
         FrameDecoder().feed(Bytes.ofHex("4c54ff00000000").toByteArray()).error shouldBe DecodeError.UnknownType(0xFF)
         FrameDecoder().feed(Bytes.ofHex("4c540300200001").toByteArray()).error shouldBe DecodeError.PayloadTooLarge(0x200001)
+    }
+
+    test("FrameGate：帧头到齐即检查，拒绝时不缓存载荷、之前的消息照常交付、之后不再接受输入") {
+        val seen = ArrayList<Pair<FrameHeader, List<ProtocolMessage>>>()
+        val d = FrameDecoder()
+        d.gate = FrameGate { h, decoded ->
+            seen += h to decoded.toList()
+            h.type != MessageType.FILE_CHUNK
+        }
+        val chunkHeader = byteArrayOf(0x4C, 0x54, MessageType.FILE_CHUNK.code.toByte()) + u32(0x100000)
+        val batch = d.feed(encode(Heartbeat) + chunkHeader)
+        batch.messages shouldContainExactly listOf(Heartbeat)
+        batch.error shouldBe null
+        batch.rejected shouldBe FrameHeader(MessageType.FILE_CHUNK, 0x100000)
+        d.rejected shouldBe FrameHeader(MessageType.FILE_CHUNK, 0x100000)
+        d.bufferedBytes shouldBe 0
+        seen.map { it.first.type } shouldContainExactly listOf(MessageType.HEARTBEAT, MessageType.FILE_CHUNK)
+        seen[1].second shouldContainExactly listOf(Heartbeat) // 本次输入中排在前面、尚未交出的消息
+        d.feed(encode(Heartbeat)) shouldBe DecodeBatch(emptyList(), null)
+    }
+
+    test("FrameGate 放行时与未设置时结果相同；magic / type / length 错误先于检查报告") {
+        val d = FrameDecoder()
+        d.gate = FrameGate { _, _ -> true }
+        d.feed(encode(Heartbeat) + encode(SessionResult(SessionResultCode.ACCEPTED))).messages shouldContainExactly
+            listOf(Heartbeat, SessionResult(SessionResultCode.ACCEPTED))
+        val strict = FrameDecoder()
+        strict.gate = FrameGate { _, _ -> false }
+        strict.feed(Bytes.ofHex("4c540300200001").toByteArray()).error shouldBe DecodeError.PayloadTooLarge(0x200001)
+        strict.rejected shouldBe null
     }
 
     test("出错前的完整消息先交付，出错后不再接受输入") {
@@ -78,6 +110,58 @@ class FrameCodecTest : FunSpec({
     test("编码超限时不输出字节") {
         val big = Text(MessageId(Bytes16.of(ByteArray(16))), 0, Bytes.of(ByteArray(ProtocolConstants.MAX_PAYLOAD)))
         FrameEncoder.encode(big).shouldBeInstanceOf<EncodeResult.PayloadTooLarge>()
+    }
+
+    context("D2：TLV 字段表按实际字段数分配，列表元素数有上限") {
+        val id = TransferId(Bytes16.of(ByteArray(16) { 1 }))
+
+        /** 帧头 + 载荷：RESUME_STATE{1: transfer_id, 2: List，count 与元素字节由调用方给出}。 */
+        fun resumeStateFrame(count: Long, elements: ByteArray): ByteArray {
+            val list = u32(count) + elements
+            val payload = byteArrayOf(1) + u32(16) + ByteArray(16) { 1 } + byteArrayOf(2) + u32(list.size.toLong()) + list
+            return byteArrayOf(0x4C, 0x54, MessageType.RESUME_STATE.code.toByte()) + u32(payload.size.toLong()) + payload
+        }
+
+        test("FILE_OFFER 恰好 1000 个文件可以解码；1001 个为 MalformedPayload，之前的消息照常交付") {
+            val ok = FileOffer(id, List(1000) { FileEntry("f$it", 0uL, "") })
+            FrameDecoder().feed(encode(ok)).messages shouldContainExactly listOf(ok)
+            val tooMany = FileOffer(id, List(1001) { FileEntry("f$it", 0uL, "") })
+            val batch = FrameDecoder().feed(encode(Heartbeat) + encode(tooMany))
+            batch.messages shouldContainExactly listOf(Heartbeat)
+            batch.error.shouldBeInstanceOf<DecodeError.MalformedPayload>().type shouldBe MessageType.FILE_OFFER.code
+        }
+
+        test("RESUME_STATE、RESUME_PLAN 的列表同样以 1000 为上限") {
+            val states = ResumeState(id, List(1000) { ResumeFileState(it.toUInt(), ResumeFileStatus.NONE, 0uL) })
+            FrameDecoder().feed(encode(states)).messages shouldContainExactly listOf(states)
+            FrameDecoder().feed(encode(ResumeState(id, List(1001) { ResumeFileState(it.toUInt(), ResumeFileStatus.NONE, 0uL) })))
+                .error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+            val plan = ResumePlan(id, List(1001) { ResumeFilePlan(it.toUInt(), ResumeAction.CONTINUE, 0uL, null, null) })
+            FrameDecoder().feed(encode(plan)).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+        }
+
+        test("接近 MAX_PAYLOAD 的载荷由大量空元素组成：在解析元素之前就报错") {
+            val n = 500_000L
+            val frame = resumeStateFrame(n, ByteArray((4 * n).toInt()))
+            (frame.size - 7 <= ProtocolConstants.MAX_PAYLOAD) shouldBe true
+            FrameDecoder().feed(frame).error.shouldBeInstanceOf<DecodeError.MalformedPayload>().detail shouldBe
+                "list 2 (files) has 500000 elements, limit 1000"
+        }
+
+        test("count 在上限内但超过剩余字节能容纳的元素数；count 为 0xFFFFFFFF") {
+            FrameDecoder().feed(resumeStateFrame(1000, ByteArray(8))).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+            FrameDecoder().feed(resumeStateFrame(0xFFFF_FFFFL, ByteArray(0))).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+            // count 为 0、没有多余字节：空列表（语义校验由接收方另行处理）
+            FrameDecoder().feed(resumeStateFrame(0, ByteArray(0))).messages shouldContainExactly listOf(ResumeState(id, emptyList()))
+            FrameDecoder().feed(resumeStateFrame(0, ByteArray(1))).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+        }
+
+        test("字段很多的 Struct：已知字段照常读取，tag 2–255 的未知字段全部跳过") {
+            val unknown = (2..255).fold(ByteArray(0)) { acc, t -> acc + byteArrayOf(t.toByte()) + u32(1) + byteArrayOf(7) }
+            val payload = byteArrayOf(1) + u32(16) + ByteArray(16) { 9 } + unknown
+            val frame = byteArrayOf(0x4C, 0x54, MessageType.TEXT_ACK.code.toByte()) + u32(payload.size.toLong()) + payload
+            FrameDecoder().feed(frame).messages shouldContainExactly listOf(TextAck(MessageId(Bytes16.of(ByteArray(16) { 9 }))))
+        }
     }
 
     test("StrictUtf8 往返与非法序列") {

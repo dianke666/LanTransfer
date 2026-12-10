@@ -11,6 +11,8 @@ namespace LanTransfer.Platform.Windows.Security;
 /// Windows DPAPI 身份存储（设计 C5.3、C7.1、M4）：
 /// <c>identity.bin</c> 格式：<c>version:u8(1) ‖ device_id[16] ‖ public_key[32] ‖ DPAPI(CurrentUser, private_key[32])</c>。
 /// 显示名称存放在 JsonSettingsStore 中，身份损坏重置时自动保留名称与可信设备列表（4.6）。
+/// 只有文件格式错误或 DPAPI 明确报告数据无效时才视为损坏并重置（先把原文件备份为 <c>identity.bin.bak</c>）；
+/// 文件被占用、无权访问等暂时性错误返回 <see cref="IdentityLoad.SaveFailed"/>（Corrupted = false），界面显示错误与“重试”（D4）。
 /// </summary>
 public sealed class DpapiIdentityStore : IIdentityStore
 {
@@ -43,10 +45,24 @@ public sealed class DpapiIdentityStore : IIdentityStore
             var existed = File.Exists(_identityPath);
             if (existed)
             {
-                if (TryReadIdentity(_identityPath, name) is { } loaded)
+                switch (ReadIdentity(_identityPath, name))
                 {
-                    _cached = loaded;
-                    return new IdentityLoad.Loaded(loaded);
+                    case ReadOutcome.Ok ok:
+                        _cached = ok.Identity;
+                        return new IdentityLoad.Loaded(ok.Identity);
+                    case ReadOutcome.Transient t:
+                        // 暂时无法读取：保留原文件，不生成新身份
+                        return new IdentityLoad.SaveFailed(t.Detail, Corrupted: false);
+                }
+
+                // 确认损坏：覆盖前保留一份备份（覆盖上一次的备份）
+                try
+                {
+                    File.Copy(_identityPath, BackupPath(_identityPath), overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    return new IdentityLoad.SaveFailed(ex.Message, Corrupted: true);
                 }
             }
 
@@ -100,38 +116,71 @@ public sealed class DpapiIdentityStore : IIdentityStore
         return def;
     }
 
-    private static DeviceIdentity? TryReadIdentity(string path, string displayName)
+    /// <summary>损坏身份文件的备份路径。</summary>
+    internal static string BackupPath(string identityPath) => identityPath + ".bak";
+
+    private static ReadOutcome ReadIdentity(string path, string displayName)
     {
+        byte[] data;
         try
         {
-            var data = File.ReadAllBytes(path);
-            if (data.Length <= HeaderSize || data[0] != FormatVersion)
+            data = File.ReadAllBytes(path);
+        }
+        catch (Exception ex)
+        {
+            // 共享冲突、文件被锁定、无权访问等：不是数据损坏
+            return new ReadOutcome.Transient(ex.Message);
+        }
+
+        if (data.Length <= HeaderSize || data[0] != FormatVersion)
+        {
+            return ReadOutcome.Corrupt.Instance;
+        }
+
+        byte[] privKey;
+        try
+        {
+            privKey = ProtectedData.Unprotect(data[HeaderSize..], optionalEntropy: null, DataProtectionScope.CurrentUser);
+        }
+        catch (CryptographicException ex) when (IsInvalidDataError(ex.HResult))
+        {
+            return ReadOutcome.Corrupt.Instance;
+        }
+        catch (Exception ex)
+        {
+            // 其他 DPAPI 失败（例如用户配置文件暂未加载）按暂时性错误处理
+            return new ReadOutcome.Transient(ex.Message);
+        }
+
+        if (privKey.Length != 32)
+        {
+            return ReadOutcome.Corrupt.Instance;
+        }
+
+        try
+        {
+            var kp = X25519KeyPair.FromPrivateKey(privKey);
+            if (!kp.PublicKey.Span.SequenceEqual(data.AsSpan(17, 32)))
             {
-                return null;
+                return ReadOutcome.Corrupt.Instance;
             }
 
             var devId = new DeviceId(Bytes16.Of(data.AsSpan(1, 16)));
-            var pubKey = data.AsSpan(17, 32);
-            var protectedPriv = data[HeaderSize..];
-            var privKey = ProtectedData.Unprotect(protectedPriv, optionalEntropy: null, DataProtectionScope.CurrentUser);
-            if (privKey.Length != 32)
-            {
-                return null;
-            }
-
-            var kp = X25519KeyPair.FromPrivateKey(privKey);
-            if (!kp.PublicKey.Span.SequenceEqual(pubKey))
-            {
-                return null;
-            }
-
-            return new DeviceIdentity(devId, kp, displayName);
+            return new ReadOutcome.Ok(new DeviceIdentity(devId, kp, displayName));
         }
         catch
         {
-            return null;
+            return ReadOutcome.Corrupt.Instance;
         }
     }
+
+    /// <summary>
+    /// DPAPI 明确表示数据本身无法解密的错误码：ERROR_INVALID_DATA（13）与 NTE_BAD_DATA。
+    /// NTE_BAD_KEY_STATE（0x8009000B）不在其中：域账户在域控制器不可达、漫游配置文件尚未同步时主密钥会暂时无法解密，
+    /// 之后可以恢复，按暂时性错误处理（D4），由用户重试。
+    /// </summary>
+    internal static bool IsInvalidDataError(int hresult) =>
+        hresult is 13 or unchecked((int)0x8007000D) or unchecked((int)0x80090005);
 
     private static string? TrySaveIdentity(string path, DeviceIdentity identity)
     {
@@ -186,4 +235,21 @@ public sealed class DpapiIdentityStore : IIdentityStore
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetComputerNameExW(int nameType, StringBuilder lpBuffer, ref int nSize);
+
+    /// <summary>读取 identity.bin 的结果：成功、确认损坏、暂时无法读取。</summary>
+    private abstract record ReadOutcome
+    {
+        private ReadOutcome()
+        {
+        }
+
+        public sealed record Ok(DeviceIdentity Identity) : ReadOutcome;
+
+        public sealed record Corrupt : ReadOutcome
+        {
+            public static Corrupt Instance { get; } = new();
+        }
+
+        public sealed record Transient(string Detail) : ReadOutcome;
+    }
 }

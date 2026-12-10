@@ -30,6 +30,10 @@ targets:
         excludes:
           - "**/*.entitlements"
           - "Info.plist"
+          - "Resources/PrivacyInfo.xcprivacy"
+      # 隐私清单显式放入 Copy Bundle Resources（从目录源中排除，避免重复添加）
+      - path: LanTransferApp/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: LanTransferCore
         product: LanTransferProtocol
@@ -63,6 +67,10 @@ targets:
         excludes:
           - "**/*.entitlements"
           - "Info.plist"
+          - "PrivacyInfo.xcprivacy"
+      # 扩展自己的隐私清单（链接了 LanTransferEngine 的 systemUptime 与 UserDefaults），同样显式放入 Copy Bundle Resources
+      - path: LanTransferShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: LanTransferApp/UI/Text/UiText.g.swift
       - path: LanTransferApp/UI/Theme/LanTheme.swift
       - path: LanTransferApp/Platform/AppGroupConfig.swift

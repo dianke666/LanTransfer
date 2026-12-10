@@ -12,7 +12,7 @@ namespace LanTransfer.Platform.Windows.Network;
 /// <summary>
 /// Windows 套接字传输实现（设计 C5.1、C7.1）：唯一允许创建套接字的类。
 /// TCP 出站先绑定本地接口地址并设 SO_SNDBUF = 512 KiB；监听设 ExclusiveAddressUse；
-/// UDP 接收开启 PacketInformation 并关闭 SIO_UDP_CONNRESET，按接口独立发送定向广播与组播。
+/// UDP 接收同样设 ExclusiveAddressUse、开启 PacketInformation 并关闭 SIO_UDP_CONNRESET，按接口独立发送定向广播与组播。
 /// </summary>
 public sealed class WindowsTransport(INetworkMonitor network) : ITransport
 {
@@ -97,7 +97,9 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
         var recv = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            recv.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            // 接收定向广播与组播不需要 SO_REUSEADDR；独占端口，防止本机其他进程绑定同一端口截获发给本机的单播数据报。
+            // 代价：同一台电脑上第二个用户会话中的实例无法绑定发现端口，该实例显示“自动发现不可用”，手动连接不受影响。
+            recv.ExclusiveAddressUse = true;
             recv.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Broadcast, true);
             try
             {
@@ -225,22 +227,69 @@ public sealed class WindowsTransport(INetworkMonitor network) : ITransport
 
         public int Port { get; }
 
+        /// <summary>
+        /// 只有监听已关闭（或监听套接字本身已失效）时才返回 null；单个入站连接在 accept 前后被重置等暂时性错误
+        /// 不会结束监听，而是丢弃该连接继续等待下一个（SessionManager 把 null 视为监听结束）。
+        /// </summary>
         public async ValueTask<ITcpConn?> AcceptAsync(CancellationToken ct = default)
         {
-            try
+            var failures = 0;
+            while (Volatile.Read(ref _closed) == 0)
             {
-                var client = await _sock.AcceptAsync(ct).ConfigureAwait(false);
-                return new WindowsTcpConn(client);
+                Socket client;
+                try
+                {
+                    client = await _sock.AcceptAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+                catch (SocketException ex) when (Volatile.Read(ref _closed) == 0 && !IsListenerBroken(ex.SocketErrorCode))
+                {
+                    // 单个连接在 accept 完成前被对端重置或中止：立即接受下一个，不退避（否则局域网主机反复发 RST 即可拖慢监听）
+                    if (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+                    {
+                        continue;
+                    }
+
+                    // 句柄或缓冲区暂时不足等资源性错误：短暂退避后继续接受
+                    failures++;
+                    await Task.Delay(Math.Min(50 << Math.Min(failures - 1, 5), 1_000), ct).ConfigureAwait(false);
+                    continue;
+                }
+                catch
+                {
+                    return null;
+                }
+
+                failures = 0;
+                try
+                {
+                    return new WindowsTcpConn(client);
+                }
+                catch
+                {
+                    // 连接在读取端点前已被对端重置：释放该套接字，继续等待下一个连接
+                    client.Dispose();
+                }
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                return null;
-            }
+
+            return null;
         }
+
+        /// <summary>表示监听套接字本身已被关闭或不可再用的错误码。</summary>
+        private static bool IsListenerBroken(SocketError code) =>
+            code is SocketError.OperationAborted
+                or SocketError.Interrupted
+                or SocketError.NotSocket
+                or SocketError.InvalidArgument
+                or SocketError.Shutdown
+                or SocketError.OperationNotSupported;
 
         public void Close()
         {

@@ -141,30 +141,32 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
         }
     }
 
-    override fun list(limit: Int): ListResult<HistoryRecord> = try {
+    /**
+     * 最新的 [limit] 条记录（按 recorded_at、seq），升序返回（20.2、D5）。
+     * 文字和文件各取最新的 [limit] 条再合并，合并后保留最后 [limit] 条。
+     */
+    override fun list(limit: Int): ListResult<HistoryRecord> = if (limit <= 0) ListResult.Ok(emptyList()) else try {
         val d = db.dao()
         val texts = d.listTexts(limit).map { HistoryRecord.Text(it.toDomain()) }
-        val tasksByKey = d.allTasks().associateBy { Bytes16.of(it.transferId) }
-        val files = d.allFiles().mapNotNull { f ->
-            val task = tasksByKey[Bytes16.of(f.transferId)] ?: return@mapNotNull null
-            val interrupt = task.interruptReason?.let { code ->
-                InterruptReason.fromCode(code)?.let { InterruptInfo(it, task.interruptDetail) }
+        val files = d.recentFilesWithTask(limit).map { row ->
+            val interrupt = row.interruptReason?.let { code ->
+                InterruptReason.fromCode(code)?.let { InterruptInfo(it, row.interruptDetail) }
             }
             HistoryRecord.File(
                 FileRecord(
-                    file = f.toDomain(),
-                    peer = DeviceId(Bytes16.of(task.peerId)),
-                    peerName = task.peerName,
-                    direction = Direction.fromCode(task.direction) ?: Direction.RECEIVE,
-                    recordedAt = RecordTime(task.recordedAt, task.recordedTz),
-                    taskState = TaskState.fromCode(task.state) ?: TaskState.INTERRUPTED,
+                    file = row.file.toDomain(),
+                    peer = DeviceId(Bytes16.of(row.peerId)),
+                    peerName = row.peerName,
+                    direction = Direction.fromCode(row.direction) ?: Direction.RECEIVE,
+                    recordedAt = RecordTime(row.recordedAt, row.recordedTz),
+                    taskState = TaskState.fromCode(row.state) ?: TaskState.INTERRUPTED,
                     interrupt = interrupt,
                 ),
             )
         }
         val merged = (texts + files)
             .sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq }))
-            .take(limit)
+            .takeLast(limit)
         ListResult.Ok(merged)
     } catch (e: Throwable) {
         ListResult.Failed(e.message ?: "读取传输记录失败")
@@ -191,6 +193,21 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
             d.clearTexts()
             d.clearFiles()
             d.clearTasks()
+        }
+    }
+
+    /**
+     * 删除与 [peer] 的全部文字、任务、文件行和待发送的取消通知（设备列表“删除会话”，D8），
+     * 在同一事务内完成；trusted_device 由 PairingService.unpair 负责删除。
+     */
+    fun deletePeerRecords(peer: DeviceId): StoreResult = runWrite {
+        db.runInTransaction {
+            val d = db.dao()
+            val peerBytes = peer.value.toByteArray()
+            d.deleteTextsForPeer(peerBytes)
+            d.deleteFilesForPeer(peerBytes)
+            d.deleteTasksForPeer(peerBytes)
+            d.deletePendingCancels(peerBytes)
         }
     }
 }
@@ -234,13 +251,29 @@ class RoomTaskStore(
         task.toDomain(files)
     }.getOrNull()
 
-    override fun unfinished(): List<TaskRecord> = runCatching {
+    override fun unfinished(): List<TaskRecord> = unfinishedOrNull().orEmpty()
+
+    /** 未结束的任务；读取失败时返回 null（调用方据此区分“没有”与“读不到”）。 */
+    fun unfinishedOrNull(): List<TaskRecord>? = runCatching {
         val d = db.dao()
         d.unfinishedTasks().map { t ->
             val files = d.filesForTask(t.transferId).map { it.toDomain() }
             t.toDomain(files)
         }
+    }.getOrNull()
+
+    /** 与 [peer] 的最近 [limit] 个任务（含已结束的），按记录时间升序；会话界面据此显示上次运行留下的文件任务。 */
+    fun recentForPeer(peer: DeviceId, limit: Int): List<TaskRecord> = runCatching {
+        val d = db.dao()
+        d.recentTasksForPeer(peer.value.toByteArray(), limit).asReversed().map { t ->
+            t.toDomain(d.filesForTask(t.transferId).map { it.toDomain() })
+        }
     }.getOrDefault(emptyList())
+
+    /** 已保存的第 [index] 个文件的临时文件引用（续传时接收存储优先复用它，A1）；没有时为 null。 */
+    fun storedTempRef(id: TransferId, index: Int): TempRef? = runCatching {
+        db.dao().getFile(id.value.toByteArray(), index)?.tempRef?.let { TempRef(it) }
+    }.getOrNull()
 
     override fun addPendingCancel(peer: DeviceId, id: TransferId): StoreResult = runWrite {
         db.dao().insertPendingCancel(

@@ -15,6 +15,7 @@ import com.lantransfer.engine.ports.UdpOpenResult
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.ProtocolConstants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
@@ -91,27 +92,37 @@ class AndroidTransport(
         return null
     }
 
-    override fun openUdp(port: Int): UdpOpenResult = try {
-        val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val lock = wifiMgr?.createMulticastLock("LanTransferDiscovery")?.apply {
-            setReferenceCounted(false)
-            runCatching { acquire() }
-        }
-        val socket = MulticastSocket(null).apply {
-            reuseAddress = true
-            broadcast = true
-            bind(InetSocketAddress(port))
-        }
-        val group = InetSocketAddress(ProtocolConstants.MULTICAST_GROUP.toIpv4().toInetAddress(), port)
-        for (iface in networkMonitor.interfaces.value) {
-            runCatching {
-                val nif = NetworkInterface.getByName(iface.name) ?: return@runCatching
-                socket.joinGroup(group, nif)
+    /**
+     * 整个进程共用一个 MulticastLock（A12）：按引用计数，每个成功打开的端点持有一次、关闭时释放一次；
+     * 绑定失败的重试不会创建新锁，也不会留下未释放的持有。
+     */
+    private val multicastLock: WifiManager.MulticastLock? by lazy {
+        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createMulticastLock("LanTransferDiscovery")
+            ?.apply { setReferenceCounted(true) }
+    }
+
+    override fun openUdp(port: Int): UdpOpenResult {
+        var socket: MulticastSocket? = null
+        return try {
+            val s = MulticastSocket(null).also { socket = it }
+            s.reuseAddress = true
+            s.broadcast = true
+            s.bind(InetSocketAddress(port))
+            val group = InetSocketAddress(ProtocolConstants.MULTICAST_GROUP.toIpv4().toInetAddress(), port)
+            for (iface in networkMonitor.interfaces.value) {
+                runCatching {
+                    val nif = NetworkInterface.getByName(iface.name) ?: return@runCatching
+                    s.joinGroup(group, nif)
+                }
             }
+            // 绑定成功后才持有锁
+            val lock = multicastLock?.takeIf { l -> runCatching { l.acquire() }.isSuccess }
+            UdpOpenResult.Ok(AndroidUdpEndpoint(s, lock, networkMonitor))
+        } catch (e: IOException) {
+            runCatching { socket?.close() }
+            UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
         }
-        UdpOpenResult.Ok(AndroidUdpEndpoint(socket, lock, networkMonitor))
-    } catch (e: IOException) {
-        UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
     }
 
     private companion object {
@@ -169,20 +180,39 @@ private class SocketTcpConn(private val socket: Socket) : TcpConn {
 private class ServerSocketTcpListener(private val server: ServerSocket) : TcpListener {
     override val port: Int get() = server.localPort
 
+    /**
+     * 下一个入站连接；只有监听已关闭时返回 null（SessionManager 据此停止接受连接）。
+     * 单个连接出错（对方已重置、文件描述符暂时不足等）时跳过该连接继续等待。
+     */
     override suspend fun accept(): TcpConn? = withContext(Dispatchers.IO) {
-        try {
-            val s = server.accept()
-            s.tcpNoDelay = true
-            s.sendBufferSize = 512 * 1024
-            s.receiveBufferSize = 512 * 1024
-            SocketTcpConn(s)
-        } catch (_: IOException) {
-            null
+        var conn: TcpConn? = null
+        while (conn == null) {
+            val s = try {
+                server.accept()
+            } catch (_: IOException) {
+                if (server.isClosed) return@withContext null
+                delay(ACCEPT_RETRY_DELAY_MS)
+                continue
+            }
+            conn = try {
+                s.tcpNoDelay = true
+                s.sendBufferSize = 512 * 1024
+                s.receiveBufferSize = 512 * 1024
+                SocketTcpConn(s)
+            } catch (_: IOException) {
+                runCatching { s.close() }
+                null
+            }
         }
+        conn
     }
 
     override fun close() {
         runCatching { server.close() }
+    }
+
+    private companion object {
+        const val ACCEPT_RETRY_DELAY_MS = 100L
     }
 }
 
@@ -243,11 +273,8 @@ private class AndroidUdpEndpoint(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             runCatching { socket.close() }
-            runCatching {
-                if (multicastLock?.isHeld == true) {
-                    multicastLock.release()
-                }
-            }
+            // 释放本端点持有的那一次（锁按引用计数，由进程内全部端点共用）
+            runCatching { multicastLock?.release() }
         }
     }
 

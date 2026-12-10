@@ -109,7 +109,7 @@ internal object MessageCodec {
             MessageType.TEXT_CORRUPT -> TextCorrupt(MessageId(s.bytes16(1, "message_id")))
             MessageType.FILE_OFFER -> FileOffer(
                 transferId(s),
-                s.list(2, "files").map { e ->
+                s.list(2, "files", MAX_FILE_LIST).map { e ->
                     FileEntry(e.string(1, "name"), e.u64(2, "size"), e.string(3, "mime"), e.optI64(4, "mtime"))
                 },
             )
@@ -132,13 +132,13 @@ internal object MessageCodec {
             MessageType.RESUME_REQUEST -> ResumeRequest(transferId(s))
             MessageType.RESUME_STATE -> ResumeState(
                 transferId(s),
-                s.list(2, "files").map { e ->
+                s.list(2, "files", MAX_FILE_LIST).map { e ->
                     ResumeFileState(e.u32(1, "file_index"), e.enum(2, "state", ResumeFileStatus.entries, v), e.u64(3, "persisted"))
                 },
             )
             MessageType.RESUME_PLAN -> ResumePlan(
                 transferId(s),
-                s.list(2, "files").map { e ->
+                s.list(2, "files", MAX_FILE_LIST).map { e ->
                     ResumeFilePlan(
                         e.u32(1, "file_index"),
                         e.enum(2, "action", ResumeAction.entries, v),
@@ -152,4 +152,10 @@ internal object MessageCodec {
     }
 
     private fun transferId(s: TlvStruct) = TransferId(s.bytes16(1, "transfer_id"))
+
+    /**
+     * 1.0 中的列表都是同一个传输任务的文件（FILE_OFFER、RESUME_STATE、RESUME_PLAN 各至多 1 个列表），元素数不超过单个 Offer 的文件数上限；
+     * 超过时按 MalformedPayload 处理，不再逐个解析元素（D2）。
+     */
+    private const val MAX_FILE_LIST = ProtocolConstants.MAX_FILES_PER_OFFER
 }

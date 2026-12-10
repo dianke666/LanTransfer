@@ -9,7 +9,8 @@ namespace LanTransfer.Platform.Windows.SystemServices;
 
 /// <summary>
 /// Windows 文件定位与打开（设计 C5.4、需求 19.1、19.4–19.7、19.11）：
-/// 使用 AssocQueryString 检查扩展名关联后通过 ShellExecute 打开文件，用 SHOpenFolderAndSelectItems 在资源管理器中选中文件。
+/// 直接用 ShellExecuteEx（默认动词、不显示系统错误界面）打开文件，由返回的错误码判断“没有可打开此文件的应用”，
+/// 因此默认程序为应用商店应用（没有可执行文件路径）时也能正常打开；用 SHOpenFolderAndSelectItems 在资源管理器中选中文件。
 /// </summary>
 public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLocator
 {
@@ -21,21 +22,55 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             return LocateResult.NotFound;
         }
 
-        var ext = Path.GetExtension(path);
-        if (string.IsNullOrEmpty(ext) || !HasAssociatedApp(ext))
+        var info = new ShellExecuteInfo
         {
-            return LocateResult.NoHandler;
-        }
+            Size = Marshal.SizeOf<ShellExecuteInfo>(),
+            Mask = SeeMaskNoAsync | SeeMaskFlagNoUi,
+            FilePath = path,
+            Show = SwShowNormal,
+        };
 
         try
         {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-            return LocateResult.Ok;
+            if (ShellExecuteExW(ref info))
+            {
+                return LocateResult.Ok;
+            }
+
+            return MapShellExecuteError(Marshal.GetLastPInvokeError(), info.InstApp.ToInt64());
         }
         catch
         {
             return LocateResult.NoHandler;
         }
+    }
+
+    /// <summary>
+    /// ShellExecuteEx 失败时的错误映射：没有关联程序（ERROR_NO_ASSOCIATION 1155 / SE_ERR_NOASSOC 31）为 NoHandler，
+    /// 文件或路径不存在为 NotFound，拒绝访问为 NoAccess，用户取消（例如 SmartScreen 或 UAC）为 Ok（不再提示），其他按 NoHandler 处理。
+    /// </summary>
+    internal static LocateResult MapShellExecuteError(int win32Error, long instApp)
+    {
+        switch (win32Error)
+        {
+            case ErrorNoAssociation:
+                return LocateResult.NoHandler;
+            case ErrorFileNotFound:
+            case ErrorPathNotFound:
+                return LocateResult.NotFound;
+            case ErrorAccessDenied:
+                return LocateResult.NoAccess;
+            case ErrorCancelled:
+                return LocateResult.Ok;
+        }
+
+        return instApp switch
+        {
+            SeErrNoAssoc or SeErrAssocIncomplete => LocateResult.NoHandler,
+            SeErrFileNotFound or SeErrPathNotFound => LocateResult.NotFound,
+            SeErrAccessDenied => LocateResult.NoAccess,
+            _ => LocateResult.NoHandler,
+        };
     }
 
     public LocateResult RevealInFolder(StoredFileRef f)
@@ -94,10 +129,14 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
         }
     }
 
+    /// <summary>
+    /// 扩展名是否有关联的可执行文件。只用于提示，不作为能否打开的依据：默认程序为应用商店应用时这里返回 false，
+    /// 但 <see cref="OpenFile"/> 仍可打开。
+    /// </summary>
     public static bool HasAssociatedApp(string extension)
     {
         uint len = 0;
-        var hr = AssocQueryStringW(0x00000040 /* ASSOCF_NOTRUNCATE */, 2 /* ASSOCSTR_EXECUTABLE */, extension, null, null, ref len);
+        var hr = AssocQueryStringW(AssocfNoTruncate, 2 /* ASSOCSTR_EXECUTABLE */, extension, null, null, ref len);
         if (hr != 1 /* S_FALSE */ && hr != 0)
         {
             return false;
@@ -109,9 +148,53 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
         }
 
         var sb = new StringBuilder((int)len);
-        hr = AssocQueryStringW(0x00000040, 2, extension, null, sb, ref len);
+        hr = AssocQueryStringW(AssocfNoTruncate, 2, extension, null, sb, ref len);
         return hr == 0 && sb.Length > 0;
     }
+
+    private const uint AssocfNoTruncate = 0x00000020;
+    private const uint SeeMaskNoAsync = 0x00000100;
+    private const uint SeeMaskFlagNoUi = 0x00000400;
+    private const int SwShowNormal = 1;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorCancelled = 1223;
+    private const int ErrorNoAssociation = 1155;
+    private const long SeErrFileNotFound = 2;
+    private const long SeErrPathNotFound = 3;
+    private const long SeErrAccessDenied = 5;
+    private const long SeErrAssocIncomplete = 27;
+    private const long SeErrNoAssoc = 31;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellExecuteInfo
+    {
+        public int Size;
+        public uint Mask;
+        public IntPtr Hwnd;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? Verb;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? FilePath;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? Parameters;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? WorkingDirectory;
+        public int Show;
+        public IntPtr InstApp;
+        public IntPtr IdList;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? ClassName;
+        public IntPtr KeyClass;
+        public uint HotKey;
+        public IntPtr IconOrMonitor;
+        public IntPtr ProcessHandle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShellExecuteExW(ref ShellExecuteInfo info);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHParseDisplayName(string name, IntPtr bindingContext, out IntPtr pidl, uint sfgaoIn, out uint psfgaoOut);

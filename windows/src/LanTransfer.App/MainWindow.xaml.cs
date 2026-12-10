@@ -31,6 +31,7 @@ public partial class MainWindow : Window
             ConfirmDeleteFileAsync,
             ConfirmClearAllAsync,
             ConfirmUnpairAsync,
+            ConfirmDeleteConversationAsync,
             HandleOpenFailure,
             HandleLocateResult);
 
@@ -273,6 +274,18 @@ public partial class MainWindow : Window
             UiText.DialogUnpairTitle,
             UiText.DialogUnpairDesc(peerName),
             UiText.BtnUnpair,
+            cancelText: UiText.BtnCancel,
+            tone: DialogTone.Danger);
+        return Task.FromResult(outcome == DialogOutcome.Primary);
+    }
+
+    private Task<bool> ConfirmDeleteConversationAsync(string peerName)
+    {
+        var outcome = AppDialog.ShowDialog(
+            this,
+            UiText.DialogDeleteConversationTitle,
+            UiText.DialogDeleteConversationDesc(peerName),
+            UiText.BtnDelete,
             cancelText: UiText.BtnCancel,
             tone: DialogTone.Danger);
         return Task.FromResult(outcome == DialogOutcome.Primary);

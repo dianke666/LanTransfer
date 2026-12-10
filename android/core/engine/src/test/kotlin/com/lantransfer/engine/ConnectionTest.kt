@@ -6,8 +6,11 @@ import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.FileChunk
+import com.lantransfer.protocol.FrameEncoder
 import com.lantransfer.protocol.Heartbeat
+import com.lantransfer.protocol.Intent
 import com.lantransfer.protocol.MessageId
+import com.lantransfer.protocol.MessageType
 import com.lantransfer.protocol.PairCancel
 import com.lantransfer.protocol.PairCancelReason
 import com.lantransfer.protocol.PairComplete
@@ -21,6 +24,7 @@ import com.lantransfer.protocol.Text
 import com.lantransfer.protocol.TextAck
 import com.lantransfer.protocol.TransferId
 import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
@@ -37,6 +41,12 @@ private fun TestScope.advance(ms: Long) {
     testScheduler.advanceTimeBy(ms)
     testScheduler.runCurrent()
 }
+
+/** 只有帧头、声明载荷长度为 [length] 的明文（载荷不发送）。 */
+private fun frameHeader(type: MessageType, length: Long): ByteArray = byteArrayOf(
+    0x4C, 0x54, type.code.toByte(),
+    (length ushr 24).toByte(), (length ushr 16).toByte(), (length ushr 8).toByte(), length.toByte(),
+)
 
 class ConnectionTest : FunSpec({
     context("Pending 阶段（C1.11、10.4）") {
@@ -70,16 +80,129 @@ class ConnectionTest : FunSpec({
             }
         }
 
-        test("接收方收到 PAIR_COMPLETE 时切换为 Active") {
+        test("接收方在等待 PAIR_COMPLETE 时收到它才切换为 Active") {
             runTest {
                 val clock = FakeClock(testScheduler)
                 val t = connectionUnderTest(backgroundScope, clock)
+                t.conn.expectPairComplete()
                 t.peer.send(PairComplete)
                 t.peer.send(text(3))
                 runCurrent()
                 t.conn.state.value shouldBe ConnState.Active
                 t.conn.incoming.receive() shouldBe PairComplete
                 t.conn.incoming.receive() shouldBe text(3)
+            }
+        }
+
+        test("D3：不在等待 PAIR_COMPLETE 时收到它（接收方仍在等用户确认），以协议错误关闭，不切换为 Active，紧随其后的消息不交付") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                val req = PairRequest(Bytes.of(ByteArray(32) { 7 }))
+                t.peer.send(req)
+                t.peer.send(PairComplete)
+                t.peer.send(text(4))
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.ProtocolError("unexpected PAIR_COMPLETE"))
+                t.conn.incoming.toList() shouldContainExactly listOf(req)
+                t.peer.receive().shouldBeNull()
+            }
+        }
+
+        test("D3：发起方收到 PAIR_COMPLETE 同样是协议错误") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock, role = Role.INITIATOR)
+                t.conn.expectPairComplete()
+                t.peer.send(PairComplete)
+                runCurrent()
+                t.conn.state.value.shouldBeInstanceOf<ConnState.Closed>().reason.shouldBeInstanceOf<CloseReason.ProtocolError>()
+            }
+        }
+
+        test("D3：Pending 阶段至多交付 PENDING_INBOX_LIMIT 条消息，再多一条即以协议错误关闭（HEARTBEAT 不计）") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                val cancel = PairCancel(PairCancelReason.USER)
+                repeat(Connection.PENDING_INBOX_LIMIT) {
+                    t.peer.send(cancel)
+                    t.peer.send(Heartbeat)
+                }
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Pending
+                t.peer.send(cancel)
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.ProtocolError("too many messages while pending"))
+                t.conn.incoming.toList().size shouldBe Connection.PENDING_INBOX_LIMIT
+            }
+        }
+
+        test("D3：转为 Active 之后不再计数") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock, role = Role.INITIATOR)
+                t.peer.send(SessionResult(SessionResultCode.ACCEPTED))
+                repeat(Connection.PENDING_INBOX_LIMIT * 2) { t.peer.send(text(it)) }
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Active
+                repeat(Connection.PENDING_INBOX_LIMIT * 2 + 1) { t.conn.incoming.receive() }
+            }
+        }
+
+        test("R1：Pending 阶段只收到白名单以外类型的帧头（载荷未到）就回复 NOT_TRUSTED 并关闭") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                t.peer.sendPlain(frameHeader(MessageType.FILE_CHUNK, 2 * 1024 * 1024))
+                runCurrent()
+                t.peer.receive() shouldBe SessionResult(SessionResultCode.NOT_TRUSTED)
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.PendingViolation)
+                t.conn.incoming.toList().shouldBeEmpty()
+            }
+        }
+
+        test("R1：Pending 阶段白名单类型的载荷长度超过 PENDING_MAX_PAYLOAD，帧头到齐即以协议错误关闭；恰好等于上限时继续等待载荷") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                t.peer.sendPlain(frameHeader(MessageType.PAIR_REQUEST, Connection.PENDING_MAX_PAYLOAD + 1L))
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.ProtocolError("frame too large while pending"))
+                val u = connectionUnderTest(backgroundScope, clock)
+                u.peer.sendPlain(frameHeader(MessageType.PAIR_REQUEST, Connection.PENDING_MAX_PAYLOAD.toLong()))
+                runCurrent()
+                u.conn.state.value shouldBe ConnState.Pending
+            }
+        }
+
+        test("R1：Active 之后不再限制类型和长度；同一 record 中 ACCEPTED 之后的应用消息照常交付") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock, role = Role.INITIATOR)
+                t.peer.sendPlain(FrameEncoder.encodeOrThrow(SessionResult(SessionResultCode.ACCEPTED)) + FrameEncoder.encodeOrThrow(text(5)))
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Active
+                t.conn.incoming.receive() shouldBe SessionResult(SessionResultCode.ACCEPTED)
+                t.conn.incoming.receive() shouldBe text(5)
+                t.peer.sendPlain(frameHeader(MessageType.FILE_CHUNK, Connection.PENDING_MAX_PAYLOAD + 1L))
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Active
+            }
+        }
+
+        test("R4：intent 为 PAIR 的发起方收到 ACCEPTED 不切换为 Active，紧随其后的应用消息按 Pending 违规处理") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock, role = Role.INITIATOR, intent = Intent.PAIR)
+                t.peer.send(SessionResult(SessionResultCode.ACCEPTED))
+                runCurrent()
+                t.conn.state.value shouldBe ConnState.Pending
+                t.peer.send(text(6))
+                runCurrent()
+                t.peer.receive() shouldBe SessionResult(SessionResultCode.NOT_TRUSTED)
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.PendingViolation)
+                t.conn.incoming.toList() shouldContainExactly listOf(SessionResult(SessionResultCode.ACCEPTED))
             }
         }
     }

@@ -23,6 +23,7 @@ import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.EphemeralKeySource
 import com.lantransfer.protocol.ProtocolMessage
 import com.lantransfer.protocol.SessionCloseReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 // - shutdownNetworking：停止发现、关闭监听与全部 Session（21.4、21.9）；之后可再次 startNetworking。
 // - 分发器：每个已注册 Session 的应用消息依次交给 TextService、FileTransferEngine；配对消息由 PairingService 直接读取
 //   PendingConnection，不经过这里。PairingService.unpair 经 cancelTransfers 接到 FileTransferEngine.cancelPeer（Q7）。
+//   Session 的消息全部分发之后，分发器才把它的关闭交给 FileTransferEngine（S3）。
 
 /** EngineHost 需要的全部平台适配器（由 Android Application 容器 / Windows 宿主创建）。 */
 class EnginePorts(
@@ -161,23 +163,43 @@ class EngineHost(
             p.transport, p.network, identity, deviceType, p.trust, p.clock, scope, p.keys, name,
             addressBook = discovery::addressOf, timings = sessionTimings,
         )
-        // 先订阅 Session 事件（UNDISPATCHED），再创建其余服务、开始监听：不会漏掉任何 Session
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            sessions.events.collect { e ->
-                if (e is SessionEvent.Opened) scope.launch { for (m in e.session.incoming) dispatch(e.session, m) }
-            }
-        }
         val text = TextService(sessions, p.history, p.trust, p.clipboard, p.notifier, p.settings, p.lifecycle, p.textCache, p.clock, p.rng, scope)
         val files = FileTransferEngine(
             sessions, p.storage, p.sources, p.tasks, p.trust, p.notifier, p.settings, p.lifecycle, p.textCache, p.clock, p.rng, scope, profile, io,
-            transferTimings,
+            transferTimings, dispatcherReportsClose = true,
         )
+        // 先订阅 Session 事件（UNDISPATCHED），再开始监听：不会漏掉任何 Session
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            sessions.events.collect { e ->
+                if (e is SessionEvent.Opened) scope.launch { pump(e.session, files) }
+            }
+        }
         val pairing = PairingService(
             sessions, p.trust, PairingTokenRegistry(p.rng), p.clock, p.rng, scope, identity, p.network, name,
             listenPort = { listenPort },
             cancelTransfers = { peer -> files.cancelPeer(peer) },
         )
         return EngineServices(identity, sessions, discovery, pairing, text, files)
+    }
+
+    /**
+     * 一个 Session 的消息泵：依次分发应用消息；通道关闭（已收到的消息都已分发）之后才通知 FileTransferEngine 该 Session 已关闭，
+     * 关闭不会越过它之前收到的消息（S3）。
+     */
+    private suspend fun pump(session: Session, files: FileTransferEngine) {
+        try {
+            for (m in session.incoming) {
+                try {
+                    dispatch(session, m)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 一条消息的处理异常不结束该 Session 的分发
+                }
+            }
+        } finally {
+            files.onSessionClosed(session)
+        }
     }
 
     /**

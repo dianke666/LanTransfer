@@ -7,8 +7,10 @@ namespace LanTransfer.Testing;
 // 领域层共享生成器：文件名、IPv4 与接口集合、本地时间。与 Kotlin 侧 core/domain testFixtures 中的 DomainGens.kt 对应。
 public static partial class Gens
 {
+    private static readonly string[] ReservedDigits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00B9", "\u00B2", "\u00B3"];
+
     private static readonly string[] ReservedStems =
-        ["CON", "PRN", "AUX", "NUL", .. Enumerable.Range(1, 9).Select(i => $"COM{i}"), .. Enumerable.Range(1, 9).Select(i => $"LPT{i}")];
+        ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", .. ReservedDigits.Select(d => "COM" + d), .. ReservedDigits.Select(d => "LPT" + d)];
 
     private static readonly string[] Extensions =
         ["", ".txt", ".TXT", ".tar.gz", ".jpg", ".pdf", ".中文", ".", ". txt", ".a.b.c", ".longextension"];
