@@ -455,7 +455,10 @@ public final class AppController {
         do {
             // 直接写入发送暂存目录，断点续传与重启后仍可读取，任务结束后随暂存副本一起删除
             let fileURL = try OutgoingFileStaging.newEntryURL(fileName: fileName)
-            try StrictUtf8.encode(text).write(to: fileURL, options: .atomic)
+            // 11.13：UTF-8 BOM（EF BB BF）加文字的 UTF-8 字节，让中文 Windows 上按 GBK 猜测编码的程序也能正确识别，避免乱码
+            var content = Data([0xEF, 0xBB, 0xBF])
+            content.append(StrictUtf8.encode(text))
+            try content.write(to: fileURL, options: .atomic)
             let ref = SourceRef(ContainerPaths.encode(fileURL))
             Task {
                 let res = await engine.fileTransferEngine.sendFiles(peer: peer, sources: [ref])

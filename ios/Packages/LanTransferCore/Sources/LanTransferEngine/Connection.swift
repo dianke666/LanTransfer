@@ -44,6 +44,8 @@ public actor Connection {
     private let intent: Intent
 
     private var state: ConnectionState = .pending
+    /// 与 state 变为 closed 同步置位，不经过 actor 切换即可读取（见 isClosed）。
+    private nonisolated let closedFlag = ClosedFlag()
     private var incomingQueue: [ProtocolMessage] = []
     private var incomingWaiter: CheckedContinuation<ProtocolMessage?, Never>?
     private var incomingFinished: Bool = false
@@ -129,6 +131,11 @@ public actor Connection {
         state
     }
 
+    /// 连接是否已关闭。不需要 await：SessionManager 在没有挂起点的判定中（同时互连判定、登记）用它排除已关闭的 Session。
+    public nonisolated var isClosed: Bool {
+        closedFlag.isSet
+    }
+
     public func onClose(_ callback: @escaping @Sendable (CloseReason) -> Void) {
         if case .closed(let reason) = state {
             callback(reason)
@@ -185,6 +192,7 @@ public actor Connection {
     public func close(reason: CloseReason) async {
         if case .closed = state { return }
         state = .closed(reason)
+        closedFlag.set()
         decoder.close()
         wakeWriter()
         readTask?.cancel()
@@ -375,5 +383,19 @@ public actor Connection {
             writerWaiter = nil
             waiter.resume()
         }
+    }
+}
+
+/// 只会从 false 变为 true 的线程安全标志。
+internal final class ClosedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+
+    func set() {
+        lock.withLock { value = true }
     }
 }

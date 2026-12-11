@@ -16,6 +16,8 @@ public struct ActiveSession: Sendable {
     public let peer: PeerIdentity
     public let connection: Connection
     public let role: HandshakeRole
+
+    public var isOpen: Bool { !connection.isClosed }
 }
 
 public enum OpenResult: Sendable {
@@ -205,6 +207,13 @@ public actor SessionManager {
         sessions[peer]
     }
 
+    /// 已登记且连接未关闭的 Session。连接关闭后，关闭回调要经过一次 actor 切换才把它移出表，这段时间里旧 Session 仍在表中：
+    /// 不能再当作可用的 Session 返回给调用方或用来判定重复连接（与 Android / Windows 一致）。没有挂起点。
+    private func liveSession(_ peer: DeviceId) -> ActiveSession? {
+        guard let s = sessions[peer], s.isOpen else { return nil }
+        return s
+    }
+
     public func connectedPeerIds() -> Set<DeviceId> {
         Set(sessions.keys)
     }
@@ -268,7 +277,7 @@ public actor SessionManager {
                     attemptId: nil
                 )
             }
-            if let existing = sessions[peerId] {
+            if let existing = liveSession(peerId) {
                 return .ok(existing)
             }
             // 同一对端的并发 open 共用一次尝试
@@ -500,7 +509,7 @@ public actor SessionManager {
         if attempts[aid]?.abortedResult != nil {
             return .stop(nil)
         }
-        if sessions[peer.deviceId] != nil {
+        if liveSession(peer.deviceId) != nil {
             return .stop(nil)
         }
         if let other = outgoingByPeer[peer.deviceId], other != aid {
@@ -574,7 +583,8 @@ public actor SessionManager {
             if let aborted = abortedResult(attemptId) {
                 return aborted
             }
-            if let s = sessions[peer] {
+            // 表中仍是已关闭、尚未移出的旧 Session 时继续等待：它移出后再等新的登记
+            if let s = liveSession(peer) {
                 return .ok(s)
             }
             if let other = outgoingByPeer[peer], other != attemptId {
@@ -778,7 +788,7 @@ public actor SessionManager {
         // 同时互连判定：从这里到登记之间没有挂起点，判定、放弃出站尝试与登记在 actor 内原子完成
         let p = peer.deviceId
         let peerSmaller = p.bytes.lexicographicallyPrecedes(localId.bytes)
-        let existing = sessions[p]
+        let existing = liveSession(p)
         let pendingAttempt = outgoingByPeer[p]
         let accept: Bool
         if let existing {
@@ -838,9 +848,15 @@ public actor SessionManager {
         }
         if let old = superseded, old.connection !== session.connection {
             forgetCloseTracking(old.connection)
+            // 旧连接可能已经自行关闭、只是关闭回调还没把它移出表：按它实际的关闭原因通知
+            var reason = CloseReason.superseded
+            let oldState = await old.connection.currentState()
+            if case .closed(let actual) = oldState {
+                reason = actual
+            }
             await old.connection.close(reason: .superseded)
             // 旧连接已不在表中，关闭回调不会再报告：先通知旧 Session 关闭（其上的任务转为已中断），再通知新 Session 建立
-            await onSessionClosed?(peerId, .superseded)
+            await onSessionClosed?(peerId, reason)
         }
         _ = await trustStore.updateName(peerId, name: session.peer.displayName)
         if recordAddress {
