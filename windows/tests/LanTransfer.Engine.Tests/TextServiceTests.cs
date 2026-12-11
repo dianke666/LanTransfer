@@ -302,8 +302,10 @@ public sealed class TextServiceTests
 
     // ---- 以 .txt 文件发送（11.13） ----
 
+    private static readonly byte[] Bom = [0xEF, 0xBB, 0xBF];
+
     [Fact]
-    public void TextFile_BytesEqualUtf8_NoBom_NameFormat_NoCollisionWithinSecond()
+    public void TextFile_BytesAreBomPlusUtf8_NameFormat_NoCollisionWithinSecond()
     {
         var w = new TextWorld();
         const string text = "第一行\r\n第二行\n\0\t末尾 ";
@@ -316,27 +318,31 @@ public sealed class TextServiceTests
             var e = w.A.Sources.EntryOf(r)!;
             Assert.Equal("文字_20251010_005320.txt", e.Name);
             Assert.Matches(new Regex(@"^文字_\d{8}_\d{6}\.txt$"), e.Name);
-            Assert.Equal(Bytes.Of(Utf8(text)), e.Data);
-            Assert.Equal(0xE7, e.Data[0]); // “第”，前面没有 EF BB BF
-            Assert.Equal(Utf8(text).Length, w.A.Sources.Describe(r)!.Size);
+            Assert.Equal(Bytes.Of([.. Bom, .. Utf8(text)]), e.Data);
+            Assert.Equal(0xE7, e.Data[3]); // BOM 之后紧跟“第”
+            Assert.Equal(Bom.Length + Utf8(text).Length, w.A.Sources.Describe(r)!.Size);
         }
 
-        // 文字本身以 U+FEFF 开头时原样保留，不多也不少
+        // 文字本身以 U+FEFF 开头时原样保留在 BOM 之后，不多也不少
         var r3 = OkRef(w.A.Service.WriteTextFile("\uFEFFabc"));
-        Assert.Equal(Bytes.Of([0xEF, 0xBB, 0xBF, 0x61, 0x62, 0x63]), w.A.Sources.EntryOf(r3)!.Data);
+        Assert.Equal(Bytes.Of([0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, 0x61, 0x62, 0x63]), w.A.Sources.EntryOf(r3)!.Data);
         w.A.Cache.FailWrites = true;
         Assert.IsType<WriteResult<SourceRef>.Failed>(w.A.Service.WriteTextFile(text));
     }
 
     [Fact]
-    public void TextFile_AnyText_ContentEqualsUtf8()
+    public void TextFile_AnyText_ContentIsBomPlusUtf8_AndDecodesBackToText()
     {
         var w = new TextWorld();
         foreach (var fragments in Gens.UnicodeTextFragments().Draw(Pbt.Iterations(100)))
         {
             var text = string.Concat(fragments);
             var r = OkRef(w.A.Service.WriteTextFile(text));
-            Assert.Equal(Bytes.Of(Utf8(text)), w.A.Sources.EntryOf(r)!.Data);
+            var data = w.A.Sources.EntryOf(r)!.Data;
+            Assert.Equal(Bytes.Of([.. Bom, .. Utf8(text)]), data);
+
+            // 按常见方式（识别并去掉 BOM）读取，得到与原文逐字相同的文字
+            Assert.Equal(text, StrictUtf8.Decode(data.Span[Bom.Length..]));
         }
     }
 

@@ -106,8 +106,17 @@ public sealed class SessionPropertyTests
             }
 
             var r = await Kit.Within(a.Manager.OpenAsync(new Target.Address(ifB.Address, b.Port)));
-            await Kit.Settle(20);
-            b.Manager.PendingInbound.TryRead(out var inbound);
+            PendingConnection? inbound;
+            if (r is OpenResult.Pairing)
+            {
+                // A 发出 msg3 即返回；B 处理 msg3、交出配对连接在线程池上进行，机器繁忙时可能晚于固定的 20 ms：等它出现
+                inbound = await Kit.Within(b.Manager.PendingInbound.ReadAsync(Kit.Ct).AsTask());
+            }
+            else
+            {
+                await Kit.Settle(20);
+                b.Manager.PendingInbound.TryRead(out inbound);
+            }
             var clue = $"{c} → {r}";
             if (c.Self)
             {

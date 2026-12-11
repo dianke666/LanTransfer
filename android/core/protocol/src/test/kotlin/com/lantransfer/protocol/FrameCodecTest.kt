@@ -107,6 +107,37 @@ class FrameCodecTest : FunSpec({
         d.feed(frame).messages shouldBe emptyList()
     }
 
+    test("列表中大量空元素：内存占用与载荷大小成正比，结果为 MalformedPayload；元素数超出载荷容量直接判错") {
+        // FILE_OFFER{1: transfer_id, 2: files = count ‖ count 个长度为 0 的元素}，载荷不超过 2 MiB
+        fun offerFrame(count: Long, elements: Int): ByteArray {
+            val listLen = 4 + 4 * elements
+            val payload = java.io.ByteArrayOutputStream()
+            payload.write(byteArrayOf(1, 0, 0, 0, 16))
+            payload.write(ByteArray(16) { 7 })
+            payload.write(byteArrayOf(2, (listLen ushr 24).toByte(), (listLen ushr 16).toByte(), (listLen ushr 8).toByte(), listLen.toByte()))
+            payload.write(byteArrayOf((count ushr 24).toByte(), (count ushr 16).toByte(), (count ushr 8).toByte(), count.toByte()))
+            payload.write(ByteArray(4 * elements))
+            val p = payload.toByteArray()
+            val n = p.size
+            return byteArrayOf(0x4c, 0x54, MessageType.FILE_OFFER.code.toByte(), (n ushr 24).toByte(), (n ushr 16).toByte(), (n ushr 8).toByte(), n.toByte()) + p
+        }
+        val elements = (ProtocolConstants.MAX_PAYLOAD - 30) / 4
+        val frame = offerFrame(elements.toLong(), elements)
+        (frame.size - ProtocolConstants.FRAME_HEADER_SIZE <= ProtocolConstants.MAX_PAYLOAD) shouldBe true
+        val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        val before = mx.currentThreadAllocatedBytes
+        val batch = FrameDecoder().feed(frame)
+        val allocated = mx.currentThreadAllocatedBytes - before
+        batch.error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+        // 修复前每个元素预分配约 2 KiB（52 万个元素约 1 GiB）；现在只与载荷大小同一数量级
+        (allocated < 64L * 1024 * 1024) shouldBe true
+        // 声明 2^32 − 1 个元素但只有 0 个
+        FrameDecoder().feed(offerFrame(0xFFFF_FFFFL, 0)).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+        // 元素数恰好等于容量上限仍按元素逐个解析（空元素缺少 name，报 MalformedPayload）
+        FrameDecoder().feed(offerFrame(3, 3)).error.shouldBeInstanceOf<DecodeError.MalformedPayload>()
+        FrameDecoder().feed(offerFrame(0, 0)).messages shouldContainExactly listOf(FileOffer(TransferId(Bytes16.of(ByteArray(16) { 7 })), emptyList()))
+    }
+
     test("编码超限时不输出字节") {
         val big = Text(MessageId(Bytes16.of(ByteArray(16))), 0, Bytes.of(ByteArray(ProtocolConstants.MAX_PAYLOAD)))
         FrameEncoder.encode(big).shouldBeInstanceOf<EncodeResult.PayloadTooLarge>()

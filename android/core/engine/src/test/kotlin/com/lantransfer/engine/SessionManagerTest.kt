@@ -8,9 +8,12 @@ import com.lantransfer.domain.TrustedDevice
 import com.lantransfer.engine.ports.ConnectResult
 import com.lantransfer.engine.ports.SocketAddr
 import com.lantransfer.engine.ports.TcpConn
+import com.lantransfer.engine.ports.TcpListener
+import com.lantransfer.engine.ports.Transport
 import com.lantransfer.engine.testing.ConnectBehavior
 import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.engine.testing.InMemoryNetwork
+import com.lantransfer.engine.testing.InMemoryTrustStore
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceType
@@ -109,6 +112,22 @@ class SessionManagerTest : FunSpec({
                 p.a.transport.monitor.fastPolling shouldBe true
                 p.a.manager.open(Target.Device(p.b.id)) shouldBe OpenResult.Ok(s)
                 p.net.connections.size shouldBe 1
+            }
+        }
+
+        test("连接已关闭、关闭回调尚未注销它时，open 不返回这个已关闭的 Session，而是重新建立连接") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                val s = p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>().session
+                runCurrent()
+                s.connection.close(CloseReason.PeerClosed(null))
+                p.a.manager.session(p.b.id) shouldBe s // 注销在关闭回调里进行，尚未运行
+                val again = p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>().session
+                (again === s) shouldBe false
+                again.isOpen shouldBe true
+                runCurrent()
+                p.a.manager.session(p.b.id) shouldBe again
             }
         }
 
@@ -536,7 +555,83 @@ class SessionManagerTest : FunSpec({
             }
         }
     }
+
+    context("入站处理中的异常") {
+        test("msg1 的临时公钥是低阶点（全零）：接收方按握手认证失败关闭连接并发出提示，异常不逃逸，之后照常接受连接") {
+            runTest {
+                val p = Pair2(this)
+                val shown = async { p.b.manager.inboundFailures.first() }
+                runCurrent()
+                val rawIf = iface("wlan0", 192, 168, 1, 9)
+                val raw = p.net.host("raw", setOf(rawIf))
+                val c = (raw.connect(rawIf, ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn
+                c.write(PreambleCodec.encode(ProtocolVersion.CURRENT) + byteArrayOf(0, 32) + ByteArray(32))
+                runCurrent()
+                c.readFully(PreambleCodec.SIZE).shouldNotBeNull()
+                c.readFully(1).shouldBeNull() // 不发 msg2，直接关闭
+                shown.await().failure shouldBe OpenFailure.HandshakeAuthFailed
+                p.b.manager.preTrustCount shouldBe 0
+                p.mutualTrust()
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
+        test("处理入站连接时抛出异常：只关闭这条连接，名额归还一次，异常不逃逸，之后照常接受连接") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val net = InMemoryNetwork()
+                val host = net.host("B", setOf(ifB))
+                var failures = 1
+                // 第一条入站连接写出前导时抛出异常
+                val transport = object : Transport by host {
+                    override fun listen(candidatePorts: List<Int>): TcpListener? {
+                        val l = host.listen(candidatePorts) ?: return null
+                        return object : TcpListener by l {
+                            override suspend fun accept(): TcpConn? {
+                                val c = l.accept() ?: return null
+                                if (failures == 0) return c
+                                failures--
+                                return object : TcpConn by c {
+                                    override suspend fun write(b: ByteArray, off: Int, len: Int): Boolean = throw IllegalStateException("write failed")
+                                }
+                            }
+                        }
+                    }
+                }
+                val manager = SessionManager(
+                    transport, host.monitor, DeviceIdentity(deviceIdOf(2), keyPairOf(2), "B"), DeviceType.ANDROID,
+                    InMemoryTrustStore(), clock, backgroundScope,
+                )
+                val port = manager.startListening().shouldBeInstanceOf<ListenResult.Ok>().port
+                val rawIf = iface("wlan0", 192, 168, 1, 9)
+                val raw = net.host("raw", setOf(rawIf))
+                val broken = (raw.connect(rawIf, ifB.address, port, 1_000) as ConnectResult.Ok).conn
+                runCurrent()
+                closedByPeer(broken) shouldBe true
+                manager.preTrustCount shouldBe 0
+                val next = List(SessionManager.MAX_PRETRUST_INBOUND_PER_IP) { (raw.connect(rawIf, ifB.address, port, 1_000) as ConnectResult.Ok).conn }
+                runCurrent()
+                next.forEach { it.readFully(PreambleCodec.SIZE).shouldNotBeNull() }
+                manager.preTrustCount shouldBe SessionManager.MAX_PRETRUST_INBOUND_PER_IP
+                next.forEach { it.close() }
+                runCurrent()
+                manager.preTrustCount shouldBe 0
+            }
+        }
+    }
 })
+
+/** 读满 [n] 字节；对方关闭时返回 null。 */
+private suspend fun TcpConn.readFully(n: Int): ByteArray? {
+    val out = ByteArray(n)
+    var got = 0
+    while (got < n) {
+        val k = read(out, got, n - got)
+        if (k < 0) return null
+        got += k
+    }
+    return out
+}
 
 /** 对方是否已关闭 [c]（读到 EOF）；读到的数据丢弃。仍在等待数据时返回 false。 */
 private fun TestScope.closedByPeer(c: TcpConn): Boolean {

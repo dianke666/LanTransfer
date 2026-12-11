@@ -243,7 +243,7 @@
 10. WHEN 会话界面显示一条行数超过 20 行或 Unicode 码点数超过 1000 的已接收或已发送 Text_Message, THE System SHALL 折叠显示该 Text_Message（最多显示前 20 行且不超过前 1000 个 Unicode 码点）并提供“展开”按钮，在用户点击“展开”后显示完整文本；其中行数为文本中换行序列的个数加 1，LF、CR 和 CRLF 各计为 1 个换行序列。
 11. WHEN Transfer_Service 开始发送一条新的 Text_Message, THE System SHALL 将该 Text_Message 以“发送中”状态追加显示在发送方会话界面末尾；若该文字来自输入框，则同时清空输入框。
 12. WHEN 接收方成功将 Text_Message 保存到 History_Store, THE Transfer_Service SHALL 向发送方返回针对该消息 ID 的送达确认；保存失败时不返回送达确认。
-13. WHEN 用户选择“以 .txt 文件发送”, THE Transfer_Service SHALL 以一个扩展名为 .txt、内容为待发送文字 UTF‑8 编码字节（不添加字节顺序标记或其他任何字节）的文件，按需求 14 的文件发送流程发送给目标 Endpoint。
+13. WHEN 用户选择“以 .txt 文件发送”, THE Transfer_Service SHALL 以一个扩展名为 .txt、内容为 UTF‑8 字节顺序标记（EF BB BF）后接待发送文字 UTF‑8 编码字节（除此之外不添加任何字节）的文件，按需求 14 的文件发送流程发送给目标 Endpoint。字节顺序标记使中文 Windows 上按系统代码页（GBK）猜测编码的程序也能把文件识别为 UTF‑8，避免中文乱码（2026-12-04 变更；iOS_App 暂未同步）。
 
 ### Requirement 12: 文字无损传输
 

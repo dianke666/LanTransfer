@@ -38,7 +38,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.KeyStore
-import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -174,8 +174,8 @@ class DataStoreSettingsStore(
  * 使用 AndroidKeyStore AES-256-GCM 密钥加密 device_id(16) || private_key(32) || public_key(32)，
  * 原子写入 noBackupFilesDir/identity.bin。
  * 只有文件格式/长度错误、GCM 认证失败、公钥不匹配或密钥已不存在时才视为损坏：先备份为 identity.bin.bak，
- * 再生成新身份并报告 ResetCorrupted；文件读取失败、Keystore 暂时不可用等临时错误返回
- * SaveFailed(corrupted = false)，不生成新身份，界面显示错误和“重试”（D4）。
+ * 再生成新身份并报告 ResetCorrupted；文件读取失败、Keystore 暂时不可用等临时错误先短暂重试，仍不可用时返回
+ * SaveFailed(corrupted = false)，不生成新身份，界面显示错误和“重试”（D4）。须在后台线程调用（重试会阻塞调用线程）。
  */
 class KeystoreIdentityStore(
     private val context: Context,
@@ -209,7 +209,15 @@ class KeystoreIdentityStore(
         cached?.let { return IdentityLoad.Loaded(it) }
         val existed = identityFile.exists()
         if (existed) {
-            when (val r = tryLoad()) {
+            // Keystore 或文件偶发不可用时先短暂重试，尽量保住原身份与已有配对
+            var r = tryLoad()
+            var retries = 0
+            while (r is LoadOutcome.Unavailable && retries < LOAD_RETRIES) {
+                Thread.sleep(LOAD_RETRY_DELAY_MS)
+                r = tryLoad()
+                retries++
+            }
+            when (r) {
                 is LoadOutcome.Ok -> {
                     cached = r.identity
                     return IdentityLoad.Loaded(r.identity)
@@ -271,14 +279,17 @@ class KeystoreIdentityStore(
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 1 + GCM_IV_SIZE)))
                     cipher.doFinal(raw.copyOfRange(1 + GCM_IV_SIZE, raw.size))
-                } catch (_: AEADBadTagException) {
+                } catch (_: BadPaddingException) {
+                    // 含 AEADBadTagException：认证标签不符或密文格式无效，数据已损坏
                     return LoadOutcome.Corrupt
                 } catch (_: KeyPermanentlyInvalidatedException) {
                     return LoadOutcome.Corrupt
                 } catch (e: Exception) {
+                    // 其余异常（Keystore 服务不可用、ProviderException 等）视为暂时故障
                     return LoadOutcome.Unavailable(e.message ?: "密钥库暂时不可用")
                 }
             }
+            // 旧版本在 Keystore 不可用时写入的明文格式，保持可读
             FORMAT_FALLBACK_PLAIN -> {
                 if (raw.size != PLAIN_FILE_SIZE) return LoadOutcome.Corrupt
                 raw.copyOfRange(1, raw.size)
@@ -287,7 +298,7 @@ class KeystoreIdentityStore(
         }
         if (plain.size != IDENTITY_SIZE) return LoadOutcome.Corrupt
         val id = DeviceId(Bytes16.of(plain.copyOfRange(0, 16)))
-        val kp = X25519KeyPair.fromPrivateKey(plain.copyOfRange(16, 48))
+        val kp = runCatching { X25519KeyPair.fromPrivateKey(plain.copyOfRange(16, 48)) }.getOrNull() ?: return LoadOutcome.Corrupt
         if (kp.publicKey != Bytes.of(plain.copyOfRange(48, IDENTITY_SIZE))) return LoadOutcome.Corrupt
         return LoadOutcome.Ok(DeviceIdentity(id, kp, displayName()))
     }
@@ -299,23 +310,11 @@ class KeystoreIdentityStore(
             .put(identity.keyPair.publicKey.toByteArray())
             .array()
 
-        val key = getOrCreateKeystoreKey()
-        val encoded = if (key != null) {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            val ct = cipher.doFinal(plain)
-            ByteBuffer.allocate(1 + iv.size + ct.size)
-                .put(FORMAT_KEYSTORE_GCM.toByte())
-                .put(iv)
-                .put(ct)
-                .array()
-        } else {
-            ByteBuffer.allocate(1 + plain.size)
-                .put(FORMAT_FALLBACK_PLAIN.toByte())
-                .put(plain)
-                .array()
-        }
+        // 优先用 Keystore 加密保存；Keystore 不可用或加密失败时退回明文格式（文件位于应用私有目录），保证身份总能保存、应用照常联网
+        val encoded = encryptWithKeystore(plain) ?: ByteBuffer.allocate(1 + plain.size)
+            .put(FORMAT_FALLBACK_PLAIN.toByte())
+            .put(plain)
+            .array()
 
         identityFile.parentFile?.mkdirs()
         val tmp = File(identityFile.parentFile, "${identityFile.name}.tmp")
@@ -341,6 +340,20 @@ class KeystoreIdentityStore(
         // 包括 UnrecoverableKeyException：非用户认证绑定的密钥读取失败多为密钥库暂时不可用
         KeyLookup.Unavailable(e.message ?: "密钥库暂时不可用")
     }
+
+    /** 用 Keystore 包装密钥加密；Keystore 不可用或加密失败时返回 null。 */
+    private fun encryptWithKeystore(plain: ByteArray): ByteArray? = runCatching {
+        val key = getOrCreateKeystoreKey() ?: return@runCatching null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain)
+        ByteBuffer.allocate(1 + iv.size + ct.size)
+            .put(FORMAT_KEYSTORE_GCM.toByte())
+            .put(iv)
+            .put(ct)
+            .array()
+    }.getOrNull()
 
     private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -373,5 +386,9 @@ class KeystoreIdentityStore(
 
         /** 格式字节 + 明文（Keystore 不可用时的回退格式）。 */
         const val PLAIN_FILE_SIZE = 1 + IDENTITY_SIZE
+
+        /** 读取身份时 Keystore / 文件暂时不可用的重试次数与间隔。 */
+        const val LOAD_RETRIES = 3
+        const val LOAD_RETRY_DELAY_MS = 200L
     }
 }

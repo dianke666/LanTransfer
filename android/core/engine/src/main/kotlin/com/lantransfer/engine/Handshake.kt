@@ -148,7 +148,11 @@ internal object Handshake {
             is Msg2Decision.Stop -> return d.failure?.let { HandshakeOutcome.Failed(it) } ?: HandshakeOutcome.Merged(peer)
             is Msg2Decision.Proceed -> d.intent
         }
-        val msg3 = noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(local.deviceId, local.displayName, local.deviceType, intent)))
+        val msg3 = try {
+            noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(local.deviceId, local.displayName, local.deviceType, intent)))
+        } catch (_: HandshakeAuthError) {
+            return HandshakeOutcome.Failed(OpenFailure.HandshakeAuthFailed)
+        }
         if (!writeHandshake(conn, msg3)) return HandshakeOutcome.Failed(OpenFailure.ProtocolError)
         val (send, receive) = noise.split()
         return HandshakeOutcome.Done(peer, intent, negotiated, send, receive, reader)
@@ -187,7 +191,12 @@ internal object Handshake {
         } catch (_: HandshakeAuthError) {
             return HandshakeOutcome.Failed(OpenFailure.HandshakeAuthFailed)
         }
-        val msg2 = noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(local.deviceId, local.displayName, local.deviceType)))
+        // msg2 的 ee、es 用到对方的临时公钥：低阶点（如全零）使 DH 结果无效，按握手认证失败处理
+        val msg2 = try {
+            noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(local.deviceId, local.displayName, local.deviceType)))
+        } catch (_: HandshakeAuthError) {
+            return HandshakeOutcome.Failed(OpenFailure.HandshakeAuthFailed)
+        }
         if (!writeHandshake(conn, msg2)) return HandshakeOutcome.Failed(OpenFailure.ProtocolError)
         val msg3 = when (val r = readHandshake(reader, clock, deadlineMs)) {
             is HsRead.Fail -> return HandshakeOutcome.Failed(r.failure)

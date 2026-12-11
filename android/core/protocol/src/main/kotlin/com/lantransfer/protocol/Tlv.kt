@@ -224,7 +224,7 @@ internal class TlvStruct(private val buf: ByteArray, offset: Int, length: Int) {
         if (size < 4) throw MalformedException("list $tag ($name) truncated")
         val count = readU32(buf, p)
         if (count > maxCount) throw MalformedException("list $tag ($name) has $count elements, limit $maxCount")
-        if (count > (size - 4) / 4L) throw MalformedException("list $tag ($name) element header truncated")
+        if (count > (size - 4) / 4L) throw MalformedException("list $tag ($name) count $count exceeds buffer")
         var pos = p + 4
         val items = ArrayList<TlvStruct>(count.toInt())
         var i = 0L

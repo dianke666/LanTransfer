@@ -95,6 +95,47 @@ public sealed class FrameCodecTests
         Assert.IsType<DecodeError.MalformedPayload>(new FrameDecoder().Feed(H("4c54020000000c" + "090000000107" + "010000000100")).Error);
     }
 
+    /// <summary>FILE_OFFER 帧：transfer_id 之后是声明 <paramref name="count"/> 个元素的列表，列表体为 <paramref name="body"/>。</summary>
+    private static byte[] OfferFrame(uint count, byte[] body)
+    {
+        var listLen = 4 + body.Length;
+        var payloadLen = 5 + 16 + 5 + listLen;
+        var frame = new byte[ProtocolConstants.FrameHeaderSize + payloadLen];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(frame, ProtocolConstants.FrameMagic);
+        frame[2] = (byte)MessageType.FileOffer;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(3), (uint)payloadLen);
+        var p = ProtocolConstants.FrameHeaderSize;
+        frame[p] = 1;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(p + 1), 16);
+        p += 5 + 16;
+        frame[p] = 2;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(p + 1), (uint)listLen);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(p + 5), count);
+        body.CopyTo(frame, p + 9);
+        return frame;
+    }
+
+    [Fact]
+    public void Max_size_list_of_empty_elements_is_malformed_with_bounded_allocation()
+    {
+        // 2 MiB 载荷中放 524 280 个空元素：每个元素的解析结构只能占与字段数成正比的内存（此前每个约 2 KB，共约 1 GB）
+        const int count = (ProtocolConstants.MaxPayload - 5 - 16 - 5 - 4) / 4;
+        var frame = OfferFrame(count, new byte[count * 4]);
+        Assert.InRange(frame.Length - ProtocolConstants.FrameHeaderSize, ProtocolConstants.MaxPayload - 4, ProtocolConstants.MaxPayload);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var batch = new FrameDecoder().Feed(frame);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.IsType<DecodeError.MalformedPayload>(batch.Error);
+        Assert.True(allocated < 64L * 1024 * 1024, $"allocated {allocated} bytes");
+    }
+
+    [Fact]
+    public void List_count_that_cannot_fit_in_the_field_is_malformed()
+    {
+        Assert.IsType<DecodeError.MalformedPayload>(new FrameDecoder().Feed(OfferFrame(uint.MaxValue, [])).Error);
+        Assert.IsType<DecodeError.MalformedPayload>(new FrameDecoder().Feed(OfferFrame(3, new byte[8])).Error);
+    }
+
     [Fact]
     public void Undefined_enum_and_wrong_fixed_length_are_malformed()
     {

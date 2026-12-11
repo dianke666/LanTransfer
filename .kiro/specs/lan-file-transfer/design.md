@@ -611,7 +611,7 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
   3. 写入 History_Store；
   4. 写入成功后回复 TEXT_ACK（11.12），然后显示、发出通知、执行自动复制。
   - 写入失败时不回复 ACK，但仍然显示，并用内存中的“已显示集合”防止重复显示（20.8）。
-- “以 .txt 文件发送”（11.13）：把文字的 UTF‑8 字节（不加 BOM）写入应用缓存目录下的 `文字_YYYYMMDD_HHMMSS.txt`，然后走正常的文件发送流程。任务结束后由 TempFileJanitor 清理这个缓存文件。
+- “以 .txt 文件发送”（11.13）：把 UTF‑8 BOM（EF BB BF）加文字的 UTF‑8 字节写入应用缓存目录下的 `文字_YYYYMMDD_HHMMSS.txt`，然后走正常的文件发送流程。BOM 用于让中文 Windows 上的旧程序正确识别编码、避免乱码。任务结束后由 TempFileJanitor 清理这个缓存文件。
 
 #### C1.13 文件传输规则（需求 14–18）
 

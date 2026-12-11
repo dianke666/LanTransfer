@@ -243,8 +243,9 @@ public sealed class TextService : IDisposable
     }
 
     /// <summary>
-    /// “以 .txt 文件发送”（11.13）：把 <paramref name="text"/> 的 UTF‑8 字节（不加 BOM 或其他任何字节）写入缓存目录下随机命名的子目录中的
+    /// “以 .txt 文件发送”（11.13）：把 UTF‑8 BOM（EF BB BF）加 <paramref name="text"/> 的 UTF‑8 字节写入缓存目录下随机命名的子目录中的
     /// <c>文字_YYYYMMDD_HHMMSS.txt</c>；返回的 SourceRef 由调用方交给文件发送流程。前置条件：文字不含 Unpaired_Surrogate（调用方先按 12.6、12.10 处理）。
+    /// BOM 让中文 Windows 上按 GBK 猜测编码的程序（旧版记事本、Excel 等）也能正确识别为 UTF‑8，避免中文乱码。
     /// </summary>
     public WriteResult<SourceRef> WriteTextFile(string text)
     {
@@ -254,8 +255,12 @@ public sealed class TextService : IDisposable
         }
 
         var dir = Bytes.Of(_rng.NextBytes(16)).ToHex();
-        return _textCache.Write(dir, TextFileName(_clock.LocalNow()), StrictUtf8.Encode(text));
+        byte[] content = [.. Utf8Bom, .. StrictUtf8.Encode(text)];
+        return _textCache.Write(dir, TextFileName(_clock.LocalNow()), content);
     }
+
+    /// <summary>“以 .txt 文件发送”文件开头的 UTF‑8 BOM。</summary>
+    internal static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
 
     /// <summary><c>文字_YYYYMMDD_HHMMSS.txt</c>（C1.12）。</summary>
     public static string TextFileName(DateTime now) => string.Create(CultureInfo.InvariantCulture, $"文字_{now:yyyyMMdd_HHmmss}.txt");

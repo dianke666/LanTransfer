@@ -205,6 +205,33 @@ public sealed class FileTransferEngineTests
     }
 
     [Fact]
+    public async Task ChunkBeyondDeclaredSize_ChecksumFailed_ExcessNeverWritten()
+    {
+        using var w = new XferWorld();
+        var writes = new System.Collections.Concurrent.ConcurrentQueue<(TempRef Ref, long LengthBefore)>();
+        w.B.Storage.WriteFailure = (r, len) =>
+        {
+            writes.Enqueue((r, len));
+            return null;
+        };
+        var longer = w.A.File("longer", 100_000);
+        var ok = w.A.File("ok", 10);
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [longer, ok]));
+        w.A.Sources.Modify(longer, Bytes.Of(new byte[200_000]), 1);
+        await w.B.AwaitStateAsync(id, TaskState.AwaitingUser);
+        w.B.Engine.Accept(id);
+        await w.A.AwaitStateAsync(id, TaskState.Completed);
+        await w.B.AwaitStateAsync(id, TaskState.Completed);
+        FileState[] expected = [FileState.ChecksumFailed, FileState.Completed];
+        Assert.Equal(expected, w.A.TaskOf(id).Files.Select(f => f.State).ToArray());
+        Assert.Equal(expected, w.B.TaskOf(id).Files.Select(f => f.State).ToArray());
+
+        // 第 2 个 64 KiB 块会使已接收字节数超过 100 000：在写盘之前判定，临时文件只写过第 1 块
+        Assert.DoesNotContain(writes, x => x.Ref.Value.EndsWith("-0.part", StringComparison.Ordinal) && x.LengthBefore > 0);
+        await Kit.WaitUntilAsync(() => w.B.Storage.TempRefs.Count == 0, "删除临时文件");
+    }
+
+    [Fact]
     public async Task Disconnect_BothInterrupted_TempKept_SenderResumesFromPersisted()
     {
         using var w = new XferWorld();

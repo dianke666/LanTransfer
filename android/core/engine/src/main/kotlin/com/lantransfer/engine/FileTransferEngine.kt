@@ -673,6 +673,12 @@ class FileTransferEngine(
                     violation(session, "window exceeded")
                     return
                 }
+                if (expected + n > e.task.files[pos].size) {
+                    // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（17.2）：超出的数据不写盘，
+                    // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
+                    step(e, TransferEvent.ChunkWritten(index, expected + n, clock.localNow(), clock.wallMs()))
+                    return
+                }
                 rx.expected = expected + n
                 rx.queued.addAndGet(n)
                 rx.submit(WriteCmd.Chunk(index, msg.offset.toLong(), msg.data))
@@ -876,23 +882,30 @@ class FileTransferEngine(
         val files = e.task.files
         val known = HashMap(e.digests)
         e.resumeJob = scope.launch(io) {
-            val states = ArrayList<ResumeFileState>(files.size)
-            val digests = HashMap<Int, PrefixDigest>()
-            for (f in files) {
-                val u = f.index.toUInt()
-                if (f.state.isTerminal) {
-                    states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
-                    continue
+            val ready = try {
+                val states = ArrayList<ResumeFileState>(files.size)
+                val digests = HashMap<Int, PrefixDigest>()
+                for (f in files) {
+                    val u = f.index.toUInt()
+                    if (f.state.isTerminal) {
+                        states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
+                        continue
+                    }
+                    val d = f.tempRef?.let { prefixOf(it, known[f.index]) }
+                    if (d == null) {
+                        states += ResumeFileState(u, ResumeFileStatus.NONE, 0u)
+                    } else {
+                        digests[f.index] = d
+                        states += ResumeFileState(u, ResumeFileStatus.PARTIAL, d.length.toULong())
+                    }
                 }
-                val d = f.tempRef?.let { prefixOf(it, known[f.index]) }
-                if (d == null) {
-                    states += ResumeFileState(u, ResumeFileStatus.NONE, 0u)
-                } else {
-                    digests[f.index] = d
-                    states += ResumeFileState(u, ResumeFileStatus.PARTIAL, d.length.toULong())
-                }
+                Cmd.ResumeStateReady(cmd.id, cmd.attempt, cmd.session, states, digests)
+            } catch (x: Exception) {
+                // 本次计算已被取消时照常结束；端口抛出的异常（含 CancellationException）按本次续传失败处理，与续传超时相同（R8）
+                if (x is CancellationException && !isActive) throw x
+                null
             }
-            inbox.send(Cmd.ResumeStateReady(cmd.id, cmd.attempt, cmd.session, states, digests))
+            inbox.send(ready ?: Cmd.ResumeTimeout(cmd.id, cmd.attempt))
         }
     }
 
@@ -948,6 +961,16 @@ class FileTransferEngine(
     /** 本机是接收方：收到 RESUME_PLAN。 */
     private fun onResumePlan(e: Entry, session: Session, msg: ResumePlan) {
         if (e.task.direction != Direction.RECEIVE || e.session !== session) return
+        if (e.task.state != TaskState.RESUMING && !(e.task.state == TaskState.INTERRUPTED && session.isOpen)) return
+        // start、size 在转换为 Long 之前检查范围：start ≤ size ≤ 单个文件大小上限，否则按协议错误关闭连接（不改变任务状态）
+        for (p in msg.files) {
+            val f = e.task.files.firstOrNull { it.index.toLong() == p.fileIndex.toLong() } ?: continue // 不属于本任务的条目由归约器忽略
+            val size = p.size ?: f.size.toULong()
+            if (size > ProtocolConstants.MAX_FILE_SIZE.toULong() || p.start > size) {
+                violation(session, "resume plan for file ${p.fileIndex} out of range")
+                return
+            }
+        }
         if (e.task.state == TaskState.INTERRUPTED && session.isOpen) {
             // 本机等待 RESUME_PLAN 超时之后计划才到达（对方已按计划开始发送）：接着续传
             e.resumeReason = e.task.interrupt?.reason

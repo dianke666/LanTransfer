@@ -71,6 +71,37 @@ public sealed class SessionManagerTests
     }
 
     [Fact]
+    public async Task Device_open_right_after_the_connection_closed_does_not_return_the_closed_session()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var s = await OpenOk(p.A, new Target.Device(p.B.Id));
+        await Kit.WaitUntilAsync(() => p.B.Manager.GetSession(p.A.Id) is not null, "B registers");
+
+        // 连接状态刚变为 Closed 时（Closed 任务尚未完成，注销它的关闭回调还没排上）发起 open：
+        // 不能把表中这个已关闭的 Session 当作可用的返回，而是重新建立连接
+        Task<OpenResult>? inWindow = null;
+        var stillRegistered = false;
+        using (s.Connection.State.Subscribe(st =>
+        {
+            if (st is ConnState.Closed && inWindow is null)
+            {
+                stillRegistered = ReferenceEquals(p.A.Manager.GetSession(p.B.Id), s);
+                inWindow = p.A.Manager.OpenAsync(new Target.Device(p.B.Id));
+            }
+        }))
+        {
+            s.Connection.Close(new CloseReason.PeerClosed(null));
+        }
+
+        Assert.True(stillRegistered);
+        var again = Assert.IsType<OpenResult.Ok>(await Kit.Within(inWindow!)).Session;
+        Assert.NotSame(s, again);
+        Assert.True(again.IsOpen);
+        await Kit.WaitUntilAsync(() => ReferenceEquals(p.A.Manager.GetSession(p.B.Id), again), "new session stays registered");
+    }
+
+    [Fact]
     public async Task Trusted_name_is_updated_after_authentication_and_close_unregisters_both_sides()
     {
         var p = new Pair2();
@@ -123,6 +154,140 @@ public sealed class SessionManagerTests
         Assert.Equal(new CloseReason.PendingViolation(), await Kit.Within(theirs.Closed));
         Assert.False(await theirs.Incoming.WaitToReadAsync(Kit.Ct));
         Assert.Equal(new CloseReason.PeerClosed(null), await Kit.Within(mine.Closed));
+    }
+
+    [Fact]
+    public async Task Unpaired_peer_sending_pair_complete_does_not_activate_the_pending_connection()
+    {
+        var p = new Pair2();
+        var mine = Assert.IsType<OpenResult.Pairing>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Address(IfB.Address, p.B.Port)))).Connection;
+        var theirs = await p.B.Manager.PendingInbound.ReadAsync(Kit.Ct);
+        var req = new PairRequest(Bytes.Of(Enumerable.Repeat((byte)1, 32).ToArray()));
+        mine.Send(req);
+        mine.Send(PairComplete.Instance);
+        mine.Send(AckOf(5));
+
+        // 接收方的配对状态机没有在等待 PAIR_COMPLETE：按协议错误关闭（D3），之后的帧不再交付
+        Assert.Equal(new CloseReason.ProtocolError("unexpected PAIR_COMPLETE"), await Kit.Within(theirs.Closed));
+        Assert.Equal(req, await theirs.Incoming.ReadAsync(Kit.Ct));
+        Assert.False(await theirs.Incoming.WaitToReadAsync(Kit.Ct));
+        Assert.False(await mine.Incoming.WaitToReadAsync(Kit.Ct));
+    }
+
+    // ---- 入站握手 ----
+
+    /// <summary>以 <paramref name="ip"/> 为地址的“原始”主机连到 B 的监听端口。</summary>
+    private static async Task<ITcpConn> RawConnectAsync(Pair2 p, string name, byte ip)
+    {
+        var iface = Kit.Iface("wlan0", 192, 168, 1, ip);
+        var raw = p.Net.Host(name, [iface]);
+        return Assert.IsType<ConnectResult.Ok>(await raw.ConnectAsync(iface, IfB.Address, p.B.Port, TimeSpan.FromSeconds(1), Kit.Ct)).Conn;
+    }
+
+    /// <summary>读到对方关闭为止，返回读到的全部字节。</summary>
+    private static async Task<byte[]> ReadToEndAsync(ITcpConn c)
+    {
+        var all = new List<byte>();
+        var buf = new byte[1024];
+        int n;
+        while ((n = await c.ReadAsync(buf, Kit.Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct)) >= 0)
+        {
+            all.AddRange(buf.AsSpan(0, n));
+        }
+
+        return [.. all];
+    }
+
+    private static async Task<byte[]> ReadExactlyAsync(ITcpConn c, int count)
+    {
+        var all = new List<byte>();
+        var buf = new byte[count];
+        while (all.Count < count)
+        {
+            var n = await c.ReadAsync(buf.AsMemory(0, count - all.Count), Kit.Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
+            Assert.True(n >= 0, "peer closed early");
+            all.AddRange(buf.AsSpan(0, n));
+        }
+
+        return [.. all];
+    }
+
+    [Fact]
+    public async Task Low_order_ephemeral_key_in_msg1_fails_handshake_closes_socket_and_is_reported()
+    {
+        var p = new Pair2();
+        var shown = p.B.Manager.InboundFailures.FirstAsync(Kit.Ct);
+        var c = await RawConnectAsync(p, "raw", 9);
+
+        // msg1 的临时公钥是 32 个 0（低阶点）：接收方写 msg2 时 ee 的 DH 结果无效
+        await c.WriteAsync((byte[])[.. PreambleCodec.Encode(ProtocolVersion.Current), 0, 32, .. new byte[32]], Kit.Ct);
+        Assert.Equal(PreambleCodec.Encode(ProtocolVersion.Current), await ReadToEndAsync(c)); // 只收到前导，随后被关闭
+        var failure = await Kit.Within(shown);
+        Assert.Equal(new OpenFailure.HandshakeAuthFailed(), failure.Failure);
+        Assert.Null(failure.Peer);
+    }
+
+    [Fact]
+    public async Task R1_concurrent_inbound_handshakes_are_capped_and_slots_are_released_when_they_time_out()
+    {
+        var p = new Pair2();
+        var preamble = PreambleCodec.Encode(ProtocolVersion.Current);
+        var pending = new List<ITcpConn>();
+        for (var i = 0; i < SessionManager.MaxPreTrustInbound; i++)
+        {
+            var c = await RawConnectAsync(p, $"raw{i}", (byte)(10 + i));
+            Assert.Equal(preamble, await ReadExactlyAsync(c, PreambleCodec.Size)); // 握手已开始，等待对方的前导
+            pending.Add(c);
+        }
+
+        // 超过上限：直接关闭，不写前导
+        var over = await RawConnectAsync(p, "over", 200);
+        Assert.Empty(await ReadToEndAsync(over));
+
+        // 进行中的握手超时结束后，名额释放
+        await Kit.WaitUntilAsync(() => p.Clock.PendingTimers >= SessionManager.MaxPreTrustInbound, "handshake timers");
+        p.Clock.AdvanceBy(10_000);
+        foreach (var c in pending)
+        {
+            Assert.Empty(await ReadToEndAsync(c));
+        }
+
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == 0, "handshakes ended");
+        var again = await RawConnectAsync(p, "again", 201);
+        Assert.Equal(preamble, await ReadExactlyAsync(again, PreambleCodec.Size));
+    }
+
+    [Fact]
+    public async Task Address_attempt_failing_after_msg2_leaves_no_stale_attempt_for_the_peer()
+    {
+        var clock = new FakeClock();
+        var net = new InMemoryNetwork(clock.Time);
+        var a = new TestDevice("A", 1, IfA, net, clock);
+        var b = new DeviceIdentity(Kit.DeviceIdOf(2), Kit.KeyPairOf(2), "B");
+
+        // A 信任 B，但没有 B 的地址：之后的 Device 目标在没有残留尝试时立即报 Unreachable
+        a.Trust.Upsert(new TrustedDevice(b.DeviceId, "B", DeviceType.Android, b.KeyPair.PublicKey, AutoAccept: false, PairedAtUtcMs: 1));
+        var raw = net.Host("raw", [IfB]);
+        var l = raw.Listen([42580])!;
+        _ = Task.Run(
+            async () =>
+            {
+                // 以 B 的身份完成 msg1 / msg2，然后立即关闭：A 写 msg3 失败
+                var c = (await l.AcceptAsync(Kit.Ct))!;
+                var mine = PreambleCodec.Encode(ProtocolVersion.Current);
+                await c.WriteAsync(mine, Kit.Ct);
+                var theirs = await ReadExactlyAsync(c, PreambleCodec.Size);
+                var len = await ReadExactlyAsync(c, 2);
+                var msg1 = await ReadExactlyAsync(c, (len[0] << 8) | len[1]);
+                var noise = new NoiseXX(Role.Responder, b.KeyPair, NoiseXX.Prologue(theirs, mine), EphemeralKeySource.Secure);
+                noise.ReadMessage(msg1);
+                var msg2 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(b.DeviceId, "B", DeviceType.Android)));
+                await c.WriteAsync((byte[])[(byte)(msg2.Length >> 8), (byte)msg2.Length, .. msg2], Kit.Ct);
+                c.Close();
+            },
+            Kit.Ct);
+        Assert.IsType<OpenResult.Failed>(await Kit.Within(a.Manager.OpenAsync(new Target.Address(IfB.Address, 42580))));
+        Assert.Equal(new OpenFailure.Unreachable(), Failure(await Kit.Within(a.Manager.OpenAsync(new Target.Device(b.DeviceId)))));
     }
 
     // ---- E1：每一种 OpenFailure ----

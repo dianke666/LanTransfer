@@ -40,15 +40,21 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     /// <summary>引擎任务列表变化后延迟重新读取记录的时间，合并短时间内的多次变化。</summary>
     private static readonly TimeSpan LiveReloadDelay = TimeSpan.FromMilliseconds(300);
 
-    private readonly List<HistoryItemVm> _all = [];
     private readonly List<IDisposable> _subs = [];
     private readonly DispatcherTimer _liveReloadTimer;
+    private readonly DispatcherTimer _searchDebounce;
     private IDisposable? _tasksSub;
     private EngineServices? _boundServices;
     private Dictionary<TransferId, TaskState> _liveStates = new();
     private HashSet<(TransferId Id, TaskState State, string Files)> _liveSignature = [];
-    private int _reloadVersion;
     private bool _disposed;
+
+    // 全部记录（整体替换、不就地修改，可安全交给后台线程筛选）
+    private IReadOnlyList<HistoryItemVm> _all = [];
+
+    // 加载与筛选都在后台线程完成；序号用于丢弃先发起、后完成的旧结果（仅在界面线程读写）
+    private int _loadVersion;
+    private int _filterVersion;
 
     public HistoryViewModel(
         AppController app,
@@ -70,6 +76,14 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         {
             _liveReloadTimer.Stop();
             Reload();
+        };
+
+        // 搜索去抖：停止输入 250 ms 后再筛选
+        _searchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _searchDebounce.Tick += (_, _) =>
+        {
+            _searchDebounce.Stop();
+            ApplyFilter();
         };
 
         // 引擎服务在身份载入后才创建（构造时通常还是 null）：订阅 Host.Services，服务出现后再订阅任务列表
@@ -123,7 +137,9 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         }
     }
 
-    public ObservableCollection<HistoryItemVm> Items { get; } = [];
+    /// <summary>筛选结果；每次筛选整体替换一次，避免逐条 Clear / Add 产生上万次集合通知。</summary>
+    [ObservableProperty]
+    private ObservableCollection<HistoryItemVm> _items = [];
 
     /// <summary>“传输记录”页当前是否可见。不可见时只记下任务变化，切换到该页时由 MainViewModel 调用 Reload。</summary>
     public bool IsPageActive { get; set; }
@@ -153,7 +169,13 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         ApplyFilter();
     }
 
-    partial void OnSearchQueryChanged(string value) => ApplyFilter();
+    partial void OnSearchQueryChanged(string value)
+    {
+        _searchDebounce.Stop();
+        _searchDebounce.Start();
+    }
+
+    partial void OnItemsChanged(ObservableCollection<HistoryItemVm> value) => OnPropertyChanged(nameof(IsEmpty));
 
     [RelayCommand]
     private void SetFilter(string name)
@@ -166,105 +188,126 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         };
     }
 
-    /// <summary>在后台线程读取最新的 10,000 条记录，读完后在界面线程替换列表；较早发起的读取结果被丢弃。</summary>
-    public void Reload()
+    /// <summary>重新加载记录：查询（最多 10,000 条、每条文字最长 1 MiB）与构建条目在后台线程进行，完成后在界面线程一次性替换。</summary>
+    public void Reload() => _ = ReloadAsync();
+
+    private async Task ReloadAsync()
     {
-        var version = ++_reloadVersion;
-        _ = Task.Run(() =>
+        var version = ++_loadVersion;
+        var liveStates = _liveStates;
+        var loaded = await Task.Run(() => LoadItems(liveStates));
+
+        // 已有更新的加载在进行或已完成，丢弃本次结果
+        if (_disposed || version != _loadVersion)
         {
-            var result = _app.HistoryStore.List(10_000);
-            Dispatch(() =>
-            {
-                if (_disposed || version != _reloadVersion)
-                {
-                    return;
-                }
-
-                ApplyRecords(result);
-            });
-        });
-    }
-
-    private void ApplyRecords(ListResult<HistoryRecord> result)
-    {
-        _all.Clear();
-        switch (result)
-        {
-            case ListResult<HistoryRecord>.Failed:
-                HasStoreError = true;
-                _onStoreFailed();
-                break;
-            case ListResult<HistoryRecord>.Ok ok:
-                HasStoreError = false;
-                // 列表内最新置顶更利于桌面端浏览，或保留顺序（需求 20.2：存储按从早到晚返回，此处保留原始顺序）
-                foreach (var rec in ok.Items)
-                {
-                    if (rec is HistoryRecord.Text tr)
-                    {
-                        var body = StrictUtf8.Decode(tr.Record.TextUtf8.Span) ?? string.Empty;
-                        _all.Add(new HistoryItemVm
-                        {
-                            IsText = true,
-                            TextRecordId = new RecordId(tr.Record.Seq),
-                            TextKey = new TextKey(tr.Record.Peer, tr.Record.MessageId),
-                            TimeText = UiTextMapper.FormatRecordTime(tr.Record.RecordedAt),
-                            PeerName = tr.Record.PeerName,
-                            DirectionText = tr.Record.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive,
-                            StatusText = UiTextMapper.TextStatusLabel(tr.Record.Status),
-                            TitleText = TextRules.NotificationPreview(body),
-                            FullText = body,
-                            CanOpenFile = false,
-                            CanDelete = true,
-                            IsInterruptedTask = false,
-                            IsReceivedCompleted = false,
-                        });
-                    }
-                    else if (rec is HistoryRecord.File fr)
-                    {
-                        var f = fr.Record.File;
-                        var liveState = _liveStates.TryGetValue(f.TransferId, out var ls) ? ls : fr.Record.TaskState;
-                        var blockedDelete = liveState is TaskState.Offering or TaskState.AwaitingUser or TaskState.Running or TaskState.Resuming;
-                        var receivedCompleted = fr.Record.Direction == Direction.Receive && f.State == FileState.Completed && f.StoredRef is not null;
-                        _all.Add(new HistoryItemVm
-                        {
-                            IsText = false,
-                            TransferId = f.TransferId,
-                            FileIndex = f.Index,
-                            TimeText = UiTextMapper.FormatRecordTime(fr.Record.RecordedAt),
-                            PeerName = fr.Record.PeerName,
-                            DirectionText = fr.Record.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive,
-                            StatusText = UiTextMapper.FileDisplayStatus(f.State, liveState, fr.Record.Direction, fr.Record.Interrupt),
-                            TitleText = f.OriginalName,
-                            SizeText = SizeFormatter.Format(f.Size),
-                            FullPath = receivedCompleted ? f.FullPath : null,
-                            StoredRef = f.StoredRef,
-                            Mime = f.Mime,
-                            CanOpenFile = receivedCompleted,
-                            CanDelete = !blockedDelete,
-                            IsInterruptedTask = liveState == TaskState.Interrupted,
-                            IsReceivedCompleted = receivedCompleted,
-                        });
-                    }
-                }
-
-                break;
+            return;
         }
 
+        HasStoreError = loaded is null;
+        if (loaded is null)
+        {
+            _onStoreFailed();
+        }
+
+        _all = loaded ?? [];
         ApplyFilter();
     }
 
-    private void ApplyFilter()
+    /// <summary>在后台线程调用；读取失败返回 null。</summary>
+    private List<HistoryItemVm>? LoadItems(Dictionary<TransferId, TaskState> liveStates)
     {
-        Items.Clear();
-        var q = SearchQuery.Trim();
-        foreach (var item in _all)
+        if (_app.HistoryStore.List(10_000) is not ListResult<HistoryRecord>.Ok ok)
         {
-            if (Filter == HistoryFilter.Text && !item.IsText)
+            return null;
+        }
+
+        var items = new List<HistoryItemVm>();
+
+        // 列表内最新置顶更利于桌面端浏览，或保留顺序（需求 20.2：存储按从早到晚返回，此处保留原始顺序）
+        foreach (var rec in ok.Items)
+        {
+            if (rec is HistoryRecord.Text tr)
+            {
+                var body = StrictUtf8.Decode(tr.Record.TextUtf8.Span) ?? string.Empty;
+                items.Add(new HistoryItemVm
+                {
+                    IsText = true,
+                    TextRecordId = new RecordId(tr.Record.Seq),
+                    TextKey = new TextKey(tr.Record.Peer, tr.Record.MessageId),
+                    TimeText = UiTextMapper.FormatRecordTime(tr.Record.RecordedAt),
+                    PeerName = tr.Record.PeerName,
+                    DirectionText = tr.Record.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive,
+                    StatusText = UiTextMapper.TextStatusLabel(tr.Record.Status),
+                    TitleText = TextRules.NotificationPreview(body),
+                    FullText = body,
+                    CanOpenFile = false,
+                    CanDelete = true,
+                    IsInterruptedTask = false,
+                    IsReceivedCompleted = false,
+                });
+            }
+            else if (rec is HistoryRecord.File fr)
+            {
+                var f = fr.Record.File;
+                var liveState = liveStates.TryGetValue(f.TransferId, out var ls) ? ls : fr.Record.TaskState;
+                var blockedDelete = liveState is TaskState.Offering or TaskState.AwaitingUser or TaskState.Running or TaskState.Resuming;
+                var receivedCompleted = fr.Record.Direction == Direction.Receive && f.State == FileState.Completed && f.StoredRef is not null;
+                items.Add(new HistoryItemVm
+                {
+                    IsText = false,
+                    TransferId = f.TransferId,
+                    FileIndex = f.Index,
+                    TimeText = UiTextMapper.FormatRecordTime(fr.Record.RecordedAt),
+                    PeerName = fr.Record.PeerName,
+                    DirectionText = fr.Record.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive,
+                    StatusText = UiTextMapper.FileDisplayStatus(f.State, liveState, fr.Record.Direction, fr.Record.Interrupt),
+                    TitleText = f.OriginalName,
+                    SizeText = SizeFormatter.Format(f.Size),
+                    FullPath = receivedCompleted ? f.FullPath : null,
+                    StoredRef = f.StoredRef,
+                    Mime = f.Mime,
+                    CanOpenFile = receivedCompleted,
+                    CanDelete = !blockedDelete,
+                    IsInterruptedTask = liveState == TaskState.Interrupted,
+                    IsReceivedCompleted = receivedCompleted,
+                });
+            }
+        }
+
+        return items;
+    }
+
+    /// <summary>按当前分类与搜索词筛选：在全部完整文字中查找放到后台线程，结果回到界面线程一次性替换列表。</summary>
+    private void ApplyFilter() => _ = ApplyFilterAsync();
+
+    private async Task ApplyFilterAsync()
+    {
+        var version = ++_filterVersion;
+        var all = _all;
+        var filter = Filter;
+        var q = SearchQuery.Trim();
+        var matched = await Task.Run(() => Match(all, filter, q));
+
+        // 期间又发起了新的筛选（或重新加载），丢弃本次结果
+        if (version != _filterVersion)
+        {
+            return;
+        }
+
+        Items = new ObservableCollection<HistoryItemVm>(matched);
+    }
+
+    private static List<HistoryItemVm> Match(IReadOnlyList<HistoryItemVm> all, HistoryFilter filter, string q)
+    {
+        var result = new List<HistoryItemVm>();
+        foreach (var item in all)
+        {
+            if (filter == HistoryFilter.Text && !item.IsText)
             {
                 continue;
             }
 
-            if (Filter == HistoryFilter.File && item.IsText)
+            if (filter == HistoryFilter.File && item.IsText)
             {
                 continue;
             }
@@ -277,10 +320,10 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            Items.Add(item);
+            result.Add(item);
         }
 
-        OnPropertyChanged(nameof(IsEmpty));
+        return result;
     }
 
     [RelayCommand]
@@ -446,6 +489,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         _liveReloadTimer.Stop();
         _tasksSub?.Dispose();
         _tasksSub = null;
+        _searchDebounce.Stop();
         foreach (var s in _subs)
         {
             s.Dispose();

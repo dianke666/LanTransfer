@@ -1,22 +1,22 @@
 package com.lantransfer.app
 
-import android.app.Activity
 import android.content.Context
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import com.lantransfer.app.platform.AndroidNotifier
 import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.engine.ports.ClipWrite
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.MessageId
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 通知栏“复制”按钮透明中转 Activity（设计 C6.4、需求 21.6）。 */
-class CopyActivity : Activity() {
+class CopyActivity : ComponentActivity() {
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(LocaleHelper.wrap(newBase))
     }
@@ -34,9 +34,8 @@ class CopyActivity : Activity() {
             return
         }
 
-        CoroutineScope(Dispatchers.Main).launch {
-            // 内存中没有时从传输记录读取；Room 不允许在主线程查询（A5）
-            // originalText 在内存中没有时会查询 Room：整段查找都放到 IO 线程（A5）
+        lifecycleScope.launch {
+            // originalText 在内存中没有时（如进程被回收后点击通知）会查询 Room：整段查找都放到 IO 线程（A5）
             val orig = withContext(Dispatchers.IO) {
                 app.services?.text?.originalText(peerId, msgId)
                     ?: app.historyStore.findText(peerId, msgId)?.textUtf8?.toByteArray()?.decodeToString()

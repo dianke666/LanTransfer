@@ -53,6 +53,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -85,6 +87,8 @@ import com.lantransfer.engine.PairingUiState
 import com.lantransfer.engine.QrScreenState
 import com.lantransfer.engine.RequestId
 import com.lantransfer.engine.TransferTaskView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
 /** 本机二维码展示页（设置 FLAG_SECURE 防止截屏泄露令牌，需求 8.1、8.7、8.13）。 */
@@ -141,7 +145,10 @@ fun QrShowScreen(
 
                     when (val st = qrState) {
                         is QrScreenState.Showing -> {
-                            val bmp = remember(st.text) { QrHelper.generateBitmap(st.text, 640).asImageBitmap() }
+                            // ZXing 编码与 640×640 像素填充在后台线程完成；二维码内容刷新时先保留旧图，生成完再替换
+                            val bmp by produceState<ImageBitmap?>(initialValue = null, st.text) {
+                                value = withContext(Dispatchers.Default) { QrHelper.generateBitmap(st.text, 640).asImageBitmap() }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = Color.White,
@@ -150,14 +157,16 @@ fun QrShowScreen(
                                     .size(240.dp)
                                     .padding(4.dp),
                             ) {
-                                Image(
-                                    bitmap = bmp,
-                                    contentDescription = UiText.btnQrPair(ctx),
-                                    filterQuality = FilterQuality.None,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(10.dp),
-                                )
+                                bmp?.let { image ->
+                                    Image(
+                                        bitmap = image,
+                                        contentDescription = UiText.btnQrPair(ctx),
+                                        filterQuality = FilterQuality.None,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(10.dp),
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(16.dp))
                             val eps = st.payload.ipv4List.joinToString(" · ") { "${Ipv4(it)}:${st.payload.port}" }

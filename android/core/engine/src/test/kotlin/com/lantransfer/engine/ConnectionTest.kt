@@ -14,7 +14,11 @@ import com.lantransfer.protocol.MessageType
 import com.lantransfer.protocol.PairCancel
 import com.lantransfer.protocol.PairCancelReason
 import com.lantransfer.protocol.PairComplete
+import com.lantransfer.protocol.PairDecision
+import com.lantransfer.protocol.PairDecisionCode
 import com.lantransfer.protocol.PairRequest
+import com.lantransfer.protocol.QrPairResult
+import com.lantransfer.protocol.QrPairResultCode
 import com.lantransfer.protocol.Role
 import com.lantransfer.protocol.SessionClose
 import com.lantransfer.protocol.SessionCloseReason
@@ -106,6 +110,25 @@ class ConnectionTest : FunSpec({
                 t.conn.state.value shouldBe ConnState.Closed(CloseReason.ProtocolError("unexpected PAIR_COMPLETE"))
                 t.conn.incoming.toList() shouldContainExactly listOf(req)
                 t.peer.receive().shouldBeNull()
+            }
+        }
+
+        test("D3：接收方发出 PAIR_DECISION(REJECTED) 或 QR_PAIR_RESULT(TOKEN_INVALID) 后收到 PAIR_COMPLETE：协议错误，不切换为 Active") {
+            for (notAccepting in listOf(PairDecision(PairDecisionCode.REJECTED), QrPairResult(QrPairResultCode.TOKEN_INVALID))) {
+                runTest {
+                    val clock = FakeClock(testScheduler)
+                    val t = connectionUnderTest(backgroundScope, clock)
+                    t.conn.enqueue(notAccepting, Priority.CONTROL) shouldBe true
+                    t.peer.receive() shouldBe notAccepting
+                    val req = PairRequest(Bytes.of(ByteArray(32) { 7 }))
+                    t.peer.send(req)
+                    t.peer.send(PairComplete)
+                    t.peer.send(text(4))
+                    runCurrent()
+                    t.conn.state.value shouldBe ConnState.Closed(CloseReason.ProtocolError("unexpected PAIR_COMPLETE"))
+                    t.conn.incoming.toList() shouldContainExactly listOf(req)
+                    t.peer.receive().shouldBeNull()
+                }
             }
         }
 

@@ -124,11 +124,12 @@ public sealed class DpapiIdentityStore : IIdentityStore
         byte[] data;
         try
         {
-            data = File.ReadAllBytes(path);
+            // 被杀毒或备份软件短暂占用时稍等重试
+            data = Settings.JsonSettingsStore.ReadAllBytesWithRetry(path);
         }
         catch (Exception ex)
         {
-            // 共享冲突、文件被锁定、无权访问等：不是数据损坏
+            // 共享冲突、文件被锁定、无权访问等：不是数据损坏，不能生成新身份覆盖原密钥（否则全部配对失效）
             return new ReadOutcome.Transient(ex.Message);
         }
 

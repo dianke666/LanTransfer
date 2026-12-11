@@ -161,4 +161,20 @@ class DeviceListPropertiesTest : FunSpec({
         DeviceListReducer.reduce(s, DeviceListEvent.Tick(15_001)).entries.size shouldBe 0
         DeviceListReducer.reduce(s, DeviceListEvent.TrustChanged(setOf(peer.deviceId))).entries.single().trusted shouldBe true
     }
+
+    test("示例：未配对设备的项数达到上限后不再加入新的未配对设备；已有项照常更新，可信设备总是加入") {
+        val wifi = LocalInterface("wlan0", IfaceKind.WIFI, Ipv4.of(192, 168, 1, 5), 24)
+        val src = Ipv4.of(192, 168, 1, 9)
+        fun id(n: Int) = DeviceId(Bytes16.of(ByteArray(16) { k -> if (k < 4) (n ushr (8 * k)).toByte() else 1 }))
+        fun ann(n: Int) = Announcement(id(n), "D$n", DeviceType.ANDROID, ProtocolVersion.V1_0, 42580)
+        val trustedId = id(100_000)
+        var s = DeviceListState(DeviceId(Bytes16.of(ByteArray(16))), setOf(wifi), trusted = setOf(trustedId))
+        for (n in 0 until DeviceListReducer.MAX_UNTRUSTED) s = DeviceListReducer.reduce(s, DeviceListEvent.Announced(ann(n), src, wifi, 1_000))
+        s.entries.size shouldBe DeviceListReducer.MAX_UNTRUSTED
+        DeviceListReducer.reduce(s, DeviceListEvent.Announced(ann(DeviceListReducer.MAX_UNTRUSTED), src, wifi, 2_000)) shouldBe s
+        DeviceListReducer.reduce(s, DeviceListEvent.Announced(ann(0), src, wifi, 2_000)).entries.first().lastSeenMono shouldBe 2_000
+        val withTrusted = DeviceListReducer.reduce(s, DeviceListEvent.Announced(Announcement(trustedId, "T", DeviceType.WINDOWS, ProtocolVersion.V1_0, 42580), src, wifi, 2_000))
+        withTrusted.entries.last().trusted shouldBe true
+        withTrusted.entries.size shouldBe DeviceListReducer.MAX_UNTRUSTED + 1
+    }
 })

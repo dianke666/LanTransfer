@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import java.time.LocalDateTime
+import java.util.WeakHashMap
 
 class RoomTrustStore(private val db: LanTransferDatabase) : TrustStore {
     private val changesFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
@@ -76,6 +77,8 @@ class RoomTrustStore(private val db: LanTransferDatabase) : TrustStore {
 }
 
 class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
+    private val savedRows = SavedFileRows.of(db)
+
     override fun findText(peer: DeviceId, id: MessageId): TextRecord? = runCatching {
         db.dao().findText(peer.value.toByteArray(), id.value.toByteArray())?.toDomain()
     }.getOrNull()
@@ -139,7 +142,7 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
             val seq = existing?.seq ?: db.allocateSeq()
             d.upsertFile(r.file.toEntity(seq))
         }
-    }
+    }.also { savedRows.invalidate(r.file.transferId.value) }
 
     /**
      * 最新的 [limit] 条记录（按 recorded_at、seq），升序返回（20.2、D5）。
@@ -185,7 +188,7 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
                 d.deleteTask(tidBytes)
             }
         }
-    }
+    }.also { savedRows.invalidate(id.value) }
 
     override fun clearAll(): StoreResult = runWrite {
         db.runInTransaction {
@@ -194,7 +197,7 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
             d.clearFiles()
             d.clearTasks()
         }
-    }
+    }.also { savedRows.invalidateAll() }
 
     /**
      * 删除与 [peer] 的全部文字、任务、文件行和待发送的取消通知（设备列表“删除会话”，D8），
@@ -209,38 +212,61 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
             d.deleteTasksForPeer(peerBytes)
             d.deletePendingCancels(peerBytes)
         }
-    }
+    }.also { savedRows.invalidateAll() } // 不逐个查出被删除的任务：全部作废，下一次保存重新写入全部文件行
 }
 
 class RoomTaskStore(
     private val db: LanTransferDatabase,
     private val clock: Clock,
 ) : TaskStore {
-    override fun save(t: TaskRecord): StoreResult = runWrite {
-        db.runInTransaction {
-            val d = db.dao()
-            val tidBytes = t.transferId.value.toByteArray()
-            d.upsertTask(
-                TransferTaskEntity(
-                    transferId = tidBytes,
-                    peerId = t.peer.value.toByteArray(),
-                    peerName = t.peerName,
-                    direction = t.direction.code,
-                    state = t.state.code,
-                    interruptReason = t.interrupt?.reason?.code,
-                    interruptDetail = t.interrupt?.detail,
-                    receiveDir = t.receiveDir?.serialize(),
-                    recordedAt = t.recordedAt.utcMs,
-                    recordedTz = t.recordedAt.offsetMin,
-                    updatedAt = t.updatedAtUtcMs,
-                ),
-            )
-            for (f in t.files) {
-                val existing = d.getFile(tidBytes, f.index)
-                val seq = existing?.seq ?: db.allocateSeq()
-                d.upsertFile(f.toEntity(seq))
+    private val savedRows = SavedFileRows.of(db)
+
+    /**
+     * 任务行每次都写；文件行只写与该任务上次成功保存时不同的行（引擎在每次文件状态、临时文件引用变化时都会保存整个任务，
+     * 逐行写入全部文件行会使 1000 个文件的任务产生 O(n²) 次写入）。没有缓存时一次查出已有文件行的 seq，代替逐行查询。
+     */
+    override fun save(t: TaskRecord): StoreResult {
+        val key = t.transferId.value
+        val (epoch, cached) = savedRows.get(key)
+        val next = HashMap<Int, SavedFileRow>(t.files.size)
+        val result = runWrite {
+            db.runInTransaction {
+                val d = db.dao()
+                val tidBytes = t.transferId.value.toByteArray()
+                d.upsertTask(
+                    TransferTaskEntity(
+                        transferId = tidBytes,
+                        peerId = t.peer.value.toByteArray(),
+                        peerName = t.peerName,
+                        direction = t.direction.code,
+                        state = t.state.code,
+                        interruptReason = t.interrupt?.reason?.code,
+                        interruptDetail = t.interrupt?.detail,
+                        receiveDir = t.receiveDir?.serialize(),
+                        recordedAt = t.recordedAt.utcMs,
+                        recordedTz = t.recordedAt.offsetMin,
+                        updatedAt = t.updatedAtUtcMs,
+                    ),
+                )
+                val existingSeq = if (cached == null) d.filesForTask(tidBytes).associate { it.fileIndex to it.seq } else null
+                for (f in t.files) {
+                    val prev = cached?.get(f.index)
+                    if (prev != null && prev.file == f) {
+                        next[f.index] = prev
+                        continue
+                    }
+                    val seq = prev?.seq
+                        ?: existingSeq?.get(f.index)
+                        ?: (if (cached != null) d.getFile(tidBytes, f.index)?.seq else null)
+                        ?: db.allocateSeq()
+                    d.upsertFile(f.toEntity(seq))
+                    next[f.index] = SavedFileRow(seq, f)
+                }
             }
         }
+        // 写失败时数据库内容未知，作废缓存；已结束的任务很少再保存，不再保留
+        if (result == StoreResult.Ok && !t.state.isTerminal) savedRows.put(key, next, epoch) else savedRows.invalidate(key)
+        return result
     }
 
     override fun get(id: TransferId): TaskRecord? = runCatching {
@@ -298,6 +324,45 @@ class RoomTaskStore(
         }
         result
     }.getOrDefault(emptyList())
+}
+
+/** 某个文件行上次成功写入时的 seq 与内容。 */
+private class SavedFileRow(val seq: Long, val file: TransferFile)
+
+/**
+ * 每个未结束任务上次成功写入的文件行（RoomTaskStore.save 只写有变化的行）。同一个数据库实例上的 RoomTaskStore 与
+ * RoomHistoryStore 共用一份：历史界面直接改动文件行（删除、清空、upsertFile）后作废对应任务，下一次保存重新写入全部文件行。
+ * [epoch] 在每次作废时加 1，与作废并发进行的保存不会写回过期的缓存。
+ */
+private class SavedFileRows {
+    private val byTask = HashMap<Bytes16, Map<Int, SavedFileRow>>()
+    private var epoch = 0L
+
+    @Synchronized
+    fun get(task: Bytes16): Pair<Long, Map<Int, SavedFileRow>?> = epoch to byTask[task]
+
+    @Synchronized
+    fun put(task: Bytes16, rows: Map<Int, SavedFileRow>, seenEpoch: Long) {
+        if (epoch == seenEpoch) byTask[task] = rows else byTask.remove(task)
+    }
+
+    @Synchronized
+    fun invalidate(task: Bytes16) {
+        epoch++
+        byTask.remove(task)
+    }
+
+    @Synchronized
+    fun invalidateAll() {
+        epoch++
+        byTask.clear()
+    }
+
+    companion object {
+        private val byDb = WeakHashMap<LanTransferDatabase, SavedFileRows>()
+
+        fun of(db: LanTransferDatabase): SavedFileRows = synchronized(byDb) { byDb.getOrPut(db) { SavedFileRows() } }
+    }
 }
 
 private inline fun runWrite(block: () -> Unit): StoreResult = try {

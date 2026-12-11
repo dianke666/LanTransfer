@@ -55,6 +55,9 @@ private fun TextDevice.textRecords(): List<TextRecord> = (history.list() as List
 
 private fun utf8(s: String) = StrictUtf8.encode(s)
 
+/** “以 .txt 文件发送”文件开头的 UTF‑8 BOM。 */
+private val BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+
 private fun okRef(r: WriteResult<SourceRef>): SourceRef = (r as? WriteResult.Ok)?.value ?: error("expected Ok, got $r")
 
 class TextServiceTest : FunSpec({
@@ -325,7 +328,7 @@ class TextServiceTest : FunSpec({
     }
 
     context("以 .txt 文件发送（11.13）") {
-        test("内容逐字节等于文字的 UTF‑8 编码、不加 BOM；文件名为 文字_YYYYMMDD_HHMMSS.txt，同一秒内两次不冲突") {
+        test("内容为 UTF‑8 BOM 加文字的 UTF‑8 编码；文件名为 文字_YYYYMMDD_HHMMSS.txt，同一秒内两次不冲突") {
             runTest {
                 val w = TextWorld(this)
                 val text = "第一行\r\n第二行\n\u0000\t末尾 "
@@ -337,24 +340,26 @@ class TextServiceTest : FunSpec({
                     val e = w.a.sources.entry(r).shouldNotBeNull()
                     e.name shouldBe "文字_20251010_005320.txt"
                     e.name shouldMatch Regex("文字_\\d{8}_\\d{6}\\.txt")
-                    e.data shouldBe Bytes.of(utf8(text))
-                    e.data[0] shouldBe 0xE7.toByte() // “第”，前面没有 EF BB BF
-                    w.a.sources.describe(r).shouldNotBeNull().size shouldBe utf8(text).size.toLong()
+                    e.data shouldBe Bytes.of(BOM + utf8(text))
+                    e.data[3] shouldBe 0xE7.toByte() // BOM 之后紧跟“第”
+                    w.a.sources.describe(r).shouldNotBeNull().size shouldBe (BOM.size + utf8(text).size).toLong()
                 }
-                // 文字本身以 U+FEFF 开头时原样保留，不多也不少
+                // 文字本身以 U+FEFF 开头时原样保留在 BOM 之后，不多也不少
                 val r3 = okRef(w.a.service.writeTextFile("\uFEFFabc"))
-                w.a.sources.entry(r3).shouldNotBeNull().data shouldBe Bytes.of(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), 0x61, 0x62, 0x63))
+                w.a.sources.entry(r3).shouldNotBeNull().data shouldBe Bytes.of(BOM + byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), 0x61, 0x62, 0x63))
                 w.a.cache.failWrites = true
                 w.a.service.writeTextFile(text).shouldBeInstanceOf<WriteResult.Failed>()
             }
         }
 
-        test("任意文字：文件内容等于其 UTF‑8 编码") {
+        test("任意文字：文件内容为 BOM 加其 UTF‑8 编码，去掉 BOM 后解码与原文相同") {
             checkAll(Pbt.iterations(100), Gens.unicodeText()) { text ->
                 runTest {
                     val w = TextWorld(this)
                     val r = okRef(w.a.service.writeTextFile(text))
-                    w.a.sources.entry(r).shouldNotBeNull().data shouldBe Bytes.of(utf8(text))
+                    val data = w.a.sources.entry(r).shouldNotBeNull().data.toByteArray()
+                    Bytes.of(data) shouldBe Bytes.of(BOM + utf8(text))
+                    StrictUtf8.decode(data.copyOfRange(BOM.size, data.size)) shouldBe text
                 }
             }
         }

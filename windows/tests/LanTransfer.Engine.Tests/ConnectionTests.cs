@@ -55,6 +55,25 @@ public sealed class ConnectionTests
     }
 
     [Fact]
+    public async Task D3_pair_complete_after_sending_a_rejection_is_a_protocol_error()
+    {
+        // 接收方已拒绝（或二维码无效）后，未配对的对端仍发 PAIR_COMPLETE：不能转为 Active（否则之后的帧无人读取、一直堆积）
+        foreach (ProtocolMessage sent in new ProtocolMessage[] { new PairDecision(PairDecisionCode.Rejected), new QrPairResult(QrPairResultCode.TokenInvalid) })
+        {
+            var t = await ConnUnderTest.CreateAsync(new FakeClock());
+            Assert.True(t.Conn.Enqueue(sent, Priority.Control));
+            Assert.Equal(sent, await t.Peer.ReceiveAsync());
+            var req = new PairRequest(Bytes.Of(Enumerable.Repeat((byte)7, 32).ToArray()));
+            await t.Peer.SendAsync(req);
+            await t.Peer.SendAsync(PairComplete.Instance);
+            await t.Peer.SendAsync(TextOf(4));
+            Assert.Equal(new CloseReason.ProtocolError("unexpected PAIR_COMPLETE"), await Kit.Within(t.Conn.Closed));
+            Assert.Null(await t.Peer.ReceiveAsync());
+            Assert.Equal(new ProtocolMessage[] { req }, await t.DrainIncomingAsync());
+        }
+    }
+
+    [Fact]
     public async Task D3_unexpected_pair_complete_closes_with_protocol_error_and_later_messages_are_not_delivered()
     {
         var t = await ConnUnderTest.CreateAsync(new FakeClock());

@@ -62,6 +62,9 @@ class Session internal constructor(
 
     val isOpen: Boolean get() = connection.state.value !is ConnState.Closed
 
+    /** 关闭后已从 SessionManager 注销（或被取代后不再登记）。 */
+    internal val unregistered = CompletableDeferred<Unit>()
+
     val version: ProtocolVersion get() = connection.version
 
     fun send(msg: ProtocolMessage, priority: Priority = Priority.CONTROL): Boolean = connection.enqueue(msg, priority)
@@ -184,6 +187,12 @@ class SessionManager(
 
     fun session(peer: DeviceId): Session? = synchronized(lock) { registered[peer] }
 
+    /**
+     * 在 [lock] 内调用。已登记且连接未关闭的 Session：连接关闭后要等关闭回调运行才注销，这段时间里旧 Session 仍在表中，
+     * 不能再当作可用的 Session 返回给调用方或用来判定重复连接。
+     */
+    private fun liveLocked(peer: DeviceId): Session? = registered[peer]?.takeIf { it.isOpen }
+
     private val localIdentity: LocalIdentity get() = LocalIdentity(identity.deviceId, identity.keyPair, displayName(), deviceType)
 
     private val selfId: DeviceId get() = identity.deviceId
@@ -197,7 +206,18 @@ class SessionManager(
         scope.launch {
             while (true) {
                 val c = l.accept() ?: break
-                scope.launch { handleInbound(c) }
+                scope.launch {
+                    try {
+                        handleInbound(c)
+                    } catch (e: CancellationException) {
+                        c.close()
+                        throw e
+                    } catch (_: Exception) {
+                        // 入站处理中的任何异常只关闭这条连接，不能逃逸到外层作用域。名额照常归还一次：
+                        // 尚未移交给 Connection 时由 handleInbound 的 finally 归还，已移交的随连接关闭归还
+                        c.close()
+                    }
+                }
             }
         }
         return ListenResult.Ok(l.port)
@@ -304,7 +324,7 @@ class SessionManager(
                 return@synchronized
             }
             val peerSmaller = p.value.compareUnsigned(selfId.value) < 0
-            val s = registered[p]
+            val s = liveLocked(p)
             val o = outgoing[p]
             val accept = when {
                 s != null -> s.initiator == p || peerSmaller
@@ -314,10 +334,7 @@ class SessionManager(
             if (!accept) {
                 duplicateOf = s
             } else {
-                if (s != null) {
-                    superseded = s
-                    registered.remove(p)
-                }
+                registered.remove(p)?.let { superseded = it }
                 if (o != null) {
                     o.aborted = true
                     outgoing.remove(p)
@@ -375,16 +392,20 @@ class SessionManager(
         if (s.initiatedLocally) trust.recordAddress(s.peer.deviceId, s.connection.remote.ip, s.connection.remote.port)
         network.setFastPolling(true)
         scope.launch {
-            val reason = s.closed.await()
-            val anyLeft = synchronized(lock) {
-                if (registered[s.peer.deviceId] === s) {
-                    registered.remove(s.peer.deviceId)
-                    sessionsFlow.value = registered.mapValues { it.value.info }
+            try {
+                val reason = s.closed.await()
+                val anyLeft = synchronized(lock) {
+                    if (registered[s.peer.deviceId] === s) {
+                        registered.remove(s.peer.deviceId)
+                        sessionsFlow.value = registered.mapValues { it.value.info }
+                    }
+                    registered.isNotEmpty()
                 }
-                registered.isNotEmpty()
+                if (!anyLeft) network.setFastPolling(false)
+                eventsFlow.tryEmit(SessionEvent.Closed(s, reason))
+            } finally {
+                s.unregistered.complete(Unit)
             }
-            if (!anyLeft) network.setFastPolling(false)
-            eventsFlow.tryEmit(SessionEvent.Closed(s, reason))
         }
     }
 
@@ -444,7 +465,7 @@ class SessionManager(
         }
         var fresh = false
         val attempt = synchronized(lock) {
-            registered[id]?.let { return OpenResult.Ok(it) }
+            liveLocked(id)?.let { return OpenResult.Ok(it) }
             outgoing[id] ?: Attempt().also {
                 outgoing[id] = it
                 fresh = true
@@ -649,7 +670,7 @@ class SessionManager(
     private suspend fun awaitRetained(peer: DeviceId, mine: Attempt?, deadline: Long): OpenResult {
         if (mine?.aborted == true) return mine.result.await()
         val other = synchronized(lock) {
-            registered[peer]?.let { return OpenResult.Ok(it) }
+            liveLocked(peer)?.let { return OpenResult.Ok(it) }
             outgoing[peer]?.takeIf { it !== mine }
         }
         if (other != null) {
@@ -658,9 +679,14 @@ class SessionManager(
                 is Timed.Value -> r.value
             }
         }
-        return when (withDeadline(clock, deadline) { sessionsFlow.first { peer in it } }) {
-            Timed.Expired -> OpenResult.Failed(OpenFailure.Timeout)
-            is Timed.Value -> session(peer)?.let { OpenResult.Ok(it) } ?: OpenResult.Failed(OpenFailure.Timeout)
+        while (true) {
+            if (withDeadline(clock, deadline) { sessionsFlow.first { peer in it } } is Timed.Expired) return OpenResult.Failed(OpenFailure.Timeout)
+            var closing: Session? = null
+            val live = synchronized(lock) { liveLocked(peer).also { if (it == null) closing = registered[peer] } }
+            if (live != null) return OpenResult.Ok(live)
+            // 表中还是已关闭、尚未注销的旧 Session：等它注销后再等新的注册
+            val stale = closing ?: continue
+            if (withDeadline(clock, deadline) { stale.unregistered.await() } is Timed.Expired) return OpenResult.Failed(OpenFailure.Timeout)
         }
     }
 
@@ -678,7 +704,7 @@ class SessionManager(
         if (intent != Intent.SESSION) return Decided(Msg2Decision.Proceed(intent), attempt)
         synchronized(lock) {
             if (attempt?.aborted == true) return stop(null)
-            if (registered.containsKey(peer.deviceId)) return stop(null)
+            if (liveLocked(peer.deviceId) != null) return stop(null)
             val other = outgoing[peer.deviceId]
             if (other != null && other !== attempt) return stop(null)
             val a = attempt ?: Attempt()

@@ -219,6 +219,12 @@ public sealed class SessionManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// 在锁内调用。已登记且连接未关闭的 Session：连接关闭后要等关闭回调运行才注销，这段时间里旧 Session 仍在表中，
+    /// 不能再当作可用的 Session 返回给调用方或用来判定重复连接。
+    /// </summary>
+    private Session? LiveLocked(DeviceId peer) => _registered.GetValueOrDefault(peer) is { IsOpen: true } s ? s : null;
+
     public void Dispose()
     {
         _interfaceWatch.Dispose();
@@ -308,22 +314,24 @@ public sealed class SessionManager : IDisposable
 
     private async Task HandleInboundAsync(ITcpConn conn, CancellationToken ct)
     {
-        if (_guard.AcceptInbound(conn) is not { } route)
-        {
-            conn.Close(); // 来源不在本地子网内：静默关闭（2.9）
-            return;
-        }
-
-        var from = conn.Remote.Ip;
-        if (!ReserveInbound(from))
-        {
-            conn.Close(); // R1：未建立信任的入站连接总数或该来源 IP 的数量已满：不做握手，直接关闭
-            return;
-        }
-
+        Ipv4? reserved = null;
         var handedOver = false;
         try
         {
+            if (_guard.AcceptInbound(conn) is not { } route)
+            {
+                conn.Close(); // 来源不在本地子网内：静默关闭（2.9）
+                return;
+            }
+
+            var from = conn.Remote.Ip;
+            if (!ReserveInbound(from))
+            {
+                conn.Close(); // R1：未建立信任的入站连接总数或该来源 IP 的数量已满：不做握手，直接关闭
+                return;
+            }
+
+            reserved = from;
             var deadline = _clock.MonotonicMs() + _timings.InboundHandshakeMs;
             var h = await Handshake.RespondAsync(conn, Local, _keys, _clock, deadline, _version, ct).ConfigureAwait(false);
             if (h is not HandshakeOutcome.Done done)
@@ -360,13 +368,20 @@ public sealed class SessionManager : IDisposable
         {
             conn.Close();
         }
+        catch (Exception)
+        {
+            // 兜底：入站处理在后台任务里运行，未预期的异常不能让套接字一直留着；
+            // 名额已随连接移交时，连接因套接字关闭而结束，由它的关闭回调归还名额
+            conn.Close();
+        }
         finally
         {
-            if (!handedOver)
+            // 名额只归还一次：移交之前由这里归还，移交之后由连接的关闭回调或注册归还
+            if (reserved is { } ip && !handedOver)
             {
                 lock (_gate)
                 {
-                    ReleaseInboundLocked(from);
+                    ReleaseInboundLocked(ip);
                 }
             }
         }
@@ -447,7 +462,7 @@ public sealed class SessionManager : IDisposable
             else
             {
                 var peerSmaller = p.Value.CompareTo(SelfId.Value) < 0;
-                var s = _registered.GetValueOrDefault(p);
+                var s = LiveLocked(p);
                 var o = _outgoing.GetValueOrDefault(p);
                 var accept = s is not null ? s.Initiator == p || peerSmaller
                     : o is { Authenticated: true } ? peerSmaller
@@ -458,10 +473,9 @@ public sealed class SessionManager : IDisposable
                 }
                 else
                 {
-                    if (s is not null)
+                    if (_registered.Remove(p, out var old))
                     {
-                        superseded = s;
-                        _registered.Remove(p);
+                        superseded = old;
                     }
 
                     if (o is not null)
@@ -673,7 +687,7 @@ public sealed class SessionManager : IDisposable
         var fresh = false;
         lock (_gate)
         {
-            if (_registered.TryGetValue(id, out var existing))
+            if (LiveLocked(id) is { } existing)
             {
                 return new OpenResult.Ok(existing);
             }
@@ -972,7 +986,7 @@ public sealed class SessionManager : IDisposable
         Attempt? other;
         lock (_gate)
         {
-            if (_registered.TryGetValue(peer, out var s))
+            if (LiveLocked(peer) is { } s)
             {
                 return new OpenResult.Ok(s);
             }
@@ -991,8 +1005,45 @@ public sealed class SessionManager : IDisposable
             return r.Expired ? new OpenResult.Failed(new OpenFailure.Timeout()) : r.Value;
         }
 
-        var w = await Deadline.RunAsync(_clock, deadline, t => _sessions.FirstAsync(m => m.ContainsKey(peer), t), _cts.Token).ConfigureAwait(false);
-        return !w.Expired && GetSession(peer) is { } session ? new OpenResult.Ok(session) : new OpenResult.Failed(new OpenFailure.Timeout());
+        while (true)
+        {
+            var w = await Deadline.RunAsync(_clock, deadline, t => _sessions.FirstAsync(m => m.ContainsKey(peer), t), _cts.Token).ConfigureAwait(false);
+            if (w.Expired)
+            {
+                return new OpenResult.Failed(new OpenFailure.Timeout());
+            }
+
+            Session? live;
+            Session? closing;
+            lock (_gate)
+            {
+                live = LiveLocked(peer);
+                closing = live is null ? _registered.GetValueOrDefault(peer) : null;
+            }
+
+            if (live is not null)
+            {
+                return new OpenResult.Ok(live);
+            }
+
+            // 表中还是已关闭、尚未注销的旧 Session：等它注销后再等新的注册
+            if (closing is not null)
+            {
+                var gone = await Deadline.RunAsync(
+                    _clock,
+                    deadline,
+                    async t =>
+                    {
+                        await closing.Unregistered.WaitAsync(t).ConfigureAwait(false);
+                        return true;
+                    },
+                    _cts.Token).ConfigureAwait(false);
+                if (gone.Expired)
+                {
+                    return new OpenResult.Failed(new OpenFailure.Timeout());
+                }
+            }
+        }
     }
 
     /// <summary>发起方读完 msg2 后的身份检查（规范第 6 节）与 intent 选择、同一对端合并。</summary>
@@ -1028,7 +1079,7 @@ public sealed class SessionManager : IDisposable
 
         lock (_gate)
         {
-            if (attempt is { Aborted: true } || _registered.ContainsKey(peer.DeviceId))
+            if (attempt is { Aborted: true } || LiveLocked(peer.DeviceId) is not null)
             {
                 return Stop(null);
             }

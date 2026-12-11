@@ -1,6 +1,12 @@
 ; LanTransfer Windows 安装脚本（Inno Setup 6.3+，UTF-8 无 BOM）
 ; 设计依据：C7.3、C7.4、任务 32.1（需求 1.2、1.5、1.6、3.5、4.2）
 
+; Inno Setup 6.3 起才把无 BOM 的 UTF-8 脚本与 .isl 按 UTF-8 读取；更早的版本按系统代码页解析，安装界面中文会全部乱码。
+; 版本不够时直接终止编译（提示用 ASCII，旧版本也能正常显示）
+#if Ver < EncodeVer(6, 3, 0)
+  #error Inno Setup 6.3 or later is required: this script and its .isl file are UTF-8 without BOM.
+#endif
+
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
 #endif

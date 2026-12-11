@@ -104,7 +104,8 @@ class AndroidTransport(
 
     override fun openUdp(port: Int): UdpOpenResult {
         var socket: MulticastSocket? = null
-        return try {
+        var opened = false
+        try {
             val s = MulticastSocket(null).also { socket = it }
             s.reuseAddress = true
             s.broadcast = true
@@ -118,10 +119,14 @@ class AndroidTransport(
             }
             // 绑定成功后才持有锁
             val lock = multicastLock?.takeIf { l -> runCatching { l.acquire() }.isSuccess }
-            UdpOpenResult.Ok(AndroidUdpEndpoint(s, lock, networkMonitor))
+            val endpoint = AndroidUdpEndpoint(s, lock, networkMonitor)
+            opened = true
+            return UdpOpenResult.Ok(endpoint)
         } catch (e: IOException) {
-            runCatching { socket?.close() }
-            UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
+            return UdpOpenResult.Failed(e.message ?: "无法绑定发现端口")
+        } finally {
+            // 任何原因打开失败（含非 IOException）都关闭套接字，避免泄漏
+            if (!opened) runCatching { socket?.close() }
         }
     }
 

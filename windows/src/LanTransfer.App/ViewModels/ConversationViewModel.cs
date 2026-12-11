@@ -29,7 +29,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     private static readonly TimeSpan StoredReloadDelay = TimeSpan.FromMilliseconds(300);
 
     private readonly Dictionary<TextKey, TextBubbleVm> _bubbleCache = new();
-    private readonly Dictionary<TransferId, (TransferTaskView View, TransferTaskCardVm Card)> _cardCache = new();
     private readonly List<IDisposable> _subs = [];
     private readonly List<IDisposable> _engineSubs = [];
     private readonly DispatcherTimer _storedReloadTimer;
@@ -46,6 +45,14 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     private EngineServices? _boundServices;
     private int _storedVersion;
     private bool _disposed;
+
+    // 引擎每 250 ms 推送一次任务快照、每次状态变化推送一次会话：只保留最新快照，界面线程上最多排队一次
+    private readonly CoalescingDispatcher<ValueList<TransferTaskView>> _taskUpdates;
+    private readonly CoalescingDispatcher<ValueList<TextItem>> _messageUpdates;
+
+    // 待发送文件的元数据缓存（按 SourceRef）：列表增删时只读取新加入的文件
+    private readonly Dictionary<SourceRef, SourceMeta?> _pendingMeta = new();
+    private int _pendingVersion;
 
     public ConversationViewModel(
         AppController app,
@@ -69,6 +76,8 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         _confirmReplaceSurrogate = confirmReplaceSurrogate;
         _handleOpenFailure = handleOpenFailure;
         _handleLocateResult = handleLocateResult;
+        _taskUpdates = new CoalescingDispatcher<ValueList<TransferTaskView>>(SyncTasks, DispatcherPriority.Background);
+        _messageUpdates = new CoalescingDispatcher<ValueList<TextItem>>(SyncMessages, DispatcherPriority.Normal);
 
         _storedReloadTimer = new DispatcherTimer { Interval = StoredReloadDelay };
         _storedReloadTimer.Tick += (_, _) =>
@@ -162,14 +171,12 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         _engineSubs.Add(svc.Sessions.Sessions.Subscribe(map =>
             Dispatch(() => IsConnected = map.ContainsKey(PeerId))));
 
-        _engineSubs.Add(svc.Text.Conversation(PeerId).Subscribe(items =>
-            Dispatch(() => SyncMessages(items))));
+        _engineSubs.Add(svc.Text.Conversation(PeerId).Subscribe(_messageUpdates.Post));
 
-        _engineSubs.Add(svc.Files.Tasks.Subscribe(all =>
-            Dispatch(() => SyncTasks(all))));
+        _engineSubs.Add(svc.Files.Tasks.Subscribe(_taskUpdates.Post));
     }
 
-    /// <summary>增量同步文字气泡：沿用已有实例，只对集合做必要的插入、移动和删除，不在每次推送时清空重建。</summary>
+    /// <summary>增量同步文字气泡：已有气泡沿用原实例（状态经 INPC 更新），只插入、删除或移动有变化的项。</summary>
     private void SyncMessages(ValueList<TextItem> items)
     {
         if (_disposed)
@@ -177,105 +184,49 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             return;
         }
 
-        var seen = new HashSet<TextKey>();
-        var desired = new List<TextBubbleVm>(items.Count);
-        foreach (var item in items)
+        CollectionSync.Sync(Messages, items, i => i.Key, b => b.Key, GetOrCreateBubble);
+        for (var i = 0; i < items.Count; i++)
         {
-            seen.Add(item.Key);
-            if (_bubbleCache.TryGetValue(item.Key, out var existing))
+            Messages[i].Status = items[i].Status;
+        }
+
+        // 同步后缓存包含全部当前条目；数量更多说明有已移除的条目需要清理
+        if (_bubbleCache.Count > items.Count)
+        {
+            var seen = new HashSet<TextKey>(items.Select(i => i.Key));
+            foreach (var stale in _bubbleCache.Keys.Where(k => !seen.Contains(k)).ToList())
             {
-                existing.Status = item.Status;
-                desired.Add(existing);
-                continue;
+                _bubbleCache.Remove(stale);
             }
-
-            var full = TextDisplayMapper.Map(item.Body);
-            DisplayText? collapsed = TextRules.Collapse(item.Body) is Collapse.Collapsed c
-                ? TextDisplayMapper.Map(item.Body[..c.PrefixEnd])
-                : null;
-            var vm = new TextBubbleVm
-            {
-                Key = item.Key,
-                Direction = item.Direction,
-                RawText = item.Body,
-                FullDisplay = full,
-                CollapsedDisplay = collapsed,
-                TimeText = UiTextMapper.FormatRecordTime(item.RecordedAt),
-                Status = item.Status,
-            };
-            _bubbleCache[item.Key] = vm;
-            desired.Add(vm);
         }
 
-        foreach (var stale in _bubbleCache.Keys.Where(k => !seen.Contains(k)).ToList())
-        {
-            _bubbleCache.Remove(stale);
-        }
-
-        SyncCollection(Messages, desired);
         OnPropertyChanged(nameof(HasMessages));
         OnPropertyChanged(nameof(IsEmpty));
     }
 
-    /// <summary>
-    /// 把 <paramref name="target"/> 调整为与 <paramref name="desired"/> 相同的顺序和元素（按引用比较）：
-    /// 同一位置上旧元素被新实例取代时原位替换（例如进度刷新后的卡片），再删除不再需要的元素，最后逐位插入或移动；
-    /// 元素未变时不产生任何集合变更通知。
-    /// </summary>
-    private static void SyncCollection<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
-        where T : class
+    private TextBubbleVm GetOrCreateBubble(TextItem item)
     {
-        var keep = new HashSet<T>(desired, ReferenceEqualityComparer.Instance);
-        var present = new HashSet<T>(target, ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < Math.Min(target.Count, desired.Count); i++)
+        if (_bubbleCache.TryGetValue(item.Key, out var existing))
         {
-            if (!keep.Contains(target[i]) && !present.Contains(desired[i]))
-            {
-                present.Remove(target[i]);
-                target[i] = desired[i];
-                present.Add(desired[i]);
-            }
+            return existing;
         }
 
-        for (var i = target.Count - 1; i >= 0; i--)
+        var full = TextDisplayMapper.Map(item.Body);
+        DisplayText? collapsed = TextRules.Collapse(item.Body) is Collapse.Collapsed c
+            ? TextDisplayMapper.Map(item.Body[..c.PrefixEnd])
+            : null;
+        var vm = new TextBubbleVm
         {
-            if (!keep.Contains(target[i]))
-            {
-                target.RemoveAt(i);
-            }
-        }
-
-        for (var i = 0; i < desired.Count; i++)
-        {
-            if (i < target.Count && ReferenceEquals(target[i], desired[i]))
-            {
-                continue;
-            }
-
-            var at = -1;
-            for (var j = i + 1; j < target.Count; j++)
-            {
-                if (ReferenceEquals(target[j], desired[i]))
-                {
-                    at = j;
-                    break;
-                }
-            }
-
-            if (at >= 0)
-            {
-                target.Move(at, i);
-            }
-            else
-            {
-                target.Insert(i, desired[i]);
-            }
-        }
-
-        while (target.Count > desired.Count)
-        {
-            target.RemoveAt(target.Count - 1);
-        }
+            Key = item.Key,
+            Direction = item.Direction,
+            RawText = item.Body,
+            FullDisplay = full,
+            CollapsedDisplay = collapsed,
+            TimeText = UiTextMapper.FormatRecordTime(item.RecordedAt),
+            Status = item.Status,
+        };
+        _bubbleCache[item.Key] = vm;
+        return vm;
     }
 
     /// <summary>重新读取 TaskStore 中与该对端的任务（打开会话、删除或清空记录后、引擎移出任务后调用）；较早发起的读取结果被丢弃。</summary>
@@ -306,6 +257,10 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         });
     }
 
+    /// <summary>
+    /// 引擎中的任务与 TaskStore 中的历史任务合并后显示（D6）；按 TransferId 复用任务卡片并就地更新，
+    /// 只在任务集合或顺序变化时增删、移动卡片。
+    /// </summary>
     private void SyncTasks(ValueList<TransferTaskView> all)
     {
         if (_disposed)
@@ -359,77 +314,62 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         }
 
         merged = [.. merged.OrderByDescending(t => t.Task.RecordedAt.UtcMs)];
-
-        // 只替换内容有变化的卡片：未变化的卡片（包括全部历史任务）保持同一实例，不随每次进度刷新重建
-        var desired = new List<TransferTaskCardVm>(merged.Count);
-        var ids = new HashSet<TransferId>();
-        foreach (var tv in merged)
+        CollectionSync.Sync(Tasks, merged, tv => tv.Id, card => card.Id, CreateCard);
+        for (var i = 0; i < merged.Count; i++)
         {
-            ids.Add(tv.Id);
-            if (!_cardCache.TryGetValue(tv.Id, out var cached) || !Equals(cached.View, tv))
-            {
-                cached = (tv, BuildCard(tv));
-                _cardCache[tv.Id] = cached;
-            }
-
-            desired.Add(cached.Card);
+            UpdateCard(Tasks[i], merged[i]);
         }
-
-        foreach (var stale in _cardCache.Keys.Where(id => !ids.Contains(id)).ToList())
-        {
-            _cardCache.Remove(stale);
-        }
-
-        // 内容变化的卡片是新实例：先删除旧实例再在原位置插入，其余卡片保持不动
-        SyncCollection(Tasks, desired);
 
         OnPropertyChanged(nameof(HasTasks));
         OnPropertyChanged(nameof(IsEmpty));
     }
 
-    private static TransferTaskCardVm BuildCard(TransferTaskView tv)
+    private static TransferTaskCardVm CreateCard(TransferTaskView tv)
     {
+        // 加入集合之前先填好全部文件行，界面一次生成整张卡片
+        var card = new TransferTaskCardVm { Id = tv.Id, Direction = tv.Task.Direction };
+        UpdateCard(card, tv);
+        return card;
+    }
+
+    private static void UpdateCard(TransferTaskCardVm card, TransferTaskView tv)
+    {
+        // 快照与上次应用的相同（例如已结束的任务、未变化的历史任务）时直接跳过
+        if (Equals(card.LastView, tv))
+        {
+            return;
+        }
+
+        card.LastView = tv;
         var t = tv.Task;
-        var rows = new List<TransferFileRowVm>(t.Files.Count);
+        CollectionSync.Sync(card.Files, t.Files, f => f.Index, row => row.Index, f => new TransferFileRowVm { Index = f.Index });
         for (var i = 0; i < t.Files.Count; i++)
         {
             var f = t.Files[i];
             var fp = i < tv.Files.Count ? tv.Files[i] : new Progress(f.State == FileState.Completed ? 100 : 0, f.Persisted, f.Size, 0, null);
-            var canOpen = t.Direction == Direction.Receive && f.State == FileState.Completed && f.StoredRef is not null;
-            rows.Add(new TransferFileRowVm
-            {
-                Index = f.Index,
-                Name = f.FinalName ?? f.OriginalName,
-                SizeText = SizeFormatter.Format(f.Size),
-                StatusText = UiTextMapper.FileDisplayStatus(f.State, t.State, t.Direction, t.Interrupt),
-                Percent = fp.Percent,
-                CanOpen = canOpen,
-                StoredRef = f.StoredRef,
-                Mime = f.Mime,
-                FullPath = f.FullPath,
-            });
+            var row = card.Files[i];
+            row.Name = f.FinalName ?? f.OriginalName;
+            row.SizeText = SizeFormatter.Format(f.Size);
+            row.StatusText = UiTextMapper.FileDisplayStatus(f.State, t.State, t.Direction, t.Interrupt);
+            row.Percent = fp.Percent;
+            row.CanOpen = t.Direction == Direction.Receive && f.State == FileState.Completed && f.StoredRef is not null;
+            row.StoredRef = f.StoredRef;
+            row.Mime = f.Mime;
+            row.FullPath = f.FullPath;
         }
 
         var dirLabel = t.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive;
         var totalSize = t.Files.Sum(f => f.Size);
-        var speedEta = t.State == TaskState.Running
+        card.State = t.State;
+        card.HeaderText = $"{dirLabel} · {UiText.LabelFileCount(t.Files.Count)}";
+        card.StatusText = UiTextMapper.TaskStateLabel(t.State, t.Direction, t.Interrupt, tv.CheckingPrefix);
+        card.ProgressSummary = $"{SizeFormatter.Format(tv.Progress.Transferred)} / {SizeFormatter.Format(tv.Progress.Total)} ({tv.Progress.Percent}%)";
+        card.SpeedEtaText = t.State == TaskState.Running
             ? $"{UiText.LabelSpeed(UiTextMapper.FormatSpeed(tv.Progress.BytesPerSec))} · {UiText.LabelEta(UiTextMapper.FormatEta(tv.Progress.EtaSec))}"
             : UiText.LabelTotalSize(SizeFormatter.Format(totalSize));
-
-        return new TransferTaskCardVm
-        {
-            Id = t.TransferId,
-            Direction = t.Direction,
-            State = t.State,
-            HeaderText = $"{dirLabel} · {UiText.LabelFileCount(t.Files.Count)}",
-            StatusText = UiTextMapper.TaskStateLabel(t.State, t.Direction, t.Interrupt, tv.CheckingPrefix),
-            ProgressSummary = $"{SizeFormatter.Format(tv.Progress.Transferred)} / {SizeFormatter.Format(tv.Progress.Total)} ({tv.Progress.Percent}%)",
-            SpeedEtaText = speedEta,
-            Percent = tv.Progress.Percent,
-            CanCancel = t.State is TaskState.Offering or TaskState.Running or TaskState.Resuming or TaskState.Interrupted,
-            CanResume = t.State == TaskState.Interrupted,
-            Files = rows,
-        };
+        card.Percent = tv.Progress.Percent;
+        card.CanCancel = t.State is TaskState.Offering or TaskState.Running or TaskState.Resuming or TaskState.Interrupted;
+        card.CanResume = t.State == TaskState.Interrupted;
     }
 
     [RelayCommand]
@@ -605,16 +545,13 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         }
     }
 
-    public void AddFilePaths(IEnumerable<string> paths)
-    {
-        var current = _app.GetPendingFiles(PeerId);
-        var incoming = new List<PickedItem>();
-        foreach (var path in paths)
-        {
-            var isDir = Directory.Exists(path);
-            incoming.Add(new PickedItem(new SourceRef(path), isDir));
-        }
+    public void AddFilePaths(IEnumerable<string> paths) => _ = AddFilePathsAsync([.. paths]);
 
+    private async Task AddFilePathsAsync(List<string> paths)
+    {
+        // 目录判断需要访问文件系统（网络共享上可能很慢），放到后台线程
+        var incoming = await Task.Run(() => paths.Select(p => new PickedItem(new SourceRef(p), Directory.Exists(p))).ToList());
+        var current = _app.GetPendingFiles(PeerId);
         var outcome = PendingListRules.Add(current, incoming);
         if (outcome.FoldersSkipped)
         {
@@ -665,7 +602,8 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             return;
         }
 
-        var result = await svc.Files.SendAsync(PeerId, refs);
+        // SendAsync 在第一次 await 之前会同步读取每个文件的元数据，整体放到后台线程；结果仍在界面线程处理
+        var result = await Task.Run(() => svc.Files.SendAsync(PeerId, refs));
         switch (result)
         {
             case SendOfferResult.Sent:
@@ -732,18 +670,56 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         _handleLocateResult(r, sf, null);
     }
 
+    /// <summary>刷新待发送托盘：只为新加入的文件读取元数据（后台线程），已有条目沿用原实例。</summary>
     private void ReloadPendingFiles()
     {
-        PendingFiles.Clear();
-        foreach (var sr in _app.GetPendingFiles(PeerId))
+        var refs = _app.GetPendingFiles(PeerId);
+        var version = ++_pendingVersion;
+        var missing = refs.Where(r => !_pendingMeta.ContainsKey(r)).Distinct().ToList();
+        if (missing.Count == 0)
         {
-            var meta = _app.SourceFiles.Describe(sr);
-            PendingFiles.Add(new PendingFileVm
+            ApplyPendingFiles(refs);
+            return;
+        }
+
+        _ = DescribePendingAsync(version, missing);
+    }
+
+    private async Task DescribePendingAsync(int version, List<SourceRef> missing)
+    {
+        // FileInfo 与注册表 MIME 查询在后台线程进行，大量文件或网络共享路径不再卡住界面
+        var sources = _app.SourceFiles;
+        var described = await Task.Run(() => missing.Select(r => (Ref: r, Meta: sources.Describe(r))).ToList());
+        foreach (var (r, meta) in described)
+        {
+            _pendingMeta[r] = meta;
+        }
+
+        // 读取期间列表又有变化时，由较新的一次刷新负责显示
+        if (version == _pendingVersion)
+        {
+            ApplyPendingFiles(_app.GetPendingFiles(PeerId));
+        }
+    }
+
+    private void ApplyPendingFiles(List<SourceRef> refs)
+    {
+        CollectionSync.Sync(PendingFiles, refs, r => r, vm => vm.Ref, sr =>
+        {
+            var meta = _pendingMeta.GetValueOrDefault(sr);
+            return new PendingFileVm
             {
                 Ref = sr,
                 Name = meta?.Name ?? Path.GetFileName(sr.Value),
                 SizeText = meta is not null ? SizeFormatter.Format(meta.Size) : UiText.LabelEtaUnknown,
-            });
+            };
+        });
+
+        // 已移出列表的文件不再缓存，重新加入时重新读取元数据
+        var keep = new HashSet<SourceRef>(refs);
+        foreach (var stale in _pendingMeta.Keys.Where(k => !keep.Contains(k)).ToList())
+        {
+            _pendingMeta.Remove(stale);
         }
 
         OnPropertyChanged(nameof(HasPendingFiles));

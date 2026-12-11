@@ -267,6 +267,147 @@ public sealed class PlatformWindowsTests : IDisposable
     }
 
     [Fact]
+    public void DpapiIdentityStore_locked_identity_file_is_not_treated_as_corruption()
+    {
+        var settings = new JsonSettingsStore(Path.Combine(_tempDir, "settings.json"));
+        var idPath = Path.Combine(_tempDir, "identity.bin");
+        var created = Assert.IsType<IdentityLoad.Created>(new DpapiIdentityStore(idPath, settings, new SeededRng(1)).LoadOrCreate());
+        var original = File.ReadAllBytes(idPath);
+
+        // 杀毒或备份软件独占打开 identity.bin：不能生成新身份覆盖原密钥
+        using (new FileStream(idPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var failed = Assert.IsType<IdentityLoad.SaveFailed>(new DpapiIdentityStore(idPath, settings, new SeededRng(2)).LoadOrCreate());
+            Assert.False(failed.Corrupted);
+        }
+
+        Assert.Equal(original, File.ReadAllBytes(idPath));
+        var loaded = Assert.IsType<IdentityLoad.Loaded>(new DpapiIdentityStore(idPath, settings, new SeededRng(3)).LoadOrCreate());
+        Assert.Equal(created.Identity.DeviceId, loaded.Identity.DeviceId);
+    }
+
+    [Fact]
+    public void JsonSettingsStore_locked_file_keeps_defaults_in_memory_and_never_overwrites_it()
+    {
+        var path = Path.Combine(_tempDir, "settings.json");
+        File.WriteAllText(path, """{"display_name": "我的工作站", "auto_copy": true, "theme_mode": "dark"}""");
+        var original = File.ReadAllBytes(path);
+        JsonSettingsStore store;
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store = new JsonSettingsStore(path);
+        }
+
+        Assert.False(store.Current().AutoCopy);
+        Assert.IsType<StoreResult.Failed>(store.SetTheme(ThemeMode.Light));
+        Assert.IsType<StoreResult.Failed>(store.SetDisplayName("默认名称"));
+        Assert.Equal(original, File.ReadAllBytes(path));
+        var reloaded = new JsonSettingsStore(path);
+        Assert.True(reloaded.Current().AutoCopy);
+        Assert.Equal("我的工作站", reloaded.GetDisplayName());
+    }
+
+    [Fact]
+    public void TaskStore_incremental_save_writes_changed_rows_and_keeps_seq_order_across_reopen()
+    {
+        var dbPath = Path.Combine(_tempDir, "tasks.db");
+        var clock = new FakeClock();
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x22, 16).ToArray()));
+        var tid = new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0xB1, 16).ToArray()));
+        var tid2 = new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0xB2, 16).ToArray()));
+        TransferFile F(TransferId t, int i, FileState s = FileState.Waiting, long persisted = 0) =>
+            new(t, i, 0, $"f{i}.bin", 100, "application/octet-stream", null, s, persisted);
+        TransferTask T(TransferId t, TaskState s, params TransferFile[] files) =>
+            new(t, peer, "Pixel 9", Direction.Receive, s, null, DirRef.Default.Instance, new RecordTime(1000, 480), 1001, new ValueList<TransferFile>(files));
+
+        using (var db = new SqliteDatabase(dbPath, clock))
+        {
+            var tasks = new SqliteTaskStore(db);
+            var history = new SqliteHistoryStore(db);
+            var task = T(tid, TaskState.Running, F(tid, 0), F(tid, 1), F(tid, 2));
+            Assert.IsType<StoreResult.Ok>(tasks.Save(task));
+            task = task with { Files = new ValueList<TransferFile>([F(tid, 0, FileState.Completed, 100), F(tid, 1, FileState.Transferring, 50), F(tid, 2)]) };
+            Assert.IsType<StoreResult.Ok>(tasks.Save(task));
+
+            // 别处删除了一个文件行：之后的保存要重新写入它，而不是按缓存认为它没有变化
+            Assert.IsType<StoreResult.Ok>(history.DeleteFileRecord(tid, 2));
+            Assert.IsType<StoreResult.Ok>(tasks.Save(task));
+            Assert.IsType<StoreResult.Ok>(tasks.Save(T(tid2, TaskState.Running, F(tid2, 0), F(tid2, 1))));
+            Assert.IsType<StoreResult.Ok>(tasks.Save(task with { State = TaskState.Completed }));
+        }
+
+        using (var db2 = new SqliteDatabase(dbPath, clock))
+        {
+            var tasks = new SqliteTaskStore(db2);
+            var got = tasks.Get(tid)!;
+            Assert.Equal(TaskState.Completed, got.State);
+            Assert.Equal([FileState.Completed, FileState.Transferring, FileState.Waiting], got.Files.Select(f => f.State).ToArray());
+            Assert.Equal([100L, 50L, 0L], got.Files.Select(f => f.Persisted).ToArray());
+            var seqs = got.Files.Select(f => f.Seq).Concat(tasks.Get(tid2)!.Files.Select(f => f.Seq)).ToArray();
+            Assert.Equal(seqs.Length, seqs.Distinct().Count());
+            Assert.Equal([1L, 2L], got.Files.Take(2).Select(f => f.Seq).ToArray()); // 已存在的行保留原 seq
+            Assert.True(seqs[2] > 3, $"re-inserted row gets a fresh seq: {seqs[2]}");
+            Assert.Equal(seqs[2] + 1, seqs[3]);
+        }
+    }
+
+    [Fact]
+    public void HistoryStore_list_over_the_limit_returns_the_newest_records_in_ascending_order()
+    {
+        using var db = new SqliteDatabase(Path.Combine(_tempDir, "limit.db"), new FakeClock());
+        var history = new SqliteHistoryStore(db);
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x33, 16).ToArray()));
+        for (var i = 0; i < 5; i++)
+        {
+            var mid = new MessageId(Bytes16.Of(Enumerable.Repeat((byte)(i + 1), 16).ToArray()));
+            Assert.IsType<StoreResult.Ok>(history.AppendText(new TextRecord(0, peer, "P", mid, Direction.Receive, Bytes.Of([(byte)('a' + i)]), 0, new RecordTime(1000 + i, 0), TextStatus.Received)));
+        }
+
+        var items = Assert.IsType<ListResult<HistoryRecord>.Ok>(history.List(3)).Items;
+        Assert.Equal([1002L, 1003L, 1004L], items.Select(r => r.RecordedAt.UtcMs).ToArray());
+    }
+
+    [Fact]
+    public void ShellFileLocator_does_not_execute_disguised_received_executables()
+    {
+        // 普通命名的可执行文件（可信局域网内互传安装包）照常打开；只有用双向控制字符伪装扩展名时才拦截
+        Assert.False(ShellFileLocator.IsDisguisedExecutable("setup.exe", ".exe"));
+        Assert.False(ShellFileLocator.IsDisguisedExecutable("安装包.msi", ".msi"));
+        Assert.False(ShellFileLocator.IsDisguisedExecutable("报告\u202E.pdf", ".pdf"));
+        Assert.True(ShellFileLocator.IsDisguisedExecutable("invoice\u202Efdp.exe", ".exe"));
+        Assert.True(ShellFileLocator.IsDisguisedExecutable("a\u2067b.lnk", ".lnk"));
+
+        foreach (var ext in new[] { ".exe", ".EXE", ".lnk", ".url", ".ps1", ".js", ".msi", ".scr", ".hta", ".bat", ".cmd", ".com", ".reg", ".appref-ms" })
+        {
+            Assert.True(ShellFileLocator.IsHighRiskExtension(ext), ext);
+        }
+
+        foreach (var ext in new[] { ".pdf", ".txt", ".jpg", ".docx", ".zip" })
+        {
+            Assert.False(ShellFileLocator.IsHighRiskExtension(ext), ext);
+        }
+
+        // 文件名 invoice + U+202E + fdp.exe 显示为 “invoiceexe.pdf”：不打开，按“没有可打开的应用”处理（界面随后提供“在文件夹中显示”）
+        var path = Path.Combine(_tempDir, "invoice\u202Efdp.exe");
+        File.WriteAllText(path, "not a program");
+        var locator = new ShellFileLocator(new FileSystemReceiveStorage(() => [new DirRef.Path(_tempDir)]));
+        Assert.Equal(LocateResult.NoHandler, locator.OpenFile(new StoredFileRef(path), "application/pdf"));
+    }
+
+    [Fact]
+    public void Accept_errors_only_stop_the_accept_loop_when_the_listener_is_closed()
+    {
+        static System.Net.Sockets.SocketException E(System.Net.Sockets.SocketError e) => new((int)e);
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.Retry, Network.WindowsTransport.ClassifyAcceptError(E(System.Net.Sockets.SocketError.ConnectionReset), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.RetryAfterDelay, Network.WindowsTransport.ClassifyAcceptError(E(System.Net.Sockets.SocketError.NoBufferSpaceAvailable), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.RetryAfterDelay, Network.WindowsTransport.ClassifyAcceptError(E(System.Net.Sockets.SocketError.TooManyOpenSockets), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.RetryAfterDelay, Network.WindowsTransport.ClassifyAcceptError(new InvalidOperationException(), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.Stop, Network.WindowsTransport.ClassifyAcceptError(E(System.Net.Sockets.SocketError.OperationAborted), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.Stop, Network.WindowsTransport.ClassifyAcceptError(new ObjectDisposedException("socket"), listenerClosed: false));
+        Assert.Equal(Network.WindowsTransport.AcceptErrorAction.Stop, Network.WindowsTransport.ClassifyAcceptError(E(System.Net.Sockets.SocketError.ConnectionReset), listenerClosed: true));
+    }
+
+    [Fact]
     public void JsonSettingsStore_persists_theme_and_ignores_unknown_keys()
     {
         var path = Path.Combine(_tempDir, "settings.json");
@@ -278,6 +419,24 @@ public sealed class PlatformWindowsTests : IDisposable
         Assert.IsType<StoreResult.Ok>(store.SetTheme(ThemeMode.Light));
         var reloaded = new JsonSettingsStore(path);
         Assert.Equal(ThemeMode.Light, reloaded.Theme.Value);
+    }
+
+    [Fact]
+    public void JsonSettingsStore_writes_chinese_as_readable_utf8_without_bom()
+    {
+        var path = Path.Combine(_tempDir, "settings.json");
+        var store = new JsonSettingsStore(path);
+        var name = "张三的电脑 😀";
+        Assert.IsType<StoreResult.Ok>(store.SetDisplayName(name));
+
+        var bytes = File.ReadAllBytes(path);
+        Assert.False(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+        var text = new System.Text.UTF8Encoding(false, true).GetString(bytes);
+
+        // 中文按 UTF-8 原样写出（不再是 \u5F20 这类转义）；emoji 等辅助平面字符仍由 System.Text.Json 转义，读回后完全一致
+        Assert.Contains("张三的电脑", text);
+        Assert.DoesNotContain("\\u5F20", text);
+        Assert.Equal(name, new JsonSettingsStore(path).GetDisplayName());
     }
 
     [Fact]

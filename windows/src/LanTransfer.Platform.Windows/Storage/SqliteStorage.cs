@@ -85,6 +85,12 @@ public sealed class SqliteDatabase : IDisposable
 
     internal IClock Clock => _clock;
 
+    /// <summary>
+    /// 每个未结束任务最近一次成功写入的文件行（file_index → seq 与内容），只在写锁内访问。
+    /// SqliteTaskStore.Save 据此只写变化了的文件行；其他修改 transfer_file 的操作必须使对应条目失效。
+    /// </summary>
+    internal Dictionary<TransferId, Dictionary<int, SavedFileRow>> SavedFiles { get; } = new();
+
     private void Initialize(string dbPath)
     {
         try
@@ -224,6 +230,9 @@ public sealed class SqliteDatabase : IDisposable
         }
     }
 }
+
+/// <summary>已写入数据库的一个文件行。</summary>
+internal readonly record struct SavedFileRow(long Seq, TransferFile File);
 
 public sealed class SqliteTrustStore(SqliteDatabase db) : ITrustStore
 {
@@ -485,6 +494,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                     tcmd.ExecuteNonQuery();
                 }
 
+                db.SavedFiles.Remove(r.File.TransferId);
                 SqliteTaskStore.UpsertFileRow(conn, tx, r.File);
                 tx.Commit();
                 return new StoreResult.Ok();
@@ -575,6 +585,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
         db.WithWrite<StoreResult>(
             conn =>
             {
+                db.SavedFiles.Remove(id);
                 using var tx = conn.BeginTransaction();
                 var tid = id.Value.ToArray();
                 using (var del = conn.CreateCommand())
@@ -613,6 +624,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
         db.WithWrite<StoreResult>(
             conn =>
             {
+                db.SavedFiles.Clear();
                 using var tx = conn.BeginTransaction();
                 using (var cmd = conn.CreateCommand())
                 {
@@ -634,6 +646,8 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
         db.WithWrite<StoreResult>(
             conn =>
             {
+                // 文件行被删除：SqliteTaskStore.Save 的已写入缓存失效（缓存不按对端索引，全部清空，之后的保存重写全部文件行）
+                db.SavedFiles.Clear();
                 using var tx = conn.BeginTransaction();
                 using (var cmd = conn.CreateCommand())
                 {
@@ -668,48 +682,97 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
 
 public sealed class SqliteTaskStore(SqliteDatabase db) : ITaskStore
 {
+    /// <summary>
+    /// 写入任务行，并只写入自上次成功保存以来变化了的文件行（M2：多文件任务的每次文件状态变化都立即保存，
+    /// 每次都重写全部文件行时，1000 个文件的任务一共要写入数百万行）。写入失败时丢弃该任务的缓存，下次全部重写。
+    /// </summary>
     public StoreResult Save(TransferTask t) =>
         db.WithWrite<StoreResult>(
             conn =>
             {
-                using var tx = conn.BeginTransaction();
-                using (var cmd = conn.CreateCommand())
+                try
                 {
-                    cmd.Transaction = tx;
-                    cmd.CommandText = """
-                        INSERT INTO transfer_task (transfer_id, peer_id, peer_name, direction, state, interrupt_reason, interrupt_detail, receive_dir, recorded_at, recorded_tz, updated_at)
-                        VALUES ($tid, $peer, $pname, $dir, $state, $ir, $id, $rdir, $rec, $tz, $upd)
-                        ON CONFLICT(transfer_id) DO UPDATE SET
-                          peer_name = excluded.peer_name,
-                          state = excluded.state,
-                          interrupt_reason = excluded.interrupt_reason,
-                          interrupt_detail = excluded.interrupt_detail,
-                          receive_dir = excluded.receive_dir,
-                          updated_at = excluded.updated_at;
-                        """;
-                    cmd.Parameters.AddWithValue("$tid", t.TransferId.Value.ToArray());
-                    cmd.Parameters.AddWithValue("$peer", t.Peer.Value.ToArray());
-                    cmd.Parameters.AddWithValue("$pname", t.PeerName);
-                    cmd.Parameters.AddWithValue("$dir", (int)t.Direction);
-                    cmd.Parameters.AddWithValue("$state", (int)t.State);
-                    cmd.Parameters.AddWithValue("$ir", t.Interrupt is { } i ? (object)(int)i.Reason : DBNull.Value);
-                    cmd.Parameters.AddWithValue("$id", t.Interrupt?.Detail is { } d ? (object)d : DBNull.Value);
-                    cmd.Parameters.AddWithValue("$rdir", t.ReceiveDir is { } rd ? (object)rd.Serialize() : DBNull.Value);
-                    cmd.Parameters.AddWithValue("$rec", t.RecordedAt.UtcMs);
-                    cmd.Parameters.AddWithValue("$tz", t.RecordedAt.OffsetMin);
-                    cmd.Parameters.AddWithValue("$upd", t.UpdatedAtUtcMs);
-                    cmd.ExecuteNonQuery();
+                    return SaveLocked(conn, t);
                 }
-
-                foreach (var f in t.Files)
+                catch
                 {
-                    UpsertFileRow(conn, tx, f);
+                    db.SavedFiles.Remove(t.TransferId);
+                    throw;
                 }
-
-                tx.Commit();
-                return new StoreResult.Ok();
             },
             err => new StoreResult.Failed(err));
+
+    private StoreResult SaveLocked(SqliteConnection conn, TransferTask t)
+    {
+        db.SavedFiles.TryGetValue(t.TransferId, out var saved);
+        using var tx = conn.BeginTransaction();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO transfer_task (transfer_id, peer_id, peer_name, direction, state, interrupt_reason, interrupt_detail, receive_dir, recorded_at, recorded_tz, updated_at)
+                VALUES ($tid, $peer, $pname, $dir, $state, $ir, $id, $rdir, $rec, $tz, $upd)
+                ON CONFLICT(transfer_id) DO UPDATE SET
+                  peer_name = excluded.peer_name,
+                  state = excluded.state,
+                  interrupt_reason = excluded.interrupt_reason,
+                  interrupt_detail = excluded.interrupt_detail,
+                  receive_dir = excluded.receive_dir,
+                  updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$tid", t.TransferId.Value.ToArray());
+            cmd.Parameters.AddWithValue("$peer", t.Peer.Value.ToArray());
+            cmd.Parameters.AddWithValue("$pname", t.PeerName);
+            cmd.Parameters.AddWithValue("$dir", (int)t.Direction);
+            cmd.Parameters.AddWithValue("$state", (int)t.State);
+            cmd.Parameters.AddWithValue("$ir", t.Interrupt is { } i ? (object)(int)i.Reason : DBNull.Value);
+            cmd.Parameters.AddWithValue("$id", t.Interrupt?.Detail is { } d ? (object)d : DBNull.Value);
+            cmd.Parameters.AddWithValue("$rdir", t.ReceiveDir is { } rd ? (object)rd.Serialize() : DBNull.Value);
+            cmd.Parameters.AddWithValue("$rec", t.RecordedAt.UtcMs);
+            cmd.Parameters.AddWithValue("$tz", t.RecordedAt.OffsetMin);
+            cmd.Parameters.AddWithValue("$upd", t.UpdatedAtUtcMs);
+            cmd.ExecuteNonQuery();
+        }
+
+        var written = new List<SavedFileRow>();
+        using (var rows = new FileRowWriter(conn, tx))
+        {
+            foreach (var f in t.Files)
+            {
+                SavedFileRow? prev = saved is not null && saved.TryGetValue(f.Index, out var p) ? p : null;
+                if (prev is { } same && same.File == f)
+                {
+                    continue;
+                }
+
+                written.Add(new SavedFileRow(rows.Upsert(f, prev?.Seq), f));
+            }
+
+            rows.Finish();
+        }
+
+        tx.Commit();
+        if (t.State.IsTerminal())
+        {
+            // 已结束的任务不再频繁保存，不必保留缓存
+            db.SavedFiles.Remove(t.TransferId);
+        }
+        else
+        {
+            if (saved is null)
+            {
+                saved = [];
+                db.SavedFiles[t.TransferId] = saved;
+            }
+
+            foreach (var row in written)
+            {
+                saved[row.File.Index] = row;
+            }
+        }
+
+        return new StoreResult.Ok();
+    }
 
     public TransferTask? Get(TransferId id) =>
         db.WithRead<TransferTask?>(
@@ -821,65 +884,143 @@ public sealed class SqliteTaskStore(SqliteDatabase db) : ITaskStore
 
     internal static void UpsertFileRow(SqliteConnection conn, SqliteTransaction tx, TransferFile f)
     {
-        var tid = f.TransferId.Value.ToArray();
-        long? existingSeq = null;
-        using (var sel = conn.CreateCommand())
+        using var rows = new FileRowWriter(conn, tx);
+        rows.Upsert(f, knownSeq: null);
+        rows.Finish();
+    }
+
+    /// <summary>
+    /// 在一个事务内写入多个 transfer_file 行：查询与插入语句各创建一次、逐行重新绑定参数；新行的 seq 只读出一次、
+    /// 依次分配，<see cref="Finish"/> 时写回 next_history_seq（结果与逐行调用 AllocateSeq 相同）。
+    /// </summary>
+    private sealed class FileRowWriter : IDisposable
+    {
+        private static readonly string[] UpsertParams =
+            ["$tid", "$idx", "$seq", "$name", "$size", "$mime", "$mtime", "$state", "$persisted", "$sha", "$src", "$tmp", "$started", "$lwa", "$fname", "$fpath", "$sref"];
+
+        private readonly SqliteConnection _conn;
+        private readonly SqliteTransaction _tx;
+        private readonly SqliteCommand _select;
+        private readonly SqliteCommand _upsert;
+        private readonly SqliteParameter _selTid;
+        private readonly SqliteParameter _selIdx;
+        private readonly Dictionary<string, SqliteParameter> _p = [];
+        private long? _nextSeq;
+        private bool _allocated;
+
+        public FileRowWriter(SqliteConnection conn, SqliteTransaction tx)
         {
-            sel.Transaction = tx;
-            sel.CommandText = "SELECT seq FROM transfer_file WHERE transfer_id = $tid AND file_index = $idx;";
-            sel.Parameters.AddWithValue("$tid", tid);
-            sel.Parameters.AddWithValue("$idx", f.Index);
-            var v = sel.ExecuteScalar();
-            if (v is not null and not DBNull)
+            _conn = conn;
+            _tx = tx;
+            _select = conn.CreateCommand();
+            _select.Transaction = tx;
+            _select.CommandText = "SELECT seq FROM transfer_file WHERE transfer_id = $tid AND file_index = $idx;";
+            _selTid = _select.Parameters.AddWithValue("$tid", DBNull.Value);
+            _selIdx = _select.Parameters.AddWithValue("$idx", DBNull.Value);
+
+            _upsert = conn.CreateCommand();
+            _upsert.Transaction = tx;
+            _upsert.CommandText = """
+                INSERT INTO transfer_file (
+                  transfer_id, file_index, seq, original_name, size, mime, mtime,
+                  state, persisted, sha256, source_ref, temp_ref, started_at, last_write_at,
+                  final_name, full_path, stored_ref)
+                VALUES (
+                  $tid, $idx, $seq, $name, $size, $mime, $mtime,
+                  $state, $persisted, $sha, $src, $tmp, $started, $lwa,
+                  $fname, $fpath, $sref)
+                ON CONFLICT(transfer_id, file_index) DO UPDATE SET
+                  size = excluded.size,
+                  mtime = excluded.mtime,
+                  state = excluded.state,
+                  persisted = excluded.persisted,
+                  sha256 = excluded.sha256,
+                  source_ref = excluded.source_ref,
+                  temp_ref = excluded.temp_ref,
+                  started_at = excluded.started_at,
+                  last_write_at = excluded.last_write_at,
+                  final_name = excluded.final_name,
+                  full_path = excluded.full_path,
+                  stored_ref = excluded.stored_ref;
+                """;
+            foreach (var name in UpsertParams)
             {
-                existingSeq = Convert.ToInt64(v, CultureInfo.InvariantCulture);
+                _p[name] = _upsert.Parameters.AddWithValue(name, DBNull.Value);
             }
         }
 
-        var seq = existingSeq ?? SqliteDatabase.AllocateSeq(conn, tx);
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO transfer_file (
-              transfer_id, file_index, seq, original_name, size, mime, mtime,
-              state, persisted, sha256, source_ref, temp_ref, started_at, last_write_at,
-              final_name, full_path, stored_ref)
-            VALUES (
-              $tid, $idx, $seq, $name, $size, $mime, $mtime,
-              $state, $persisted, $sha, $src, $tmp, $started, $lwa,
-              $fname, $fpath, $sref)
-            ON CONFLICT(transfer_id, file_index) DO UPDATE SET
-              size = excluded.size,
-              mtime = excluded.mtime,
-              state = excluded.state,
-              persisted = excluded.persisted,
-              sha256 = excluded.sha256,
-              source_ref = excluded.source_ref,
-              temp_ref = excluded.temp_ref,
-              started_at = excluded.started_at,
-              last_write_at = excluded.last_write_at,
-              final_name = excluded.final_name,
-              full_path = excluded.full_path,
-              stored_ref = excluded.stored_ref;
-            """;
-        cmd.Parameters.AddWithValue("$tid", tid);
-        cmd.Parameters.AddWithValue("$idx", f.Index);
-        cmd.Parameters.AddWithValue("$seq", seq);
-        cmd.Parameters.AddWithValue("$name", f.OriginalName);
-        cmd.Parameters.AddWithValue("$size", f.Size);
-        cmd.Parameters.AddWithValue("$mime", f.Mime);
-        cmd.Parameters.AddWithValue("$mtime", f.Mtime is { } m ? (object)m : DBNull.Value);
-        cmd.Parameters.AddWithValue("$state", (int)f.State);
-        cmd.Parameters.AddWithValue("$persisted", f.Persisted);
-        cmd.Parameters.AddWithValue("$sha", f.Sha256 is { } s ? (object)s.ToArray() : DBNull.Value);
-        cmd.Parameters.AddWithValue("$src", f.SourceRef is { } sr ? (object)sr.Value : DBNull.Value);
-        cmd.Parameters.AddWithValue("$tmp", f.TempRef is { } tr ? (object)tr.Value : DBNull.Value);
-        cmd.Parameters.AddWithValue("$started", f.StartedAt is { } dt ? (object)dt.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) : DBNull.Value);
-        cmd.Parameters.AddWithValue("$lwa", f.LastWriteAtUtcMs is { } lwa ? (object)lwa : DBNull.Value);
-        cmd.Parameters.AddWithValue("$fname", f.FinalName is { } fn ? (object)fn : DBNull.Value);
-        cmd.Parameters.AddWithValue("$fpath", f.FullPath is { } fp ? (object)fp : DBNull.Value);
-        cmd.Parameters.AddWithValue("$sref", f.StoredRef is { } st ? (object)st.Value : DBNull.Value);
-        cmd.ExecuteNonQuery();
+        /// <summary>插入或更新一行并返回它的 seq。<paramref name="knownSeq"/> 是已知已存在的行的 seq（省去查询）；已存在的行保留原来的 seq。</summary>
+        public long Upsert(TransferFile f, long? knownSeq)
+        {
+            var tid = f.TransferId.Value.ToArray();
+            var seq = knownSeq ?? ExistingSeq(tid, f.Index) ?? NextSeq();
+            _p["$tid"].Value = tid;
+            _p["$idx"].Value = f.Index;
+            _p["$seq"].Value = seq;
+            _p["$name"].Value = f.OriginalName;
+            _p["$size"].Value = f.Size;
+            _p["$mime"].Value = f.Mime;
+            _p["$mtime"].Value = f.Mtime is { } m ? m : DBNull.Value;
+            _p["$state"].Value = (int)f.State;
+            _p["$persisted"].Value = f.Persisted;
+            _p["$sha"].Value = f.Sha256 is { } s ? s.ToArray() : DBNull.Value;
+            _p["$src"].Value = f.SourceRef is { } sr ? sr.Value : DBNull.Value;
+            _p["$tmp"].Value = f.TempRef is { } tr ? tr.Value : DBNull.Value;
+            _p["$started"].Value = f.StartedAt is { } dt ? dt.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) : DBNull.Value;
+            _p["$lwa"].Value = f.LastWriteAtUtcMs is { } lwa ? lwa : DBNull.Value;
+            _p["$fname"].Value = f.FinalName is { } fn ? fn : DBNull.Value;
+            _p["$fpath"].Value = f.FullPath is { } fp ? fp : DBNull.Value;
+            _p["$sref"].Value = f.StoredRef is { } st ? st.Value : DBNull.Value;
+            _upsert.ExecuteNonQuery();
+            return seq;
+        }
+
+        /// <summary>写回下一个可用的 seq（没有新行时不写）。</summary>
+        public void Finish()
+        {
+            if (!_allocated)
+            {
+                return;
+            }
+
+            using var upd = _conn.CreateCommand();
+            upd.Transaction = _tx;
+            upd.CommandText = "INSERT INTO schema_meta (key, value) VALUES ('next_history_seq', $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value;";
+            upd.Parameters.AddWithValue("$v", _nextSeq!.Value);
+            upd.ExecuteNonQuery();
+            _allocated = false;
+        }
+
+        public void Dispose()
+        {
+            _select.Dispose();
+            _upsert.Dispose();
+        }
+
+        private long? ExistingSeq(byte[] tid, int index)
+        {
+            _selTid.Value = tid;
+            _selIdx.Value = index;
+            var v = _select.ExecuteScalar();
+            return v is not null and not DBNull ? Convert.ToInt64(v, CultureInfo.InvariantCulture) : null;
+        }
+
+        private long NextSeq()
+        {
+            if (_nextSeq is null)
+            {
+                using var sel = _conn.CreateCommand();
+                sel.Transaction = _tx;
+                sel.CommandText = "SELECT value FROM schema_meta WHERE key = 'next_history_seq';";
+                var scalar = sel.ExecuteScalar();
+                _nextSeq = scalar is null ? 1 : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            }
+
+            var seq = _nextSeq.Value;
+            _nextSeq = seq + 1;
+            _allocated = true;
+            return seq;
+        }
     }
 
     private static ValueList<TransferFile> ReadFiles(SqliteConnection conn, TransferId id)

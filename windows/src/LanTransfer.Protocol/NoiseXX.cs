@@ -127,7 +127,7 @@ public sealed class NoiseXX
 
     private static byte[] Dh(X25519KeyPair local, byte[] remote) => local.Agree(remote) ?? throw new HandshakeAuthException("invalid DH result");
 
-    /// <summary>写出下一条握手消息（本方必须是当前应发送的一方）。</summary>
+    /// <summary>写出下一条握手消息（本方必须是当前应发送的一方）。DH 结果无效时抛出 <see cref="HandshakeAuthException"/>，之后不可再用。</summary>
     public byte[] WriteMessage(byte[] payload)
     {
         if (_failed)
@@ -135,40 +135,48 @@ public sealed class NoiseXX
             throw new InvalidOperationException("handshake failed");
         }
 
-        var output = new MemoryStream();
-        switch (_step, _role)
+        try
         {
-            case (0, Role.Initiator):
+            var output = new MemoryStream();
+            switch (_step, _role)
             {
-                var e = _e = _ephemeral.Next();
-                output.Write(e.PublicKey.Span);
-                _ss.MixHash(e.PublicKey.ToArray());
-                break;
+                case (0, Role.Initiator):
+                {
+                    var e = _e = _ephemeral.Next();
+                    output.Write(e.PublicKey.Span);
+                    _ss.MixHash(e.PublicKey.ToArray());
+                    break;
+                }
+
+                case (1, Role.Responder):
+                {
+                    var e = _e = _ephemeral.Next();
+                    output.Write(e.PublicKey.Span);
+                    _ss.MixHash(e.PublicKey.ToArray());
+                    _ss.MixKey(Dh(e, _re!)); // ee
+                    output.Write(_ss.EncryptAndHash(AdvertisedStatic())); // s
+                    _ss.MixKey(Dh(_localStatic, _re!)); // es
+                    break;
+                }
+
+                case (2, Role.Initiator):
+                    output.Write(_ss.EncryptAndHash(AdvertisedStatic())); // s
+                    _ss.MixKey(Dh(_localStatic, _re!)); // se
+                    break;
+
+                default:
+                    throw new InvalidOperationException($"not this side's turn to write (step {_step}, {_role})");
             }
 
-            case (1, Role.Responder):
-            {
-                var e = _e = _ephemeral.Next();
-                output.Write(e.PublicKey.Span);
-                _ss.MixHash(e.PublicKey.ToArray());
-                _ss.MixKey(Dh(e, _re!)); // ee
-                output.Write(_ss.EncryptAndHash(AdvertisedStatic())); // s
-                _ss.MixKey(Dh(_localStatic, _re!)); // es
-                break;
-            }
-
-            case (2, Role.Initiator):
-                output.Write(_ss.EncryptAndHash(AdvertisedStatic())); // s
-                _ss.MixKey(Dh(_localStatic, _re!)); // se
-                break;
-
-            default:
-                throw new InvalidOperationException($"not this side's turn to write (step {_step}, {_role})");
+            output.Write(_ss.EncryptAndHash(payload));
+            _step++;
+            return output.ToArray();
         }
-
-        output.Write(_ss.EncryptAndHash(payload));
-        _step++;
-        return output.ToArray();
+        catch (HandshakeAuthException)
+        {
+            _failed = true;
+            throw;
+        }
     }
 
     /// <summary>读取对方的握手消息并返回载荷；任何失败都抛出 <see cref="HandshakeAuthException"/>，之后不可再用。</summary>

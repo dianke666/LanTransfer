@@ -1,5 +1,7 @@
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using LanTransfer.Domain;
+using LanTransfer.Engine;
 using LanTransfer.Engine.Ports;
 using LanTransfer.Protocol;
 
@@ -45,6 +47,13 @@ public sealed partial class DeviceListItemVm : ObservableObject
         : IsTrusted
             ? UiText.LabelTrustedBadge
             : UiText.LabelUntrustedBadge;
+
+    // 设备项随推送就地更新，派生属性需随之通知
+    partial void OnDeviceTypeChanged(DeviceType value) => OnPropertyChanged(nameof(DeviceTypeLabel));
+
+    partial void OnIsTrustedChanged(bool value) => OnPropertyChanged(nameof(StatusBadgeText));
+
+    partial void OnIsConnectedChanged(bool value) => OnPropertyChanged(nameof(StatusBadgeText));
 }
 
 public sealed partial class TextBubbleVm : ObservableObject
@@ -95,50 +104,71 @@ public sealed partial class TextBubbleVm : ObservableObject
     }
 }
 
-public sealed class TransferFileRowVm
+/// <summary>传输卡片中的一行文件；随引擎推送就地更新，避免每次推送重建界面元素。</summary>
+public sealed partial class TransferFileRowVm : ObservableObject
 {
     public required int Index { get; init; }
 
-    public required string Name { get; init; }
+    [ObservableProperty]
+    private string _name = string.Empty;
 
-    public required string SizeText { get; init; }
+    [ObservableProperty]
+    private string _sizeText = string.Empty;
 
-    public required string StatusText { get; init; }
+    [ObservableProperty]
+    private string _statusText = string.Empty;
 
-    public required int Percent { get; init; }
+    [ObservableProperty]
+    private int _percent;
 
-    public required bool CanOpen { get; init; }
+    [ObservableProperty]
+    private bool _canOpen;
 
-    public StoredFileRef? StoredRef { get; init; }
+    [ObservableProperty]
+    private StoredFileRef? _storedRef;
 
-    public string Mime { get; init; } = "application/octet-stream";
+    [ObservableProperty]
+    private string _mime = "application/octet-stream";
 
-    public string? FullPath { get; init; }
+    [ObservableProperty]
+    private string? _fullPath;
 }
 
-public sealed class TransferTaskCardVm
+/// <summary>文件传输任务卡片；按 TransferId 复用，随引擎推送就地更新。</summary>
+public sealed partial class TransferTaskCardVm : ObservableObject
 {
     public required TransferId Id { get; init; }
 
     public required Direction Direction { get; init; }
 
-    public required TaskState State { get; init; }
+    [ObservableProperty]
+    private TaskState _state;
 
-    public required string HeaderText { get; init; }
+    [ObservableProperty]
+    private string _headerText = string.Empty;
 
-    public required string StatusText { get; init; }
+    [ObservableProperty]
+    private string _statusText = string.Empty;
 
-    public required string ProgressSummary { get; init; }
+    [ObservableProperty]
+    private string _progressSummary = string.Empty;
 
-    public required string SpeedEtaText { get; init; }
+    [ObservableProperty]
+    private string _speedEtaText = string.Empty;
 
-    public required int Percent { get; init; }
+    [ObservableProperty]
+    private int _percent;
 
-    public required bool CanCancel { get; init; }
+    [ObservableProperty]
+    private bool _canCancel;
 
-    public required bool CanResume { get; init; }
+    [ObservableProperty]
+    private bool _canResume;
 
-    public required IReadOnlyList<TransferFileRowVm> Files { get; init; }
+    public ObservableCollection<TransferFileRowVm> Files { get; } = [];
+
+    /// <summary>最近一次应用到本卡片的引擎快照；与新快照相同时跳过更新。</summary>
+    internal TransferTaskView? LastView { get; set; }
 }
 
 public sealed class PendingFileVm

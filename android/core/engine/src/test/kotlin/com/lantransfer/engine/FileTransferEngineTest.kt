@@ -14,6 +14,11 @@ import com.lantransfer.protocol.FileOffer
 import com.lantransfer.protocol.FileOfferReply
 import com.lantransfer.protocol.OfferDecision
 import com.lantransfer.protocol.ProtocolConstants
+import com.lantransfer.protocol.ResumeAction
+import com.lantransfer.protocol.ResumeFilePlan
+import com.lantransfer.protocol.ResumePlan
+import com.lantransfer.protocol.ResumeRequest
+import com.lantransfer.protocol.ResumeState
 import com.lantransfer.protocol.TransferCancel
 import com.lantransfer.protocol.TransferCancelReason
 import com.lantransfer.protocol.TransferId
@@ -229,6 +234,34 @@ class FileTransferEngineTest : FunSpec({
             }
         }
 
+        test("已接收字节数超过声明的 size：CHECKSUM_FAILED，超出的数据不写盘，继续下一个文件（17.2）") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val writes = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Long>>()
+                w.b.storage.writeFailure = { ref, lengthBefore ->
+                    writes += ref.value to lengthBefore
+                    null
+                }
+                val longer = w.a.file("longer", 100_000)
+                val ok = w.a.file("ok", 10)
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(longer, ok)))
+                w.a.sources.modify(longer, Bytes.of(ByteArray(200_000)), 1)
+                w.b.awaitState(id, TaskState.AWAITING_USER)
+                w.b.engine.accept(id)
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.a.task(id).files.map { it.state } shouldBe listOf(FileState.CHECKSUM_FAILED, FileState.COMPLETED)
+                w.b.task(id).files.map { it.state } shouldBe listOf(FileState.CHECKSUM_FAILED, FileState.COMPLETED)
+                // 第 2 个 64 KiB 块会使已接收字节数超过 100 000：在写盘之前判定，第 1 个文件的临时文件至多写过第 1 块
+                // （第 1 块可能在写盘前就随删除被丢弃）
+                writes.none { it.first.endsWith("-0.part") && it.second > 0 } shouldBe true
+                writes.any { it.first.endsWith("-1.part") } shouldBe true
+                moveTimeBy(100)
+                w.b.storage.tempRefs.shouldBeEmpty()
+            }
+        }
+
         test("连接断开：双方 INTERRUPTED 并保留临时文件；发送方点击继续后从接收方已写入处续传并完成（17.3、17.4）") {
             runTest {
                 val w = XferWorld(this)
@@ -295,6 +328,36 @@ class FileTransferEngineTest : FunSpec({
                 w.b.received()["big"] shouldBe w.a.content(ref)
             }
         }
+
+        test("创建临时文件时端口抛出异常：按写入失败处理，双方 INTERRUPTED(WRITE_FAILED)，异常不逃逸") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                w.b.storage.createTempFailure = { _, _, _ -> java.io.IOException("无法在所选目录创建临时文件") }
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("x", 5000))))
+                w.b.awaitState(id, TaskState.INTERRUPTED)
+                w.a.awaitState(id, TaskState.INTERRUPTED)
+                w.b.task(id).files[0].state shouldBe FileState.WRITE_FAILED
+                w.a.task(id).interrupt shouldBe com.lantransfer.domain.InterruptInfo(InterruptReason.WRITE_FAILED, "无法在所选目录创建临时文件")
+            }
+        }
+
+        test("打开源文件时端口抛出异常：该文件按读取失败处理，继续下一个文件，异常不逃逸") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val bad = w.a.file("bad", 1000)
+                w.a.sources.entry(bad)!!.openThrows = SecurityException("授权已收回")
+                val good = w.a.file("good", 1000)
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(bad, good)))
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.a.task(id).files.map { it.state } shouldBe listOf(FileState.READ_FAILED, FileState.COMPLETED)
+                w.b.received().keys shouldBe setOf("good")
+            }
+        }
     }
 
     context("E3：未知任务与非法 Offer") {
@@ -331,6 +394,48 @@ class FileTransferEngineTest : FunSpec({
                 s.send(FileOffer(max, listOf(FileEntry("x", ProtocolConstants.MAX_FILE_SIZE.toULong(), "a/b"))))
                 runCurrent()
                 w.b.state(max) shouldBe TaskState.AWAITING_USER
+            }
+        }
+
+        test("RESUME_PLAN 中 start 超过 size 或 size 超过 1 TiB：按协议错误关闭连接，任务仍为已中断；范围内的计划照常续传") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val raw = TestDevice("R", 5, iface("wlan0", 192, 168, 1, 9), w.net, w.clock, backgroundScope)
+                raw.trusts(w.b.d)
+                w.b.d.trusts(raw)
+                w.b.d.trust.setAutoAccept(raw.id, true)
+                val tid = TransferId(Bytes16.of(ByteArray(16) { 3 }))
+                val s = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                s.send(FileOffer(tid, listOf(FileEntry("x", 1000u, "a/b"))))
+                s.incoming.receive() shouldBe FileOfferReply(tid, OfferDecision.ACCEPT)
+                s.send(FileChunk(tid, 0u, 0u, Bytes.of(ByteArray(10) { 1 })))
+                runCurrent()
+                w.cut()
+                runCurrent()
+                w.b.state(tid) shouldBe TaskState.INTERRUPTED
+
+                suspend fun resumeWith(plan: ResumeFilePlan): Session {
+                    val r = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                    r.send(ResumeRequest(tid))
+                    while (r.incoming.receive() !is ResumeState) Unit
+                    r.send(ResumePlan(tid, listOf(plan)))
+                    runCurrent()
+                    return r
+                }
+                val outOfRange = listOf(
+                    ResumeFilePlan(0u, ResumeAction.CONTINUE, 1001u),
+                    ResumeFilePlan(0u, ResumeAction.CONTINUE, ULong.MAX_VALUE),
+                    ResumeFilePlan(0u, ResumeAction.RESTART, 0u, ProtocolConstants.MAX_FILE_SIZE.toULong() + 1u),
+                )
+                for (bad in outOfRange) {
+                    val r = resumeWith(bad)
+                    r.closed.await().shouldBeInstanceOf<CloseReason.PeerClosed>()
+                    runCurrent()
+                    w.b.state(tid) shouldBe TaskState.INTERRUPTED
+                }
+                resumeWith(ResumeFilePlan(0u, ResumeAction.CONTINUE, 10u))
+                w.b.state(tid) shouldBe TaskState.RUNNING
             }
         }
     }
