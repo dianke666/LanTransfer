@@ -218,6 +218,7 @@
   <data name="dialog_open_executable_title" xml:space="preserve"><value>打开可执行文件</value></data>
   <data name="dialog_open_executable_desc" xml:space="preserve"><value>“{0}”是可执行文件，打开后会直接运行其中的程序。请只打开来源可信的文件。</value></data>
   <data name="btn_open_anyway" xml:space="preserve"><value>仍要打开</value></data>
+  <data name="toast_settings_save_failed" xml:space="preserve"><value>设置保存失败，请重试。</value></data>
   <data name="notify_text_title" xml:space="preserve"><value>来自“{0}”的新文字</value></data>
   <data name="notify_file_done_title" xml:space="preserve"><value>已接收来自“{0}”的文件</value></data>
   <data name="notify_pair_req_title" xml:space="preserve"><value>收到配对请求</value></data>

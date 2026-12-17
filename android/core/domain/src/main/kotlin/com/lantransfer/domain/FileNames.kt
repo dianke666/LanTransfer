@@ -49,6 +49,10 @@ internal object NameText {
 
     fun codePoints(s: String): Int = s.codePointCount(0, s.length)
 
+    /** 前 [n] 个码点（不足 [n] 个时原样返回）。 */
+    fun takeCodePoints(s: String, n: Int): String =
+        if (s.codePointCount(0, s.length) <= n) s else s.substring(0, s.offsetByCodePoints(0, n))
+
     /** 第一个 "." 之前的部分去除末尾空格后，不区分大小写地等于 Windows 保留名。 */
     fun isReserved(s: String): Boolean {
         val dot = s.indexOf('.')
@@ -80,13 +84,13 @@ object FileNameSanitizer {
         // S1：只保留最后一个 "/" 或 "\" 之后的部分；"." 或 ".." 视为空
         val cut = maxOf(s0.lastIndexOf('/'), s0.lastIndexOf('\\'))
         val s1 = note("S1", s0, s0.substring(cut + 1).let { if (it == "." || it == "..") "" else it })
-        // S2：非法字符与控制字符替换为 "_"；记下扩展名 ext₀
+        // S2：非法字符、控制字符与双向控制字符替换为 "_"；记下扩展名 ext₀
         val s2 = note("S2", s1, buildString(s1.length) {
-            for (c in s1) append(if (c in ILLEGAL || c.code <= 0x1F || c.code == 0x7F) '_' else c)
+            for (c in s1) append(if (c in ILLEGAL || c.code <= 0x1F || c.code == 0x7F || isBidiControl(c)) '_' else c)
         })
         val ext0 = s2.substring(NameText.extensionStart(s2))
         // L：循环执行 L1–L4 直到一整轮没有变化
-        var name = s2
+        var name = preShorten(s2, profile, ::note)
         while (true) {
             val before = name
             if (profile == FsProfile.WINDOWS) name = note("L1", name, name.trimEnd(' ', '.'))
@@ -97,6 +101,28 @@ object FileNameSanitizer {
         }
     }
 
+    /**
+     * 超长名称先成批截短，再进入 L 循环（AU-M3）。L 循环每轮的代价与名称长度成正比、每轮只删 1 个码点，
+     * 对方发来上百万个字符的名称时要运行数小时。结果与直接运行 L 循环相同：
+     * - 名称超过 [PRESHORTEN_CODE_POINTS] 个码点时一定超出上限。L 循环先逐个删除主干末尾的码点，主干剩 1 个码点后再删扩展名末尾；
+     *   其间 L1 只去掉末尾的空格和“.”，L3 只看第一个“.”之前的部分，所以从末尾成批删除不改变结果。
+     * - Windows 先做一次 L1：它就是第一轮的第一步。扩展名整个被去掉时，主干和扩展名的分界会前移，必须在截短前确定。
+     * - 扩展名过长时只保留前 [PRESHORTEN_CODE_POINTS] 个码点，再补一个字母作为结尾。
+     *   原扩展名（L1 之后）不以空格或“.”结尾，补字母后同样不会被 L1 提前去掉，主干的删除过程不变。
+     *   最终结果只取决于名称前 255 个以内的码点，截掉的部分本来也会被删除。
+     * 与原算法的逐个比对见 FileNameSanitizerTest。
+     */
+    private fun preShorten(s: String, profile: FsProfile, note: (String, String, String) -> String): String {
+        if (NameText.codePoints(s) <= PRESHORTEN_CODE_POINTS) return s
+        var name = if (profile == FsProfile.WINDOWS) note("L1", s, s.trimEnd(' ', '.')) else s
+        val e = NameText.extensionStart(name)
+        val stem = NameText.takeCodePoints(name.substring(0, e), PRESHORTEN_CODE_POINTS)
+        val fullExt = name.substring(e)
+        val ext = if (NameText.codePoints(fullExt) > PRESHORTEN_CODE_POINTS) NameText.takeCodePoints(fullExt, PRESHORTEN_CODE_POINTS) + "x" else fullExt
+        name = note("L4", name, stem + ext)
+        return name
+    }
+
     /** L4：删除主干末尾 1 个码点；主干只剩 1 个码点时，改为删除扩展名末尾 1 个码点。 */
     private fun shortenOnce(name: String): String {
         val e = NameText.extensionStart(name)
@@ -104,6 +130,20 @@ object FileNameSanitizer {
         val ext = name.substring(e)
         return if (NameText.codePoints(stem) > 1) NameText.dropLastCodePoint(stem) + ext else stem + NameText.dropLastCodePoint(ext)
     }
+
+    /** 成批截短的门槛与保留长度：上限 255 的 2 倍，留出足够余量（AU-M3）。 */
+    internal const val PRESHORTEN_CODE_POINTS = 2 * NameText.MAX_LENGTH
+
+    /**
+     * 会改变文字显示方向的控制字符：U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069（16.5，AU-L5）。
+     * 文件名中含有它们时，“invoice\u202Efdp.exe” 会显示成 “invoiceexe.pdf”。
+     */
+    fun isBidiControl(c: Char): Boolean =
+        c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+
+    /** 显示对端提供的文件名时使用：双向控制字符替换为 "_"，与保存时的处理一致（AU-L5）。 */
+    fun displayName(name: String): String =
+        if (name.none(::isBidiControl)) name else buildString(name.length) { for (c in name) append(if (isBidiControl(c)) '_' else c) }
 
     /** 回退名 file_YYYYMMDD_HHMMSS。 */
     fun fallback(now: LocalDateTime): String = String.format(

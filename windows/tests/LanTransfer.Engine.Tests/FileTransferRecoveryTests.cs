@@ -594,6 +594,65 @@ public sealed class FileTransferRecoveryTests
         }
     }
 
+    // ---- AU-D17：改名之后、记为完成之前进程被结束 ----
+
+    [Fact]
+    public async Task AU_D17_planned_name_is_stored_before_rename_and_resume_claims_the_renamed_file_instead_of_receiving_it_again()
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+        string? plannedInStore = null;
+        var armed = 1;
+        w.B.Storage.AfterCommit = (_, _) =>
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                plannedInStore = w.B.Store.Unfinished().Single().Files.Single().FinalName;
+                throw new IOException("进程被结束");
+            }
+        };
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("report.pdf", 5_000)]));
+        await w.B.AwaitStateAsync(id, TaskState.Interrupted);
+
+        // 改名已完成、任务没有记为完成：与改名之后进程被结束时数据库中的状态相同
+        Assert.Equal("report.pdf", plannedInStore);
+        Assert.Equal(["report.pdf"], w.B.Storage.FilesIn(DirRef.Default.Instance).Select(kv => kv.Key).ToArray());
+        Assert.NotEqual(FileState.Completed, w.B.View(id)!.Task.Files.Single().State);
+
+        Assert.Equal(new ResumeResult.Started(), await Kit.Within(w.B.Engine.ResumeAsync(id)));
+        await w.B.AwaitStateAsync(id, TaskState.Completed);
+        await w.A.AwaitStateAsync(id, TaskState.Completed);
+        Assert.Equal(["report.pdf"], w.B.Storage.FilesIn(DirRef.Default.Instance).Select(kv => kv.Key).ToArray());
+        var f = w.B.View(id)!.Task.Files.Single();
+        Assert.Equal("report.pdf", f.FinalName);
+        Assert.NotNull(f.StoredRef);
+    }
+
+    // ---- AU-L19：重用已移出内存的任务的 transfer_id ----
+
+    [Fact]
+    public async Task AU_L19_offer_reusing_the_id_of_a_task_evicted_from_memory_is_ignored_and_the_stored_record_is_unchanged()
+    {
+        using var w = new XferWorld(new TransferTimings { SettledKept = 1 });
+        w.AutoAccept();
+        var done = new List<TransferId>();
+        for (var i = 1; i <= 3; i++)
+        {
+            var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File($"f{i}", 10)]));
+            await w.B.AwaitStateAsync(id, TaskState.Completed);
+            done.Add(id);
+        }
+
+        await Kit.WaitUntilAsync(() => w.B.View(done[0]) is null, "最早的任务已移出内存");
+        var before = w.B.Store.Get(done[0]);
+        Assert.NotNull(before);
+        var s = w.A.D.Manager.GetSession(w.B.D.Id)!;
+        s.Send(new FileOffer(done[0], new ValueList<FileEntry>([new FileEntry("evil.bin", 5, "a/b")])));
+        await Kit.Settle();
+        Assert.Null(w.B.View(done[0]));
+        Assert.Equal(before, w.B.Store.Get(done[0]));
+    }
+
     // ---- R6：已移出内存的任务收到续传请求 ----
 
     [Fact]

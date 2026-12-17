@@ -58,7 +58,17 @@ public sealed class LocalNetworkGuard(ITransport transport, INetworkMonitor netw
     public InboundRoute? AcceptInbound(ITcpConn conn)
     {
         var ifaces = network.Interfaces.Value;
-        var via = ifaces.FirstOrDefault(i => i.Address == conn.Local.Ip);
+        var local = conn.Local.Ip;
+        var via = ifaces.FirstOrDefault(i => i.Address == local);
+
+        // AU-L14：本地地址已知、却不属于任何局域网接口（例如经 VPN 的虚拟接口进来）时拒绝。监听套接字绑定通配地址，
+        // 以前此时退回“任一接口的子网包含来源即可”，来源地址恰好在局域网子网内的 VPN 连接会被接受。
+        // 只有拿不到本地地址（0.0.0.0）时才退回按来源判断
+        if (via is null && local.Bits != 0)
+        {
+            return null;
+        }
+
         return AddressRules.AcceptsInbound(conn.Remote.Ip, via, ifaces) ? new InboundRoute(via) : null;
     }
 }

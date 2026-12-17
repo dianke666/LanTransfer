@@ -80,6 +80,7 @@ import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.app.ui.text.UiTextMapper
 import com.lantransfer.app.ui.theme.LocalLanColors
 import com.lantransfer.app.ui.theme.MonoTextStyle
+import com.lantransfer.domain.FileNameSanitizer
 import com.lantransfer.domain.Ipv4
 import com.lantransfer.domain.SizeFormatter
 import com.lantransfer.engine.PairingService
@@ -647,7 +648,7 @@ fun IncomingOfferDialog(
                             Icon(AppIcons.AttachFile, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = f.originalName,
+                                text = FileNameSanitizer.displayName(f.originalName),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textPrimary,
                                 maxLines = 1,

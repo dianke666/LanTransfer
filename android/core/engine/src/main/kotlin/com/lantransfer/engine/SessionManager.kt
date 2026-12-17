@@ -134,6 +134,15 @@ class SessionManager(
     private val registered = HashMap<DeviceId, Session>()
     private val outgoing = HashMap<DeviceId, Attempt>()
     private val live = LinkedHashSet<Live>()
+
+    /**
+     * 网络已停止（AU-D16）：[shutdown] 之后、下一次 [startListening] 之前为 true，期间不再建立连接、不再注册 Session。
+     * 以前正在进行的握手在停止后照常完成，并注册新的 Session。只在 [lock] 内读写。
+     */
+    private var stopped = false
+
+    /** 正在握手的套接字（尚未成为 Connection）；[shutdown] 时一并关闭，让握手立即失败（AU-D16）。只在 [lock] 内访问。 */
+    private val handshaking = HashSet<TcpConn>()
     private val sessionsFlow = MutableStateFlow<Map<DeviceId, SessionInfo>>(emptyMap())
     private val eventsFlow = MutableSharedFlow<SessionEvent>(extraBufferCapacity = 256)
     private val failuresFlow = MutableSharedFlow<InboundFailure>(extraBufferCapacity = 64)
@@ -209,6 +218,7 @@ class SessionManager(
 
     /** 依次尝试 42580、42590–42599，最后由系统分配（5.7、5.9）。 */
     fun startListening(): ListenResult {
+        synchronized(lock) { stopped = false }
         val l = transport.listen(LISTEN_PORTS) ?: return ListenResult.Failed
         listener = l
         scope.launch {
@@ -235,7 +245,12 @@ class SessionManager(
     suspend fun shutdown(reason: SessionCloseReason) {
         listener?.close()
         listener = null
-        val all = synchronized(lock) { live.map { it.connection } }
+        // 置位之后新建的连接一律被拒绝（newConnection），所以这里取到的就是全部连接
+        val (all, raw) = synchronized(lock) {
+            stopped = true
+            live.map { it.connection } to handshaking.toList()
+        }
+        raw.forEach { it.close() }
         all.forEach { it.sendAndClose(SessionClose(reason), CloseReason.Local(reason)) }
         all.forEach { it.closed.await() }
     }
@@ -278,7 +293,16 @@ class SessionManager(
         var handedOver = false
         try {
             val deadline = clock.monotonicMs() + timings.inboundHandshakeMs
-            val done = when (val h = Handshake.respond(conn, localIdentity, keys, clock, deadline, version)) {
+            if (!beginHandshake(conn)) {
+                conn.close() // 网络已停止（AU-D16）
+                return
+            }
+            val h = try {
+                Handshake.respond(conn, localIdentity, keys, clock, deadline, version)
+            } finally {
+                endHandshake(conn)
+            }
+            val done = when (h) {
                 is HandshakeOutcome.Done -> h
                 is HandshakeOutcome.Failed -> {
                     conn.close()
@@ -299,9 +323,23 @@ class SessionManager(
             }
             // 名额随连接移交：注册为 Session 或连接关闭时归还
             val c = newConnection(conn, done, Role.RESPONDER, inboundFrom = from)
+            if (c == null) {
+                conn.close() // 网络已停止（AU-D16）
+                return
+            }
             handedOver = true
             when (done.intent) {
-                Intent.PAIR, Intent.QR_PAIR -> pending.trySend(PendingConnection(peer, done.intent, Role.RESPONDER, c, route.via, this))
+                Intent.PAIR, Intent.QR_PAIR -> {
+                    // AU-L16：设备 ID 已在信任列表中、公钥却不同：不进入配对，按公钥不一致关闭并显示安全警告。
+                    // 否则用户接受后旧公钥会被替换；发起方遇到同样情况时也是停止并警告
+                    val trusted = trust.get(peer.deviceId)
+                    if (trusted != null && trusted.publicKey != peer.publicKey) {
+                        c.close(CloseReason.Local(SessionCloseReason.NORMAL))
+                        failuresFlow.tryEmit(InboundFailure(conn.remote, peer.deviceId, OpenFailure.KeyMismatch(trusted.displayName)))
+                    } else {
+                        pending.trySend(PendingConnection(peer, done.intent, Role.RESPONDER, c, route.via, this))
+                    }
+                }
                 Intent.SESSION -> acceptSession(c, peer, route.via)
             }
         } finally {
@@ -341,8 +379,13 @@ class SessionManager(
         var abandoned: Attempt? = null
         var duplicateOf: Session? = null
         var accepted: Session? = null
+        var shuttingDown = false
         val read = TrustRead(peer.deviceId)
         synchronized(lock) {
+            if (stopped) {
+                shuttingDown = true // AU-D16：网络已停止，不再注册
+                return@synchronized
+            }
             val p = peer.deviceId
             // R2：信任在锁外读取，这里核对读取期间没有并发的解除配对（见 TrustRead）
             val trusted = read.current()
@@ -368,10 +411,16 @@ class SessionManager(
                     outgoing.remove(p)
                     abandoned = o
                 }
-                c.enqueue(SessionResult(SessionResultCode.ACCEPTED), Priority.CONTROL)
+                // 先转为 Active 再回复 ACCEPTED（AU-D1）：写循环可能立刻发出 ACCEPTED，对方随即发来应用消息，
+                // 此时连接若仍是 Pending，读循环会把它当作违规而拒绝这个合法的 Session
                 c.activate()
+                c.enqueue(SessionResult(SessionResultCode.ACCEPTED), Priority.CONTROL)
                 accepted = register(c, peer, initiator = p, via = via)
             }
+        }
+        if (shuttingDown) {
+            c.close(CloseReason.Local(SessionCloseReason.NORMAL))
+            return
         }
         refused?.let { code ->
             c.sendAndClose(SessionResult(code), CloseReason.Local(SessionCloseReason.NORMAL))
@@ -441,20 +490,42 @@ class SessionManager(
         var old: Session? = null
         val s = synchronized(lock) {
             if (p.connection.state.value is ConnState.Closed) return null
-            old = registered.remove(p.peer.deviceId)
-            p.connection.activate()
-            register(p.connection, p.peer, initiator = if (p.role == Role.INITIATOR) selfId else p.peer.deviceId, via = p.via)
+            if (stopped) {
+                // 网络已停止（AU-D16）：不注册，关闭连接（锁外关闭）
+                null
+            } else {
+                old = registered.remove(p.peer.deviceId)
+                p.connection.activate()
+                register(p.connection, p.peer, initiator = if (p.role == Role.INITIATOR) selfId else p.peer.deviceId, via = p.via)
+            }
+        }
+        if (s == null) {
+            p.connection.close(CloseReason.Local(SessionCloseReason.NORMAL))
+            return null
         }
         old?.connection?.close(CloseReason.Superseded)
         afterRegister(s)
         return s
     }
 
-    /** [inboundFrom] 非 null 时，这条入站连接接过 handleInbound 占用的名额（R1）。 */
-    private fun newConnection(conn: TcpConn, done: HandshakeOutcome.Done, role: Role, inboundFrom: Ipv4? = null): Connection {
+    /** 登记正在握手的套接字（AU-D16）；网络已停止时返回 false，调用方关闭套接字。 */
+    private fun beginHandshake(conn: TcpConn): Boolean = synchronized(lock) {
+        if (stopped) false else handshaking.add(conn).let { true }
+    }
+
+    private fun endHandshake(conn: TcpConn) {
+        synchronized(lock) { handshaking.remove(conn) }
+    }
+
+    /**
+     * [inboundFrom] 非 null 时，这条入站连接接过 handleInbound 占用的名额（R1）。
+     * 网络已停止时返回 null（AU-D16），调用方关闭套接字：[shutdown] 置位之后不再有新的连接进入 [live]。
+     */
+    private fun newConnection(conn: TcpConn, done: HandshakeOutcome.Done, role: Role, inboundFrom: Ipv4? = null): Connection? {
         val c = Connection(conn, done.reader, role, done.version, done.send, done.receive, clock, scope, timings, done.intent)
         val entry = Live(c, conn.local.ip)
         synchronized(lock) {
+            if (stopped) return null
             live += entry
             if (inboundFrom != null) preTrustConns[c] = inboundFrom
         }
@@ -486,7 +557,9 @@ class SessionManager(
 
     private suspend fun openDevice(id: DeviceId, pairIntent: Intent?): OpenResult {
         val deadline = clock.monotonicMs() + timings.openMs
-        val address = addressBook(id) ?: trust.get(id)?.let { t -> t.lastAddress?.let { ip -> t.lastPort?.let { SocketAddr(ip, it) } } }
+        val announced = addressBook(id)
+        val remembered = trust.get(id)?.let { t -> t.lastAddress?.let { ip -> t.lastPort?.let { SocketAddr(ip, it) } } }
+        val address = announced ?: remembered
         if (pairIntent != null) {
             address ?: return OpenResult.Failed(OpenFailure.Unreachable)
             return connectTo(address.ip, address.port, id, pairIntent, qr = null, deadline = deadline, preset = null)
@@ -503,11 +576,8 @@ class SessionManager(
             scope.launch {
                 var r: OpenResult = OpenResult.Failed(OpenFailure.Timeout)
                 try {
-                    r = if (address == null) {
-                        OpenResult.Failed(OpenFailure.Unreachable)
-                    } else {
-                        connectTo(address.ip, address.port, id, null, qr = null, deadline = deadline, preset = attempt)
-                    }
+                    // AU-L17：先用最近一次成功连接（已认证）的地址，连接层失败时再用发现公告中的地址
+                    r = connectCandidates(listOfNotNull(remembered, announced).distinct(), id, deadline, attempt)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -524,6 +594,30 @@ class SessionManager(
             Timed.Expired -> OpenResult.Failed(OpenFailure.Timeout)
             is Timed.Value -> r.value
         }
+    }
+
+    /**
+     * 按顺序尝试可信设备的候选地址（AU-L17）。以前只用发现公告中的地址：公告未经认证，地址错误或被伪造时连接失败，
+     * 也不回退到已知可用的地址。除最后一个外，每个地址最多用剩余预算的一半；只在连接层失败（对方不可达、拒绝、
+     * 超时、不是本协议）且尚未认证对方时换下一个地址。公钥不一致等认证结果直接返回，照常提示。
+     */
+    private suspend fun connectCandidates(candidates: List<SocketAddr>, id: DeviceId, deadline: Long, attempt: Attempt): OpenResult {
+        var last: OpenResult = OpenResult.Failed(OpenFailure.Unreachable)
+        for ((i, a) in candidates.withIndex()) {
+            val now = clock.monotonicMs()
+            if (now >= deadline) return OpenResult.Failed(OpenFailure.Timeout)
+            val isLast = i == candidates.lastIndex
+            val until = if (isLast) deadline else now + (deadline - now) / 2
+            last = connectTo(a.ip, a.port, id, null, qr = null, deadline = until, preset = attempt)
+            if (isLast || attempt.aborted || attempt.authenticated || !retriesNextAddress(last)) return last
+        }
+        return last
+    }
+
+    private fun retriesNextAddress(r: OpenResult): Boolean {
+        val f = (r as? OpenResult.Failed)?.failure ?: return false
+        return f == OpenFailure.Unreachable || f == OpenFailure.Refused || f == OpenFailure.Timeout ||
+            f == OpenFailure.NoVersionResponse || f == OpenFailure.NotLocal
     }
 
     private suspend fun openQr(p: QrPayload): OpenResult {
@@ -600,11 +694,19 @@ class SessionManager(
         track: Tracked,
     ): OpenResult {
         val conn = sock.conn
-        val outcome = Handshake.initiate(conn, localIdentity, keys, clock, deadline, version) { peer ->
-            val d = decide(peer, expected, pairIntent, qr, track.attempt)
-            track.attempt = d.attempt
-            if (d.decision == Msg2Decision.Proceed(Intent.SESSION)) track.registered = peer.deviceId
-            d.decision
+        if (!beginHandshake(conn)) {
+            conn.close() // 网络已停止（AU-D16）
+            return OpenResult.Failed(OpenFailure.Unreachable)
+        }
+        val outcome = try {
+            Handshake.initiate(conn, localIdentity, keys, clock, deadline, version) { peer ->
+                val d = decide(peer, expected, pairIntent, qr, track.attempt)
+                track.attempt = d.attempt
+                if (d.decision == Msg2Decision.Proceed(Intent.SESSION)) track.registered = peer.deviceId
+                d.decision
+            }
+        } finally {
+            endHandshake(conn)
         }
         val done = when (outcome) {
             is HandshakeOutcome.Failed -> {
@@ -618,6 +720,10 @@ class SessionManager(
             is HandshakeOutcome.Done -> outcome
         }
         val c = newConnection(conn, done, Role.INITIATOR)
+        if (c == null) {
+            conn.close() // 网络已停止（AU-D16）
+            return OpenResult.Failed(OpenFailure.Unreachable)
+        }
         if (done.intent != Intent.SESSION) return OpenResult.Pairing(PendingConnection(done.peer, done.intent, Role.INITIATOR, c, sock.via, this))
         val a = track.attempt!!
         a.connection = c
@@ -648,9 +754,15 @@ class SessionManager(
             SessionResultCode.ACCEPTED -> {
                 var old: Session? = null
                 var untrusted = false
+                var shuttingDown = false
                 val read = TrustRead(peer.deviceId)
                 val s = synchronized(lock) {
                     if (a.aborted) {
+                        null
+                    } else if (stopped) {
+                        // 网络已停止（AU-D16）：不注册
+                        if (outgoing[peer.deviceId] === a) outgoing.remove(peer.deviceId)
+                        shuttingDown = true
                         null
                     } else {
                         if (outgoing[peer.deviceId] === a) outgoing.remove(peer.deviceId)
@@ -666,6 +778,10 @@ class SessionManager(
                     }
                 }
                 old?.connection?.close(CloseReason.Superseded)
+                if (shuttingDown) {
+                    c.close(CloseReason.Local(SessionCloseReason.NORMAL))
+                    return OpenResult.Failed(OpenFailure.Unreachable)
+                }
                 if (untrusted) {
                     // 本机已不信任对方：不能报 NotTrusted（界面会提示“对方已解除配对”），按无法连接处理
                     c.sendAndClose(SessionClose(SessionCloseReason.UNPAIRED), CloseReason.Local(SessionCloseReason.UNPAIRED))

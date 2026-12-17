@@ -261,7 +261,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
                     PeerName = fr.Record.PeerName,
                     DirectionText = fr.Record.Direction == Direction.Send ? UiText.LabelDirectionSend : UiText.LabelDirectionReceive,
                     StatusText = UiTextMapper.FileDisplayStatus(f.State, liveState, fr.Record.Direction, fr.Record.Interrupt),
-                    TitleText = f.OriginalName,
+                    TitleText = FileNameSanitizer.DisplayName(f.OriginalName),
                     SizeText = SizeFormatter.Format(f.Size),
                     FullPath = receivedCompleted ? f.FullPath : null,
                     StoredRef = f.StoredRef,
@@ -410,7 +410,8 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         DeleteFileChoice choice;
         if (item.IsInterruptedTask || localFileExists)
         {
-            choice = await _confirmDeleteFile(item, localFileExists);
+            // 参数是“是否已中断”（AU-D5：以前误传了 localFileExists，两种情况都弹出了错误的对话框）
+            choice = await _confirmDeleteFile(item, item.IsInterruptedTask);
             if (choice == DeleteFileChoice.Cancel)
             {
                 return;

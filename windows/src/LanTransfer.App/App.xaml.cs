@@ -145,6 +145,12 @@ public partial class App : Application
         {
             _mainWindow.ViewModel.BindEngineServices();
         }
+
+        // 程序未运行时点击了通知按钮：启动完成后执行这次操作（AU-D9）
+        if (_controller.Notifier.TakeLaunchAction() is { } launchAction)
+        {
+            OnNotificationAction(launchAction);
+        }
     }
 
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
@@ -377,7 +383,8 @@ public partial class App : Application
                     if (TryParseBytes16(action.IdHex, out var tidBytes) && action.FileIndex is { } idx)
                     {
                         var tid = new TransferId(tidBytes);
-                        var fileRec = _controller.TaskStore.Get(tid)?.Files.ElementAtOrDefault(idx);
+                        // idx 是 file_index，不是列表下标（AU-D7）：删除过某个文件的记录后，列表下标与 file_index 不再一致
+                        var fileRec = _controller.TaskStore.Get(tid)?.Files.FirstOrDefault(f => f.Index == idx);
                         if (fileRec?.StoredRef is { } fileRef)
                         {
                             var res = action.Kind == "open_file"

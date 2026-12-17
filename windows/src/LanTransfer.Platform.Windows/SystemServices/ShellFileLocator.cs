@@ -32,6 +32,11 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
         ".ps1", ".psm1", ".jar", ".appref-ms", ".settingcontent-ms", ".library-ms", ".search-ms",
         ".application", ".reg", ".inf", ".chm",
         ".msc", ".vb", ".ws", ".wsc", ".sct", ".psd1", ".ps1xml", ".gadget", ".diagcab",
+
+        // AU-L4：打开即安装或应用设置、连接远程主机或加载代码的类型
+        ".theme", ".themepack", ".deskthemepack", ".appinstaller", ".msix", ".msixbundle", ".appx", ".appxbundle",
+        ".msu", ".ppkg", ".rdp", ".searchconnector-ms", ".website", ".wsb", ".xll", ".xlam", ".ppam", ".xla",
+        ".py", ".pyw", ".pyz", ".pyc", ".pl", ".rb", ".diagpkg", ".cer", ".crt",
     };
 
     public LocateResult OpenFile(StoredFileRef f, string mime)
@@ -187,9 +192,8 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
     internal static bool IsDisguisedExecutable(string fileName, string extension) =>
         IsHighRiskExtension(extension) && fileName.Any(IsBidiControl);
 
-    /// <summary>U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069：会改变文字显示方向的控制字符。</summary>
-    internal static bool IsBidiControl(char c) =>
-        c is '\u061C' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
+    /// <summary>会改变文字显示方向的控制字符。AU-L5 之后新收到的文件名中不再含有，旧文件仍可能有。</summary>
+    internal static bool IsBidiControl(char c) => FileNameSanitizer.IsBidiControl(c);
 
     /// <summary>
     /// 扩展名是否有关联的可执行文件。只用于提示，不作为能否打开的依据：默认程序为应用商店应用时这里返回 false，

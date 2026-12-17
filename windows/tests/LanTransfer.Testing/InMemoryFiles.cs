@@ -74,6 +74,9 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
     /// <summary>返回非 null 时提交失败。</summary>
     public Func<TempRef, string?> CommitFailure { get; set; } = _ => null;
 
+    /// <summary>CommitAs 改名成功之后调用；抛出异常可模拟改名之后、写库之前进程被结束（AU-D17）。</summary>
+    public Action<TempRef, string> AfterCommit { get; set; } = (_, _) => { };
+
     public IReadOnlyList<TempRef> TempRefs
     {
         get
@@ -321,6 +324,58 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
             _temps.Remove(temp);
             var fullPath = $"{PathOf(t.Dir)}/{final}";
             return new CommitResult.Ok(final, fullPath, new StoredFileRef("mem:" + fullPath));
+        }
+    }
+
+    public CommitResult CommitAs(TempRef temp, string finalName)
+    {
+        CommitResult r;
+        lock (_gate)
+        {
+            if (!_temps.TryGetValue(temp, out var t))
+            {
+                return new CommitResult.Failed("临时文件不存在");
+            }
+
+            if (CommitFailure(temp) is { } failure)
+            {
+                return new CommitResult.Failed(failure);
+            }
+
+            var d = Dir(t.Dir);
+            if (!d.Exists || !d.Writable)
+            {
+                return new CommitResult.Failed("接收目录不可写入");
+            }
+
+            if (d.Files.Keys.Any(k => SameName(k, finalName)))
+            {
+                return new CommitResult.NameTaken();
+            }
+
+            d.Files[finalName] = Bytes.Of(t.Bytes());
+            _temps.Remove(temp);
+            var fullPath = $"{PathOf(t.Dir)}/{finalName}";
+            r = new CommitResult.Ok(finalName, fullPath, new StoredFileRef("mem:" + fullPath));
+        }
+
+        AfterCommit(temp, finalName);
+        return r;
+    }
+
+    public CommittedFile? FindCommitted(DirRef dir, string finalName)
+    {
+        lock (_gate)
+        {
+            var d = Dir(dir);
+            var name = d.Files.Keys.FirstOrDefault(k => SameName(k, finalName));
+            if (name is null)
+            {
+                return null;
+            }
+
+            var fullPath = $"{PathOf(dir)}/{name}";
+            return new CommittedFile(new CommitResult.Ok(name, fullPath, new StoredFileRef("mem:" + fullPath)), d.Files[name].Length);
         }
     }
 

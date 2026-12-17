@@ -155,12 +155,20 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                 TryHideDirectory(tmpDir);
             }
 
+            if (IsRedirectedTemp(temp.Value))
+            {
+                return new WriteResult<ITempWriter>.Failed("临时目录或临时文件是链接");
+            }
+
             var fs = new FileStream(temp.Value, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
             try
             {
+                // 临时文件比 offset 短（被外部截短或删除）时返回失败，不能静默改为从 0 写（AU-L3）：
+                // 引擎按 offset 继续计数并沿用前缀哈希，从 0 写会得到缺头的文件却通过校验。与 Android 一致
                 if (offset < 0 || offset > fs.Length)
                 {
-                    offset = 0;
+                    fs.Dispose();
+                    return new WriteResult<ITempWriter>.Failed("临时文件比续传位置短");
                 }
 
                 fs.SetLength(offset);
@@ -183,6 +191,11 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
     {
         try
         {
+            if (IsRedirectedTemp(temp.Value))
+            {
+                return new ReadResult<IChunkReader>.Failed("临时目录或临时文件是链接");
+            }
+
             var fs = new FileStream(temp.Value, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, FileOptions.SequentialScan);
             return new ReadResult<IChunkReader>.Ok(new StreamChunkReader(fs));
         }
@@ -212,6 +225,11 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
             return new CommitResult.Failed("临时文件不存在");
         }
 
+        if (IsRedirectedTemp(temp.Value))
+        {
+            return new CommitResult.Failed("临时目录或临时文件是链接");
+        }
+
         var tmpDir = Path.GetDirectoryName(temp.Value);
         var targetDir = string.IsNullOrEmpty(tmpDir) ? GetDefaultReceiveDirectory() : Path.GetDirectoryName(tmpDir) ?? tmpDir;
         var dirRef = new DirRef.Path(targetDir);
@@ -231,7 +249,7 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                         : NameCollisionResolver.Resolve(sanitizedName, FsProfile.Windows, n => Exists(dirRef, n), startAt);
 
                     var destPath = Path.Combine(targetDir, candidate);
-                    if (MoveFileExW(temp.Value, destPath, 0))
+                    if (MoveFileExW(ExtendedPath(temp.Value), ExtendedPath(destPath), 0))
                     {
                         return new CommitResult.Ok(candidate, destPath, new StoredFileRef(destPath));
                     }
@@ -256,11 +274,73 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
         }
     }
 
+    /// <summary>按 <paramref name="finalName"/> 不覆盖地提交（AU-D17）：与 <see cref="Commit"/> 相同，只是名称已被占用时返回 NameTaken。</summary>
+    public CommitResult CommitAs(TempRef temp, string finalName)
+    {
+        if (!File.Exists(temp.Value))
+        {
+            return new CommitResult.Failed("临时文件不存在");
+        }
+
+        if (IsRedirectedTemp(temp.Value))
+        {
+            return new CommitResult.Failed("临时目录或临时文件是链接");
+        }
+
+        var tmpDir = Path.GetDirectoryName(temp.Value);
+        var targetDir = string.IsNullOrEmpty(tmpDir) ? GetDefaultReceiveDirectory() : Path.GetDirectoryName(tmpDir) ?? tmpDir;
+        lock (_commitGate)
+        {
+            try
+            {
+                Directory.CreateDirectory(targetDir);
+                if (Exists(new DirRef.Path(targetDir), finalName))
+                {
+                    return new CommitResult.NameTaken();
+                }
+
+                WriteMarkOfTheWeb(temp.Value);
+                var destPath = Path.Combine(targetDir, finalName);
+                if (MoveFileExW(ExtendedPath(temp.Value), ExtendedPath(destPath), 0))
+                {
+                    return new CommitResult.Ok(finalName, destPath, new StoredFileRef(destPath));
+                }
+
+                var err = Marshal.GetLastWin32Error();
+                // ERROR_ALREADY_EXISTS (183) / ERROR_FILE_EXISTS (80)：检查之后才被占用
+                return err is 183 or 80 ? new CommitResult.NameTaken() : new CommitResult.Failed($"重命名失败（错误码 {err}）");
+            }
+            catch (Exception ex)
+            {
+                return new CommitResult.Failed(ex.Message);
+            }
+        }
+    }
+
+    public CommittedFile? FindCommitted(DirRef dir, string finalName)
+    {
+        try
+        {
+            var full = Path.Combine(ResolvePath(dir), finalName);
+            var fi = new FileInfo(full);
+            if (!fi.Exists || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return null;
+            }
+
+            return new CommittedFile(new CommitResult.Ok(fi.Name, fi.FullName, new StoredFileRef(fi.FullName)), fi.Length);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public bool Delete(TempRef temp)
     {
         try
         {
-            if (!File.Exists(temp.Value))
+            if (!File.Exists(temp.Value) || IsRedirectedTemp(temp.Value))
             {
                 return false;
             }
@@ -286,7 +366,7 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
         foreach (var dir in dirs)
         {
             var tmpDir = Path.Combine(dir, TempFolderName);
-            if (!Directory.Exists(tmpDir))
+            if (!Directory.Exists(tmpDir) || IsReparsePoint(tmpDir))
             {
                 continue;
             }
@@ -298,6 +378,11 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                     try
                     {
                         var fi = new FileInfo(file);
+                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+
                         var m = TempFilePattern().Match(fi.Name);
                         TransferId? tid = m.Success ? new TransferId(Bytes16.OfHex(m.Groups[1].Value)) : null;
                         var lwa = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
@@ -341,6 +426,49 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
             }
 
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 直接调用 Win32 时使用的扩展长度路径（AU-D6）：完整路径超过 260 个字符时，不带 \\?\ 前缀的 MoveFileExW 会失败，
+    /// 除非系统开启了 LongPathsEnabled（默认关闭；应用清单中的 longPathAware 只在开启后生效）。.NET 自身的文件 API 不需要。
+    /// </summary>
+    internal static string ExtendedPath(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        var full = Path.GetFullPath(path);
+        return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+    }
+
+    /// <summary>
+    /// 临时目录 .lantransfer-tmp 或临时文件是重解析点（符号链接、目录联接等）时返回 true（AU-L7）。
+    /// 接收目录对其他本地用户可写时，对方可以把临时目录换成指向别处的联接，让临时文件写到接收目录外，
+    /// 或让清理删除别处的 *.part。接收目录本身是联接属于用户自己的选择，不检查。
+    /// </summary>
+    internal static bool IsRedirectedTemp(string tempPath)
+    {
+        var dir = Path.GetDirectoryName(tempPath);
+        return (!string.IsNullOrEmpty(dir) && IsReparsePoint(dir)) || IsReparsePoint(tempPath);
+    }
+
+    /// <summary>路径不存在时返回 false；读不到属性时按重解析点处理，宁可不写不删。</summary>
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch
+        {
+            return true;
         }
     }
 

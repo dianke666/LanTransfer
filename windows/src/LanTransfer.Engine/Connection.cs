@@ -95,6 +95,9 @@ public sealed class Connection
     private readonly CancellationTokenSource _cts = new();
     private readonly Channel<Outgoing> _p0 = Channel.CreateUnbounded<Outgoing>();
     private readonly Channel<Outgoing> _p1 = Channel.CreateUnbounded<Outgoing>();
+
+    // P0、P1 中尚未写出的消息的估算字节数（AU-M5）
+    private long _queuedBytes;
     private readonly List<ChunkSourceHandle> _sources = [];
     private readonly Channel<bool> _wakeup = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly Channel<bool> _timerKick = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
@@ -146,7 +149,7 @@ public sealed class Connection
         _lastReceivedMs = _lastSentMs;
     }
 
-    private sealed record Outgoing(ProtocolMessage? Message, CloseReason? CloseAfter);
+    private sealed record Outgoing(ProtocolMessage? Message, CloseReason? CloseAfter, long Bytes = 0);
 
     public Role Role { get; }
 
@@ -210,10 +213,40 @@ public sealed class Connection
             return false;
         }
 
-        var ok = (priority == Priority.Control ? _p0 : _p1).Writer.TryWrite(new Outgoing(msg, null));
+        // 积压超过上限时以“对方无响应”关闭（AU-M5）：对端只发不收时写出一直阻塞，回复会无限堆积
+        var bytes = ApproxBytes(msg);
+        if (Interlocked.Add(ref _queuedBytes, bytes) > MaxQueuedBytes)
+        {
+            Interlocked.Add(ref _queuedBytes, -bytes);
+            Terminate(new CloseReason.PeerUnresponsive());
+            return false;
+        }
+
+        var ok = (priority == Priority.Control ? _p0 : _p1).Writer.TryWrite(new Outgoing(msg, null, bytes));
+        if (!ok)
+        {
+            Interlocked.Add(ref _queuedBytes, -bytes);
+        }
+
         Wake();
         return ok;
     }
+
+    /// <summary>发送队列（P0 + P1）积压的估算字节数上限（AU-M5）。正常情况下队列很快清空，文字最多积压 10 s（11.6）。</summary>
+    internal const long MaxQueuedBytes = 32L * 1024 * 1024;
+
+    /// <summary>估算消息大小时每条消息（及每个列表项）的固定开销。</summary>
+    private const long MessageOverhead = 64;
+
+    /// <summary>估算一条消息编码后的字节数，只用于积压上限，不需要精确。</summary>
+    private static long ApproxBytes(ProtocolMessage m) => MessageOverhead + m switch
+    {
+        Text t => t.Body.Length,
+        FileOffer o => o.Files.Sum(f => (f.Name.Length * 3L) + f.Mime.Length + MessageOverhead),
+        ResumeState r => r.Files.Count * MessageOverhead,
+        ResumePlan r => r.Files.Count * MessageOverhead,
+        _ => 0L,
+    };
 
     public ChunkSourceHandle AttachChunkSource(IChunkSource src)
     {
@@ -509,7 +542,18 @@ public sealed class Connection
                 var msg = item.Message;
                 if (msg is not null && !(msg is Heartbeat && SkipHeartbeat()))
                 {
-                    var frame = FrameEncoder.Encode(msg, Version);
+                    EncodeResult frame;
+                    try
+                    {
+                        frame = FrameEncoder.Encode(msg, Version);
+                    }
+                    catch (ArgumentException)
+                    {
+                        // 消息无法编码（例如含孤立代理项的字符串，AU-L2）：关闭连接，不让写循环静默退出、连接看似仍然可用
+                        Terminate(new CloseReason.ProtocolError($"cannot encode {msg.Type}"));
+                        return;
+                    }
+
                     if (frame.Bytes is { } bytes)
                     {
                         byte[] record;
@@ -562,11 +606,13 @@ public sealed class Connection
     {
         if (_p0.Reader.TryRead(out var a))
         {
+            Interlocked.Add(ref _queuedBytes, -a.Bytes);
             return a;
         }
 
         if (_p1.Reader.TryRead(out var b))
         {
+            Interlocked.Add(ref _queuedBytes, -b.Bytes);
             return b;
         }
 

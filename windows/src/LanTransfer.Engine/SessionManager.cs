@@ -129,6 +129,15 @@ public sealed class SessionManager : IDisposable
     private readonly Dictionary<DeviceId, Session> _registered = new();
     private readonly Dictionary<DeviceId, Attempt> _outgoing = new();
     private readonly HashSet<Live> _live = [];
+
+    /// <summary>正在握手的套接字（尚未成为 Connection）；ShutdownAsync 时一并关闭，让握手立即失败（AU-D16）。只在 _gate 内访问。</summary>
+    private readonly HashSet<ITcpConn> _handshaking = [];
+
+    /// <summary>
+    /// 网络已停止（AU-D16）：ShutdownAsync 之后、下一次 StartListening 之前为 true，期间不再建立连接、不再注册 Session。
+    /// 以前正在进行的握手在停止后照常完成，并注册新的 Session。只在 _gate 内读写。
+    /// </summary>
+    private bool _stopped;
     private readonly ObservableState<ValueMap<DeviceId, SessionInfo>> _sessions = new(ValueMap<DeviceId, SessionInfo>.Empty);
     private readonly Subject<SessionEvent> _events = new();
     private readonly Subject<InboundFailure> _failures = new();
@@ -255,6 +264,11 @@ public sealed class SessionManager : IDisposable
     /// <summary>依次尝试 42580、42590–42599，最后由系统分配（5.7、5.9）。</summary>
     public ListenResult StartListening()
     {
+        lock (_gate)
+        {
+            _stopped = false;
+        }
+
         if (_transport.Listen(ListenPorts) is not { } l)
         {
             return new ListenResult.Failed();
@@ -287,10 +301,19 @@ public sealed class SessionManager : IDisposable
         _listener = null;
         List<Live> all;
         List<Session> sessions;
+        List<ITcpConn> raw;
         lock (_gate)
         {
+            // 置位之后新建的连接一律被拒绝（NewConnection），所以这里取到的就是全部连接
+            _stopped = true;
             all = [.. _live];
             sessions = [.. _registered.Values];
+            raw = [.. _handshaking];
+        }
+
+        foreach (var r in raw)
+        {
+            r.Close();
         }
 
         foreach (var l in all)
@@ -369,7 +392,22 @@ public sealed class SessionManager : IDisposable
 
             reserved = from;
             var deadline = _clock.MonotonicMs() + _timings.InboundHandshakeMs;
-            var h = await Handshake.RespondAsync(conn, Local, _keys, _clock, deadline, _version, ct).ConfigureAwait(false);
+            if (!BeginHandshake(conn))
+            {
+                conn.Close(); // 网络已停止（AU-D16）
+                return;
+            }
+
+            HandshakeOutcome h;
+            try
+            {
+                h = await Handshake.RespondAsync(conn, Local, _keys, _clock, deadline, _version, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                EndHandshake(conn);
+            }
+
             if (h is not HandshakeOutcome.Done done)
             {
                 conn.Close();
@@ -389,11 +427,23 @@ public sealed class SessionManager : IDisposable
             }
 
             // 名额随连接移交：注册为 Session 或连接关闭时归还
-            var c = NewConnection(conn, done, Role.Responder, inboundFrom: from);
+            if (NewConnection(conn, done, Role.Responder, inboundFrom: from) is not { } c)
+            {
+                conn.Close(); // 网络已停止（AU-D16）
+                return;
+            }
+
             handedOver = true;
             if (done.Intent == Intent.Session)
             {
                 AcceptSession(c, peer, route.Via);
+            }
+            else if (_trust.Get(peer.DeviceId) is { } trusted && trusted.PublicKey != peer.PublicKey)
+            {
+                // AU-L16：设备 ID 已在信任列表中、公钥却不同：不进入配对，按公钥不一致关闭并显示安全警告。
+                // 否则用户接受后旧公钥会被替换；发起方遇到同样情况时也是停止并警告
+                c.Close(new CloseReason.Local(SessionCloseReason.Normal));
+                _failures.OnNext(new InboundFailure(conn.Remote, peer.DeviceId, new OpenFailure.KeyMismatch(trusted.DisplayName)));
             }
             else
             {
@@ -485,13 +535,19 @@ public sealed class SessionManager : IDisposable
         Attempt? abandoned = null;
         Session? duplicateOf = null;
         Session? accepted = null;
+        var shuttingDown = false;
         var read = new TrustRead(this, peer.DeviceId);
         lock (_gate)
         {
             var p = peer.DeviceId;
+
             // R2：信任在锁外读取，这里核对读取期间没有并发的解除配对（见 TrustRead）
             var trusted = read.Current();
-            if (trusted is null || trusted.PublicKey != peer.PublicKey)
+            if (_stopped)
+            {
+                shuttingDown = true; // AU-D16：网络已停止，不再注册
+            }
+            else if (trusted is null || trusted.PublicKey != peer.PublicKey)
             {
                 refused = trusted is null ? SessionResultCode.NotTrusted : SessionResultCode.KeyMismatch;
                 mismatchName = trusted?.DisplayName;
@@ -522,11 +578,19 @@ public sealed class SessionManager : IDisposable
                         abandoned = o;
                     }
 
-                    c.Enqueue(new SessionResult(SessionResultCode.Accepted), Priority.Control);
+                    // 先转为 Active 再回复 ACCEPTED（AU-D1）：写循环可能立刻发出 ACCEPTED，对方随即发来应用消息，
+                    // 此时连接若仍是 Pending，读循环会把它当作违规而拒绝这个合法的 Session
                     c.Activate();
+                    c.Enqueue(new SessionResult(SessionResultCode.Accepted), Priority.Control);
                     accepted = Register(c, peer, initiator: p, via);
                 }
             }
+        }
+
+        if (shuttingDown)
+        {
+            c.Close(new CloseReason.Local(SessionCloseReason.Normal));
+            return;
         }
 
         if (refused is { } code)
@@ -634,7 +698,7 @@ public sealed class SessionManager : IDisposable
     internal Session? Promote(PendingConnection p)
     {
         Session? old;
-        Session s;
+        Session? s;
         lock (_gate)
         {
             if (p.Connection.IsClosedState)
@@ -642,9 +706,24 @@ public sealed class SessionManager : IDisposable
                 return null;
             }
 
-            _registered.Remove(p.Peer.DeviceId, out old);
-            p.Connection.Activate();
-            s = Register(p.Connection, p.Peer, initiator: p.Role == Role.Initiator ? SelfId : p.Peer.DeviceId, p.Via);
+            if (_stopped)
+            {
+                // 网络已停止（AU-D16）：不注册，关闭连接（锁外关闭）
+                old = null;
+                s = null;
+            }
+            else
+            {
+                _registered.Remove(p.Peer.DeviceId, out old);
+                p.Connection.Activate();
+                s = Register(p.Connection, p.Peer, initiator: p.Role == Role.Initiator ? SelfId : p.Peer.DeviceId, p.Via);
+            }
+        }
+
+        if (s is null)
+        {
+            p.Connection.Close(new CloseReason.Local(SessionCloseReason.Normal));
+            return null;
         }
 
         old?.Connection.Close(new CloseReason.Superseded());
@@ -652,14 +731,53 @@ public sealed class SessionManager : IDisposable
         return s;
     }
 
-    /// <summary><paramref name="inboundFrom"/> 非 null 时，这条入站连接接过 HandleInboundAsync 占用的名额（R1）。</summary>
-    private Connection NewConnection(ITcpConn conn, HandshakeOutcome.Done done, Role role, Ipv4? inboundFrom = null)
+    /// <summary>登记正在握手的套接字（AU-D16）；网络已停止时返回 false，调用方关闭套接字。</summary>
+    private bool BeginHandshake(ITcpConn conn)
     {
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                return false;
+            }
+
+            _handshaking.Add(conn);
+            return true;
+        }
+    }
+
+    private void EndHandshake(ITcpConn conn)
+    {
+        lock (_gate)
+        {
+            _handshaking.Remove(conn);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="inboundFrom"/> 非 null 时，这条入站连接接过 HandleInboundAsync 占用的名额（R1）。
+    /// 网络已停止时返回 null（AU-D16），调用方关闭套接字：ShutdownAsync 置位之后不再有新的连接进入 _live。
+    /// </summary>
+    private Connection? NewConnection(ITcpConn conn, HandshakeOutcome.Done done, Role role, Ipv4? inboundFrom = null)
+    {
+        lock (_gate)
+        {
+            if (_stopped)
+            {
+                return null;
+            }
+        }
+
         var c = new Connection(conn, done.Reader, role, done.Version, done.Send, done.Receive, _clock, _timings, done.Intent);
         var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entry = new Live(c, conn.Local.Ip, removed.Task);
         lock (_gate)
         {
+            if (_stopped)
+            {
+                return null;
+            }
+
             _live.Add(entry);
             if (inboundFrom is { } ip)
             {
@@ -711,8 +829,9 @@ public sealed class SessionManager : IDisposable
     private async Task<OpenResult> OpenDeviceAsync(DeviceId id, Intent? pairIntent)
     {
         var deadline = _clock.MonotonicMs() + _timings.OpenMs;
-        var address = _addressBook(id)
-            ?? (_trust.Get(id) is { LastAddress: { } ip, LastPort: { } port } ? new SocketAddr(ip, port) : null);
+        var announced = _addressBook(id);
+        SocketAddr? remembered = _trust.Get(id) is { LastAddress: { } ip, LastPort: { } port } ? new SocketAddr(ip, port) : null;
+        var address = announced ?? remembered;
         if (pairIntent is not null)
         {
             return address is { } addr
@@ -745,9 +864,17 @@ public sealed class SessionManager : IDisposable
                     OpenResult r = new OpenResult.Failed(new OpenFailure.Timeout());
                     try
                     {
-                        r = address is { } addr
-                            ? await ConnectToAsync(addr.Ip, addr.Port, id, null, qr: null, deadline, attempt).ConfigureAwait(false)
-                            : new OpenResult.Failed(new OpenFailure.Unreachable());
+                        // AU-L17：先用最近一次成功连接（已认证）的地址，连接层失败时再用发现公告中的地址
+                        var candidates = new List<SocketAddr>();
+                        foreach (var c in new[] { remembered, announced })
+                        {
+                            if (c is { } v && !candidates.Contains(v))
+                            {
+                                candidates.Add(v);
+                            }
+                        }
+
+                        r = await ConnectCandidatesAsync(candidates, id, deadline, attempt).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
@@ -777,6 +904,37 @@ public sealed class SessionManager : IDisposable
         var joined = await Deadline.RunAsync(_clock, deadline + _timings.CloseGraceMs, t => attempt.Result.Task.WaitAsync(t), _cts.Token).ConfigureAwait(false);
         return joined.Expired ? new OpenResult.Failed(new OpenFailure.Timeout()) : joined.Value;
     }
+
+    /// <summary>
+    /// 按顺序尝试可信设备的候选地址（AU-L17）。以前只用发现公告中的地址：公告未经认证，地址错误或被伪造时连接失败，
+    /// 也不回退到已知可用的地址。除最后一个外，每个地址最多用剩余预算的一半；只在连接层失败（对方不可达、拒绝、
+    /// 超时、不是本协议）且尚未认证对方时换下一个地址。公钥不一致等认证结果直接返回，照常提示。
+    /// </summary>
+    private async Task<OpenResult> ConnectCandidatesAsync(IReadOnlyList<SocketAddr> candidates, DeviceId id, long deadline, Attempt attempt)
+    {
+        OpenResult last = new OpenResult.Failed(new OpenFailure.Unreachable());
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var now = _clock.MonotonicMs();
+            if (now >= deadline)
+            {
+                return new OpenResult.Failed(new OpenFailure.Timeout());
+            }
+
+            var isLast = i == candidates.Count - 1;
+            var until = isLast ? deadline : now + ((deadline - now) / 2);
+            last = await ConnectToAsync(candidates[i].Ip, candidates[i].Port, id, null, qr: null, until, attempt).ConfigureAwait(false);
+            if (isLast || attempt.Aborted || attempt.Authenticated || !RetriesNextAddress(last))
+            {
+                return last;
+            }
+        }
+
+        return last;
+    }
+
+    private static bool RetriesNextAddress(OpenResult r) =>
+        r is OpenResult.Failed { Failure: OpenFailure.Unreachable or OpenFailure.Refused or OpenFailure.Timeout or OpenFailure.NoVersionResponse or OpenFailure.NotLocal };
 
     private async Task<OpenResult> OpenQrAsync(QrPayload p)
     {
@@ -875,7 +1033,16 @@ public sealed class SessionManager : IDisposable
         CancellationToken ct)
     {
         var conn = connected.Conn;
-        var outcome = await Handshake.InitiateAsync(
+        if (!BeginHandshake(conn))
+        {
+            conn.Close(); // 网络已停止（AU-D16）
+            return new OpenResult.Failed(new OpenFailure.Unreachable());
+        }
+
+        HandshakeOutcome outcome;
+        try
+        {
+            outcome = await Handshake.InitiateAsync(
             conn,
             Local,
             _keys,
@@ -894,6 +1061,12 @@ public sealed class SessionManager : IDisposable
                 return decision;
             },
             ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndHandshake(conn);
+        }
+
         HandshakeOutcome.Done done;
         switch (outcome)
         {
@@ -908,7 +1081,12 @@ public sealed class SessionManager : IDisposable
                 break;
         }
 
-        var c = NewConnection(conn, done, Role.Initiator);
+        if (NewConnection(conn, done, Role.Initiator) is not { } c)
+        {
+            conn.Close(); // 网络已停止（AU-D16）
+            return new OpenResult.Failed(new OpenFailure.Unreachable());
+        }
+
         if (done.Intent != Intent.Session)
         {
             return new OpenResult.Pairing(new PendingConnection(done.Peer, done.Intent, Role.Initiator, c, connected.Via, this));
@@ -953,10 +1131,21 @@ public sealed class SessionManager : IDisposable
                 Session? old = null;
                 Session? s = null;
                 var untrusted = false;
+                var shuttingDown = false;
                 var read = new TrustRead(this, peer.DeviceId);
                 lock (_gate)
                 {
-                    if (!a.Aborted)
+                    if (!a.Aborted && _stopped)
+                    {
+                        // 网络已停止（AU-D16）：不注册
+                        if (_outgoing.TryGetValue(peer.DeviceId, out var cur0) && ReferenceEquals(cur0, a))
+                        {
+                            _outgoing.Remove(peer.DeviceId);
+                        }
+
+                        shuttingDown = true;
+                    }
+                    else if (!a.Aborted)
                     {
                         if (_outgoing.TryGetValue(peer.DeviceId, out var cur) && ReferenceEquals(cur, a))
                         {
@@ -978,6 +1167,12 @@ public sealed class SessionManager : IDisposable
                 }
 
                 old?.Connection.Close(new CloseReason.Superseded());
+                if (shuttingDown)
+                {
+                    c.Close(new CloseReason.Local(SessionCloseReason.Normal));
+                    return new OpenResult.Failed(new OpenFailure.Unreachable());
+                }
+
                 if (untrusted)
                 {
                     // 本机已不信任对方：不能报 NotTrusted（界面会提示“对方已解除配对”），按无法连接处理

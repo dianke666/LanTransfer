@@ -450,6 +450,8 @@ private fun filenameSanitizer(): JsonObject {
         "三个点" to "...",
         "非法字符" to "a<b>c:d\"e|f?g*h.txt",
         "控制字符与 DEL" to "tab\there\u0001x\u007F.txt",
+        "双向控制字符伪装扩展名" to "invoice\u202Efdp.exe",
+        "全部双向控制字符" to "a\u061Cb\u200Ec\u200Fd\u202Ae\u202Bf\u202Cg\u202Dh\u2066i\u2067j\u2068k\u2069.txt",
         "255 字节的中文名称" to "中".repeat(85),
         "超过 255 字节的中文名称" to "中".repeat(86) + ".txt",
         "超过 255 个 UTF-16 码元" to "x".repeat(300) + ".txt",

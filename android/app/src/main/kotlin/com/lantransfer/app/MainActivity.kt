@@ -20,6 +20,7 @@ import com.lantransfer.app.ui.MainViewModel
 import com.lantransfer.app.ui.screens.MainShell
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
+import com.lantransfer.protocol.TransferId
 
 /** Android 主入口 Activity（设计 C6.4、任务 27.1）。 */
 class MainActivity : ComponentActivity() {
@@ -87,6 +88,15 @@ class MainActivity : ComponentActivity() {
                 if (peerId != null) viewModel.openConversation(peerId)
             }
             AndroidNotifier.ACTION_OPEN_HISTORY -> viewModel.openHistoryTab()
+            AndroidNotifier.ACTION_OPEN_FILE, AndroidNotifier.ACTION_REVEAL_FILE -> {
+                val tid = intent.getStringExtra(AndroidNotifier.EXTRA_TID_HEX)
+                    ?.takeIf { it.length == 32 }
+                    ?.let { runCatching { TransferId(Bytes16.ofHex(it)) }.getOrNull() }
+                val index = intent.getIntExtra(AndroidNotifier.EXTRA_FILE_INDEX, -1)
+                if (tid != null && index >= 0) {
+                    viewModel.openNotifiedFile(tid, index, reveal = intent.action == AndroidNotifier.ACTION_REVEAL_FILE)
+                }
+            }
             ShareActivity.ACTION_HANDLE_SHARE -> {
                 // MainActivity 是导出的：只接受 ShareActivity 在本进程内登记、令牌匹配的分享（A4）
                 val share = (application as LanTransferApp).takeShare(intent.getStringExtra(ShareActivity.EXTRA_SHARE_TOKEN))

@@ -1,4 +1,5 @@
 using LanTransfer.Domain;
+using LanTransfer.Engine.Ports;
 using LanTransfer.Protocol;
 using LanTransfer.Testing;
 using Xunit;
@@ -277,5 +278,72 @@ public sealed class ConnectionTests
         }
 
         Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+    }
+
+    /// <summary>对端从不读取：写出一直等到连接关闭。</summary>
+    private sealed class NeverReadConn(ITcpConn inner) : ITcpConn
+    {
+        public SocketAddr Local => inner.Local;
+
+        public SocketAddr Remote => inner.Remote;
+
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => inner.ReadAsync(buffer, ct);
+
+        public async ValueTask<bool> WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return false;
+        }
+
+        public void Close() => inner.Close();
+    }
+
+    [Fact]
+    public async Task AU_M5_backlog_over_the_cap_closes_with_peer_unresponsive_when_the_peer_never_reads()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock(), wrap: c => new NeverReadConn(c));
+        t.Conn.Activate();
+        var body = Bytes.Of(new byte[1024 * 1024]);
+        var accepted = 0;
+        for (var i = 0; i < 64; i++)
+        {
+            var msg = new Text(new MessageId(Bytes16.Of(Enumerable.Repeat((byte)i, 16).ToArray())), 0, body);
+            if (!t.Conn.Enqueue(msg, Priority.Text))
+            {
+                break;
+            }
+
+            accepted++;
+        }
+
+        // 32 MiB 上限内最多容纳 31 条 1 MiB 的文字，写循环取走的一条不再计入
+        Assert.InRange(accepted, 30, 32);
+        Assert.Equal(new CloseReason.PeerUnresponsive(), await Kit.Within(t.Conn.Closed));
+        Assert.False(t.Conn.Enqueue(TextOf(99), Priority.Text));
+    }
+
+    [Fact]
+    public async Task AU_M5_a_queue_that_drains_normally_never_hits_the_cap()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        t.Conn.Activate();
+        var body = Bytes.Of(new byte[1024 * 1024]);
+        for (var i = 0; i < 48; i++)
+        {
+            Assert.True(t.Conn.Enqueue(new Text(new MessageId(Bytes16.Of(Enumerable.Repeat((byte)i, 16).ToArray())), 0, body), Priority.Text));
+            Assert.IsType<Text>(await t.Peer.ReceiveAsync());
+        }
+
+        Assert.IsType<ConnState.Active>(t.Conn.State.Value);
+    }
+
+    [Fact]
+    public async Task AU_L2_a_message_that_cannot_be_encoded_closes_the_connection_with_a_protocol_error()
+    {
+        var t = await ConnUnderTest.CreateAsync(new FakeClock());
+        t.Conn.Activate();
+        var bad = new FileOffer(new TransferId(Bytes16.Of(new byte[16])), new ValueList<FileEntry>([new FileEntry("a\uD800.txt", 1, "text/plain")]));
+        Assert.True(t.Conn.Enqueue(bad, Priority.Control));
+        Assert.IsType<CloseReason.ProtocolError>(await Kit.Within(t.Conn.Closed));
     }
 }

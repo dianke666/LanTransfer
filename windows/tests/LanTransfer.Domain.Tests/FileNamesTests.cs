@@ -84,4 +84,123 @@ public sealed class FileNamesTests
         // D1 补充的保留名
         Assert.Subset(inputs, new HashSet<string> { "COM0", "lpt0.log", "COM\u00B9.txt", "com\u00B2.log", "LPT\u00B3", "CONIN$", "conout$.txt" });
     }
+
+    // ---- AU-M3：超长名称成批截短 ----
+
+    /// <summary>原来的 L 循环（逐个删除码点），作为对照；输入不含 S0–S2 会改动的字符。</summary>
+    private static string ReferenceLoop(string s2, FsProfile profile)
+    {
+        var ext0 = s2[NameText.ExtensionStart(s2)..];
+        var name = s2;
+        while (true)
+        {
+            var before = name;
+            if (profile == FsProfile.Windows)
+            {
+                name = name.TrimEnd(' ', '.');
+            }
+
+            if (name is "" or "." or "..")
+            {
+                name = FileNameSanitizer.Fallback(Now) + ext0;
+            }
+
+            if (profile == FsProfile.Windows && NameText.IsReserved(name))
+            {
+                name = "_" + name;
+            }
+
+            if (!NameText.Fits(name, profile))
+            {
+                var e = NameText.ExtensionStart(name);
+                var stem = name[..e];
+                var ext = name[e..];
+                name = NameText.CodePoints(stem) > 1 ? NameText.DropLastCodePoint(stem) + ext : stem + NameText.DropLastCodePoint(ext);
+            }
+
+            if (name == before)
+            {
+                return name;
+            }
+        }
+    }
+
+    [Fact]
+    public void AU_M3_long_names_give_the_same_result_as_removing_code_points_one_by_one()
+    {
+        var rnd = new Random(20261217);
+        string[] pool = ["a", "Z", " ", ".", "中", "\uD83D\uDE00", "C", "O", "N", "1", "é"];
+        string[] heads = ["", "CON", "con ", "LPT1", "COM\u00B9", ".", " "];
+        string Piece(int n)
+        {
+            var sb = new StringBuilder();
+            for (var i = 0; i < n; i++)
+            {
+                sb.Append(pool[rnd.Next(pool.Length)]);
+            }
+
+            return sb.ToString();
+        }
+
+        static string Run(int n, string c) => string.Concat(Enumerable.Repeat(c, n));
+
+        for (var round = 0; round < 400; round++)
+        {
+            var stem = heads[rnd.Next(heads.Length)] + rnd.Next(4) switch
+            {
+                0 => Piece(rnd.Next(400, 1600)),
+                1 => Run(rnd.Next(400, 1200), " ") + Piece(rnd.Next(0, 5)),
+                2 => Piece(rnd.Next(0, 3)) + Run(rnd.Next(500, 1500), "中"),
+                _ => Piece(rnd.Next(0, 300)),
+            };
+            var ext = rnd.Next(5) switch
+            {
+                0 => string.Empty,
+                1 => ".txt",
+                2 => "." + Run(rnd.Next(400, 1200), " ") + Piece(rnd.Next(0, 3)),
+                3 => "." + Piece(rnd.Next(200, 1400)).Replace('.', '_'),
+                _ => "." + Piece(rnd.Next(0, 20)).Replace('.', '_') + Run(rnd.Next(0, 700), "."),
+            };
+            var name = stem + ext;
+            foreach (var p in new[] { FsProfile.Android, FsProfile.Windows })
+            {
+                Assert.Equal(ReferenceLoop(name, p), FileNameSanitizer.Sanitize(name, p, Now));
+            }
+        }
+    }
+
+    [Fact]
+    public void AU_M3_a_name_with_a_million_characters_is_handled_within_two_seconds_and_fits()
+    {
+        var huge = new string('中', 1_000_000) + "." + new string('e', 1_000_000);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var a = A(huge);
+        var w = W(huge);
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2_000, $"took {sw.ElapsedMilliseconds} ms");
+        Assert.True(NameText.Fits(a, FsProfile.Android));
+        Assert.True(NameText.Fits(w, FsProfile.Windows));
+        Assert.Equal(ReferenceLoop("中." + new string('e', 600), FsProfile.Android), a);
+    }
+
+    [Fact]
+    public void AU_L5_bidi_controls_become_underscores_display_matches_and_sanitizing_twice_is_stable()
+    {
+        char[] bidi = ['\u061C', '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u2066', '\u2067', '\u2068', '\u2069'];
+        foreach (var c in bidi)
+        {
+            Assert.True(FileNameSanitizer.IsBidiControl(c));
+            var raw = $"a{c}b.txt";
+            Assert.Equal("a_b.txt", A(raw));
+            Assert.Equal("a_b.txt", W(raw));
+            Assert.Equal(A(raw), A(A(raw)));
+            Assert.Equal(W(raw), W(W(raw)));
+            Assert.Equal("a_b.txt", FileNameSanitizer.DisplayName(raw));
+        }
+
+        Assert.False(FileNameSanitizer.IsBidiControl('\u200D'));
+        Assert.False(FileNameSanitizer.IsBidiControl('\u2065'));
+        Assert.False(FileNameSanitizer.IsBidiControl('\u202F'));
+        Assert.Equal("报告.pdf", FileNameSanitizer.DisplayName("报告.pdf"));
+    }
 }

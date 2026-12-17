@@ -541,9 +541,10 @@ public static class TransferReducer
                         effects.Add(new Fx.DeleteTemp(f.Index));
                     }
 
+                    // 重新传输：上一次改名前记下的最终名称作废（AU-D17）
                     files.Add(f.State.IsTerminal()
                         ? f
-                        : f with { State = FileState.Waiting, Persisted = 0, Size = p.Size ?? f.Size, Mtime = p.Size is not null ? p.Mtime : f.Mtime, Sha256 = null });
+                        : f with { State = FileState.Waiting, Persisted = 0, Size = p.Size ?? f.Size, Mtime = p.Size is not null ? p.Mtime : f.Mtime, Sha256 = null, FinalName = null });
                     break;
             }
         }

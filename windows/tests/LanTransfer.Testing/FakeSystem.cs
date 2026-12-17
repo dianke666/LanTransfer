@@ -196,7 +196,7 @@ public sealed class RecordingNotifier(bool enabled = true) : INotifier
     public void Request(NotifyKey key, string peerName, RequestKind kind, int? fileCount) =>
         Show(key, new NotifyEvent.Request(key, peerName, kind, fileCount));
 
-    public void Problem(NotifyKey key, string peerName, string? fileName, string status) =>
+    public void Problem(NotifyKey key, DeviceId peer, string peerName, string? fileName, string status) =>
         Show(key, new NotifyEvent.Problem(key, peerName, fileName, status));
 
     public void Progress(TransferId task, string peerName, string fileName, int percent) =>

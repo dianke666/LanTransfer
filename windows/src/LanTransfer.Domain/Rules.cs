@@ -103,6 +103,12 @@ public sealed class PairingTokenRegistry(IRng rng)
     /// <summary>当前令牌已失效（或从未 Issue）→ 调用方在 2 s 内重新 Issue（8.7）。使用中不算失效。</summary>
     public bool NeedsRefresh(long nowMono) => _current is null || !IsUsable(nowMono);
 
+    /// <summary>
+    /// 离开二维码界面：当前令牌立即作废，之后的校验一律失败（AU-L18）。正在进行的扫码配对（已校验通过）不受影响，
+    /// 仍可 MarkUsed / Release。再次进入二维码界面时重新 Issue。
+    /// </summary>
+    public void Revoke() => _current = null;
+
     private bool IsUsable(long nowMono) => !_used && _failures < MaxFailures && nowMono - _issuedAt < LifetimeMs;
 }
 

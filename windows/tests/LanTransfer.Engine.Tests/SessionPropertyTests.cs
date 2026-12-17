@@ -105,9 +105,12 @@ public sealed class SessionPropertyTests
                 b.Trusts(a, key: c.BKeyOk ? a.PublicKey : wrongForA);
             }
 
+            // AU-L16：A 不信任 B（intent 为 PAIR），B 却保存了 A 的设备 ID 与另一把公钥：B 拒绝这次配对并提示公钥不一致
+            var bRejectsPairing = !c.Self && !c.ATrustsB && c.BTrustsA && !c.BKeyOk;
+            var shown = b.Manager.InboundFailures.FirstAsync(Kit.Ct);
             var r = await Kit.Within(a.Manager.OpenAsync(new Target.Address(ifB.Address, b.Port)));
             PendingConnection? inbound;
-            if (r is OpenResult.Pairing)
+            if (r is OpenResult.Pairing && !bRejectsPairing)
             {
                 // A 发出 msg3 即返回；B 处理 msg3、交出配对连接在线程池上进行，机器繁忙时可能晚于固定的 20 ms：等它出现
                 inbound = await Kit.Within(b.Manager.PendingInbound.ReadAsync(Kit.Ct).AsTask());
@@ -140,6 +143,15 @@ public sealed class SessionPropertyTests
             else if (c.ATrustsB)
             {
                 Assert.True(new OpenResult.Failed(new OpenFailure.NotTrusted()) == r, clue);
+            }
+            else if (bRejectsPairing)
+            {
+                var pairing = Assert.IsType<OpenResult.Pairing>(r);
+                Assert.Equal(Intent.Pair, pairing.Connection.Intent);
+                await Kit.Within(pairing.Connection.Closed);
+                Assert.Equal(new OpenFailure.KeyMismatch("A"), (await Kit.Within(shown)).Failure);
+                Assert.Null(inbound);
+                Assert.Equal(wrongForA, b.Trust.Get(a.Id)!.PublicKey);
             }
             else
             {

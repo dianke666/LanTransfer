@@ -10,7 +10,7 @@
 | `src/LanTransfer.Platform.Windows/` | `net10.0-windows10.0.19041.0` | SQLite M2 存储、DPAPI 身份、JSON 设置、局域网传输、Win32 无损剪贴板、Shell 定位、防火墙管理、单实例/防休眠与 Windows App SDK 通知 |
 | `src/LanTransfer.App/` | `net10.0-windows10.0.19041.0` | Fluent Win11 现代 WPF 应用（浅/深/跟随系统主题、沉浸式暗色标题栏、托盘、自定义中文对话框与无损选区复制） |
 | `tools/LanTransfer.PeerCli/` | `net10.0` | 命令行对端骨架（供后续跨端自动化互通测试使用） |
-| `tests/` | — | Protocol (59) / Domain (111) / Engine (136) / Platform.Windows (9) 共 315 项测试与共享测试库 `LanTransfer.Testing` |
+| `tests/` | — | Protocol (69) / Domain (111) / Engine (188) / Platform.Windows (32) 共 400 项测试与共享测试库 `LanTransfer.Testing` |
 | `installer/` | — | Inno Setup 6 安装脚本（`LanTransfer.iss`）与完整简体中文语言文件（`Languages/ChineseSimplified.isl`） |
 
 各组件与 Kotlin 侧同名镜像（C# 使用 PascalCase）。

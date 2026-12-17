@@ -65,6 +65,7 @@ import com.lantransfer.app.ui.theme.LocalLanColors
 import com.lantransfer.app.ui.theme.MonoTextStyle
 import com.lantransfer.domain.Collapse
 import com.lantransfer.domain.Direction
+import com.lantransfer.domain.FileNameSanitizer
 import com.lantransfer.domain.FileState
 import com.lantransfer.domain.SizeFormatter
 import com.lantransfer.domain.SourceRef
@@ -609,7 +610,7 @@ private fun TransferTaskCard(
                     Spacer(Modifier.width(7.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = f.finalName ?: f.originalName,
+                            text = FileNameSanitizer.displayName(f.finalName ?: f.originalName),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textPrimary,
                             maxLines = 1,

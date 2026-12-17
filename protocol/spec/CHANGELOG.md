@@ -18,4 +18,8 @@
 
 ### 1.0 规范澄清（不改变线上格式）
 
+- 文件名处理（接收方本地规则，不影响线上格式）：S2 另外把双向控制字符 U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069 替换为 "_"（需求 16.5）。`filename-sanitizer.json` 新增 2 条向量。iOS 实现尚未跟进，iOS 的向量一致性测试会在这 2 条上失败。
+- HandshakeIdentity 的 display_name：接收方只检查码点数 1–32，控制字符原样保留，与 Discovery_Announcement 一致（规范 6）。此前规范写的是“不含控制字符”，三端实现一直只检查码点数（AU-D2）。
+- Pending 阶段的限制写入规范 12：单帧载荷 64 KiB、最多 32 条消息、R 只在等待时接受 PAIR_COMPLETE。三端实现早已如此（iOS 按尚未读取的消息数计算 32 条上限，Android、Windows 按已交付的消息数），此前只写在设计文档中（AU-D3）。
+- intent 为 PAIR / QR_PAIR 时，I 的设备 ID 已是 R 的 Trusted_Device、公钥却不一致：R 直接关闭连接（规范 12，AU-L16）。此前 R 会进入配对流程，用户接受后替换保存的公钥。iOS 尚未跟进。
 - FILE_OFFER、RESUME_STATE、RESUME_PLAN 的 `files` 列表元素数上限为 1000：`count` 超过 1000 时在解析元素之前即为 `MalformedPayload` 并关闭连接（规范 2.3、9.5）。此前文本把文件数超过 1000 写成回复 INVALID_OFFER 的语义错误；文件数为 0 仍是语义错误，回复 INVALID_OFFER。

@@ -187,13 +187,18 @@ public sealed class TransferPropertyTests
                     senders[victim].Engine.Cancel(ids[victim]!.Value);
                     break;
                 case 3:
-                    await w.B.AwaitAsync(l => l.Any(v => v.Task.Files.Any(f => f.Persisted > 0)));
+                {
+                    // 断开前 B 必须已收到 A 的两个 Offer：只等“任意任务已有数据”时，那可能是 C 的任务，
+                    // A 的 Offer 若还没送到，B 永远不会有这个任务，下面的等待只能超时
+                    var fromA = new[] { ids[0]!.Value, ids[1]!.Value };
+                    await w.B.AwaitAsync(l => fromA.All(i => l.Any(v => v.Id == i)) && l.Any(v => v.Task.Files.Any(f => f.Persisted > 0)));
                     foreach (var conn in w.Net.Connections.Where(x => x.ClientHost == "A"))
                     {
                         conn.Reset();
                     }
 
                     break;
+                }
             }
 
             var affected = fault == 3 ? new HashSet<int> { 0, 1 } : [victim];
@@ -334,7 +339,8 @@ public sealed class TransferPropertyTests
             var clue = $"kinds=[{string.Join(", ", kinds)}]";
             var unfinished = ids.Count(x => x.Kind != 3);
             var completedNames = w.B.Received().Keys.ToHashSet();
-            Assert.True(unfinished == w.B.Engine.UnfinishedCount.Value, clue);
+            // Publish 先更新 Tasks、再更新 UnfinishedCount：看到任务状态后，计数可能还差一步才更新
+            await Kit.WaitUntilAsync(() => w.B.Engine.UnfinishedCount.Value == unfinished, $"UnfinishedCount={w.B.Engine.UnfinishedCount.Value} 期望 {unfinished} {clue}");
             await w.B.Engine.AbandonAllAsync();
             Assert.IsType<StoreResult.Ok>(w.B.History.ClearAll());
             foreach (var (k, id) in ids)

@@ -14,6 +14,7 @@ import com.lantransfer.engine.ports.NotifyKey
 import com.lantransfer.engine.ports.WriteResult
 import com.lantransfer.engine.testing.NotifyEvent
 import com.lantransfer.protocol.Bytes
+import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.MessageId
 import com.lantransfer.protocol.StrictUtf8
@@ -384,6 +385,43 @@ class TextServiceTest : FunSpec({
                     w.a.history.findText(w.b.d.id, it).shouldNotBeNull().status shouldBe TextStatus.DELIVERED
                 }
                 w.b.items(w.a.d) shouldHaveSize 5
+            }
+        }
+
+        test("AU-M6：启动恢复与新消息都只在内存中保留每个对端最新的 500 条、正文合计不超过上限") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                fun id(i: Int) = MessageId(Bytes16.of(ByteArray(16).also { it[0] = (i shr 8).toByte(); it[1] = i.toByte(); it[15] = 0x5A }))
+                // 在监听方 B 上恢复与 A 的 600 条历史
+                val base = TextRecord(0, w.a.d.id, "A", id(0), Direction.RECEIVE, Bytes.of(utf8("x")), 1_000, RecordTime(1_000, 480), TextStatus.RECEIVED)
+                repeat(600) { i -> w.b.history.appendText(base.copy(messageId = id(i), textUtf8 = Bytes.of(utf8("m$i")))) }
+                w.b.service.restoreOnStartup()
+                val items = w.b.items(w.a.d)
+                items.size shouldBe TextService.MAX_CONVERSATION_ITEMS
+                items.first().text shouldBe "m100"
+                items.last().text shouldBe "m599"
+                // 历史中更早的文字仍可按原文取出
+                w.b.service.originalText(w.a.d.id, id(0)) shouldBe "m0"
+                // 新收到的消息同样受上限约束
+                sentId(w.a.service.send(w.b.d.id, "new"))
+                runCurrent()
+                w.b.items(w.a.d).size shouldBe TextService.MAX_CONVERSATION_ITEMS
+                w.b.items(w.a.d).last().text shouldBe "new"
+            }
+        }
+
+        test("AU-M6：正文合计超过上限时只保留最新的若干条") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val big = "a".repeat(1024 * 1024 - 1)
+                repeat(5) { i ->
+                    w.a.history.appendText(TextRecord(0, w.b.d.id, "B", messageIdOf(40 + i), Direction.RECEIVE, Bytes.of(utf8(big + i)), 1_000, RecordTime(1_000, 480), TextStatus.RECEIVED))
+                }
+                w.a.service.restoreOnStartup()
+                // 4 条约 1 MiB 的正文正好在 4 MiB 码元以内，第 5 条（最早的）不保留
+                w.a.items(w.b.d).map { it.text.last() } shouldBe listOf('1', '2', '3', '4')
             }
         }
 

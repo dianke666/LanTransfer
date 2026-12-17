@@ -258,6 +258,56 @@ public sealed class SessionManagerTests
     }
 
     [Fact]
+    public async Task AU_L17_trusted_device_tries_the_last_successful_address_first_and_falls_back_to_the_other()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var nobody = new SocketAddr(Ipv4.Of(192, 168, 1, 77), p.B.Port);
+
+        // 公告地址错误（无人应答），最近成功地址正确：连接成功
+        p.A.AddressBook[p.B.Id] = nobody;
+        p.A.Trust.RecordAddress(p.B.Id, p.B.Address.Ip, p.B.Address.Port);
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+        await Kit.Within(p.A.Manager.CloseAsync(p.B.Id, SessionCloseReason.Normal).ContinueWith(_ => 0, TaskScheduler.Default));
+        await Kit.WaitUntilAsync(() => p.A.Manager.Sessions.Value.Count == 0, "closed");
+
+        // 最近成功地址失效，公告地址正确：回退到公告地址，连接成功
+        p.A.AddressBook[p.B.Id] = p.B.Address;
+        p.A.Trust.RecordAddress(p.B.Id, nobody.Ip, nobody.Port);
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+    }
+
+    [Fact]
+    public async Task AU_D16_shutdown_closes_handshakes_in_progress_and_no_session_is_registered_afterwards()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var silent = new List<ITcpConn>();
+        for (byte i = 0; i < 3; i++)
+        {
+            silent.Add(await RawConnectAsync(p, $"s{i}", (byte)(210 + i)));
+        }
+
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == 3, "handshakes in progress");
+        await Kit.Within(p.B.Manager.ShutdownAsync(SessionCloseReason.Background).ContinueWith(_ => 0, TaskScheduler.Default));
+
+        // 不等 10 s 握手到期：停止时立即关闭（读到的只有前导或什么都没有，随后是 EOF）
+        foreach (var c in silent)
+        {
+            await ReadToEndAsync(c);
+        }
+
+        await Kit.WaitUntilAsync(() => p.B.Manager.PreTrustCount == 0, "slots released");
+        Assert.IsType<OpenResult.Failed>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+        Assert.Empty(p.B.Manager.Sessions.Value);
+
+        // 重新开始监听后照常建立
+        p.B.Listen();
+        p.A.Knows(p.B);
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+    }
+
+    [Fact]
     public async Task Address_attempt_failing_after_msg2_leaves_no_stale_attempt_for_the_peer()
     {
         var clock = new FakeClock();
@@ -513,6 +563,20 @@ public sealed class SessionManagerTests
         Assert.Equal(new OpenFailure.KeyMismatch("A"), (await Kit.Within(shown)).Failure);
     }
 
+    [Fact]
+    public async Task AU_L16_inbound_pairing_from_a_trusted_id_with_another_key_is_closed_reported_and_keeps_the_key()
+    {
+        var p = new Pair2();
+        var oldKey = Kit.KeyPairOf(98).PublicKey;
+        p.B.Trusts(p.A, key: oldKey);
+        var shown = p.B.Manager.InboundFailures.FirstAsync(Kit.Ct);
+        var mine = Assert.IsType<OpenResult.Pairing>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Address(IfB.Address, p.B.Port), Intent.Pair))).Connection;
+        Assert.Equal(new OpenFailure.KeyMismatch("A"), (await Kit.Within(shown)).Failure);
+        await Kit.Within(mine.Closed);
+        Assert.False(p.B.Manager.PendingInbound.TryRead(out _));
+        Assert.Equal(oldKey, p.B.Trust.Get(p.A.Id)!.PublicKey);
+    }
+
     // ---- 扫码目标 ----
 
     [Fact]
@@ -702,10 +766,11 @@ public sealed class SessionManagerTests
         var p = new Pair2();
         p.MutualTrust();
         var armed = 1;
-        // decide() 读取信任之后立即删除，模拟并发的解除配对
+        var reads = 0;
+        // Decide() 读取信任之后立即删除，模拟并发的解除配对。第 1 次读取是 OpenDeviceAsync 取最近成功地址（AU-L17），第 2 次在 Decide() 中
         p.A.Trust.AfterGet = id =>
         {
-            if (id == p.B.Id && Interlocked.Exchange(ref armed, 0) == 1)
+            if (id == p.B.Id && Interlocked.Increment(ref reads) == 2 && Interlocked.Exchange(ref armed, 0) == 1)
             {
                 p.A.Trust.Delete(id);
             }

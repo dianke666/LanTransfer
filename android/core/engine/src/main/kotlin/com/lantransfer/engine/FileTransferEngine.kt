@@ -1,10 +1,12 @@
 package com.lantransfer.engine
 
+import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.Direction
 import com.lantransfer.domain.FileNameSanitizer
 import com.lantransfer.domain.FileState
 import com.lantransfer.domain.FsProfile
 import com.lantransfer.domain.InterruptReason
+import com.lantransfer.domain.NameCollisionResolver
 import com.lantransfer.domain.OfferPrecheck
 import com.lantransfer.domain.PrecheckDecision
 import com.lantransfer.domain.Progress
@@ -16,6 +18,7 @@ import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.TaskState
 import com.lantransfer.domain.TempFileSelector
 import com.lantransfer.domain.TempRef
+import com.lantransfer.domain.TextRules
 import com.lantransfer.domain.TransferEffect
 import com.lantransfer.domain.TransferEvent
 import com.lantransfer.domain.TransferFile
@@ -132,6 +135,9 @@ class FileTransferEngine(
 
     /** 已结束的任务，按结束的先后顺序（T6：超过 settledKept 时移出最早结束的）。 */
     private val settled = LinkedHashSet<TransferId>()
+
+    /** 每个对端、每种拒绝原因（空间不足、目录不可用）最近一次记录“预检拒绝”任务的时刻（AU-M4），只在 actor 内访问。 */
+    private val lastPrecheckRecord = HashMap<Pair<DeviceId, OfferDecision>, Long>()
 
     /** 每个对端最近发出过的任务 / 文件通知（R7）：任务移出内存时不清除，删除会话时全部撤销。 */
     private val notifiedKeys = HashMap<DeviceId, LinkedHashSet<NotifyKey>>()
@@ -282,7 +288,18 @@ class FileTransferEngine(
         /** 接收方：上一次的写盘协程已结束、它的结果都已回到 actor，可以读取文件列表并重算哈希（T5）。 */
         class ResumeCapture(val id: TransferId, val attempt: Any, val session: Session) : Cmd
 
-        class ResumeStateReady(val id: TransferId, val attempt: Any, val session: Session, val states: List<ResumeFileState>, val digests: Map<Int, PrefixDigest>) : Cmd
+        /** [recovered]：按记录的最终名称找回、已改名但还没记为完成的文件（index → 提交结果，AU-D17）。 */
+        class ResumeStateReady(
+            val id: TransferId,
+            val attempt: Any,
+            val session: Session,
+            val states: List<ResumeFileState>,
+            val digests: Map<Int, PrefixDigest>,
+            val recovered: Map<Int, CommitResult.Ok> = emptyMap(),
+        ) : Cmd
+
+        /** 写盘协程改名之前请 actor 把最终名称写进任务记录；[ack] 为 false 时不再提交（AU-D17）。 */
+        class PlanCommit(val id: TransferId, val index: Int, val name: String, val ack: CompletableDeferred<Boolean>) : Cmd
 
         class ResumeTimeout(val id: TransferId, val attempt: Any) : Cmd
 
@@ -358,6 +375,12 @@ class FileTransferEngine(
         /** 接收方正在为这条 Session 准备 RESUME_STATE；同一 Session 上重复的 RESUME_REQUEST 等它准备好后一并回复。 */
         var preparingOn: Session? = null
 
+        /**
+         * 本机（接收方）发出 RESUME_STATE 的 Session；收到对应的 RESUME_PLAN 后清空（AU-L21）。
+         * 只接受对本机 RESUME_STATE 的回复：写入失败等中断之后，对方不能不经续传请求直接发计划让任务恢复写入。
+         */
+        var resumeStateSentOn: Session? = null
+
         /** 已知的临时文件前缀哈希（index → 哈希状态）：临时文件长度不变时续传不再从头重算（T1）。 */
         val digests = HashMap<Int, PrefixDigest>()
 
@@ -422,6 +445,7 @@ class FileTransferEngine(
             is Cmd.ResumeOpened -> onResumeOpened(cmd)
             is Cmd.ResumeCapture -> onResumeCapture(cmd)
             is Cmd.ResumeStateReady -> onResumeStateReady(cmd)
+            is Cmd.PlanCommit -> onPlanCommit(cmd)
             is Cmd.ResumeTimeout -> entries[cmd.id]?.let { e ->
                 if (e.resumeAttempt === cmd.attempt && e.task.state == TaskState.RESUMING) {
                     // 连接阶段到期：10 s 内未能重新建立 Session，调用方显示无法连接的提示（17.10）；
@@ -507,8 +531,9 @@ class FileTransferEngine(
             id = TransferId(Bytes16.of(rng.nextBytes(16)))
         } while (id in entries)
         val now = clock.wallMs()
+        // 文件名中的孤立代理项无法编码为 UTF-8（AU-L2）：替换为 U+FFFD，否则 FILE_OFFER 编码失败
         val files = cmd.files.mapIndexed { i, (ref, m) ->
-            TransferFile(id, i, 0, m.name, m.size, m.mime, m.mtime, FileState.WAITING, sourceRef = ref)
+            TransferFile(id, i, 0, TextRules.replaceUnpaired(m.name), m.size, m.mime, m.mtime, FileState.WAITING, sourceRef = ref)
         }
         val peer = cmd.session.peer.deviceId
         val task = TransferTask(id, peer, peerName(peer, cmd.session), Direction.SEND, TaskState.OFFERING, null, null, clock.recordTime(), now, files)
@@ -603,12 +628,32 @@ class FileTransferEngine(
     private fun onOffer(session: Session, offer: FileOffer) {
         val peer = session.peer.deviceId
         if (offer.transferId in entries) return // 重复的 Offer
+        // AU-L19：已结束的任务不一定还在内存中，transfer_id 也要和数据库中的记录比对。以前对方重用旧的 transfer_id 时，
+        // 新任务会覆盖数据库中的旧记录（含已接收文件的记录）。正常的发送方每次随机生成，不会重用；与内存中的重复同样忽略
+        if (store.get(offer.transferId) != null) return
+        // AU-M4：同一对端同时等待确认或正在接收的任务数有上限；超出时直接拒绝，不建任务、不写库
+        val active = entries.values.count { it.task.peer == peer && it.task.direction == Direction.RECEIVE && (it.task.state == TaskState.AWAITING_USER || it.task.state.isActive) }
+        if (active >= MAX_ACTIVE_RECEIVES_PER_PEER) {
+            session.send(FileOfferReply(offer.transferId, OfferDecision.REJECT))
+            return
+        }
         val dir = settings.current().receiveDirectory
         val autoAccept = trust.get(peer)?.autoAccept == true
         val decision = OfferPrecheck.decide(offer, storage.probe(dir), storage.freeSpace(dir), autoAccept)
         if (decision is PrecheckDecision.Reject && decision.reply == OfferDecision.INVALID_OFFER) {
             session.send(FileOfferReply(offer.transferId, OfferDecision.INVALID_OFFER)) // 不创建任务（E3）
             return
+        }
+        if (decision is PrecheckDecision.Reject) {
+            // AU-M4：预检拒绝的任务会写库供界面显示；同一对端、同一原因连续发来时每个间隔内只记录 1 个，其余只回复，防止写满存储
+            val now = clock.monotonicMs()
+            val key = peer to decision.reply
+            val last = lastPrecheckRecord[key]
+            if (last != null && now - last < PRECHECK_RECORD_INTERVAL_MS) {
+                session.send(FileOfferReply(offer.transferId, decision.reply))
+                return
+            }
+            lastPrecheckRecord[key] = now
         }
         val files = offer.files.mapIndexed { i, f -> TransferFile(offer.transferId, i, 0, f.name, f.size.toLong(), f.mime, f.mtime, FileState.WAITING) }
         val state = when (decision) {
@@ -719,6 +764,11 @@ class FileTransferEngine(
         // 写盘协程的提交结果晚于断开、取消或新一轮续传到达（T5）：文件已经以最终名称保存，只要它在当前任务中尚未结束，
         // 就按已完成记录（否则续传会把它再收一遍，取消后文件也会留在记录之外）
         val vd = ev as? TransferEvent.VerifyDone ?: return
+        if (vd.outcome is VerifyOutcome.Committed) markCommitted(e, vd)
+    }
+
+    /** 在归约器之外把文件记为已完成（任务不在传输中时到达的提交结果，或续传时找回的文件）。 */
+    private fun markCommitted(e: Entry, vd: TransferEvent.VerifyDone) {
         val committed = vd.outcome as? VerifyOutcome.Committed ?: return
         val pos = e.task.files.indexOfFirst { it.index == vd.index }
         if (pos < 0 || e.task.files[pos].state.isTerminal) return
@@ -728,6 +778,20 @@ class FileTransferEngine(
         e.task = before.copy(files = before.files.toMutableList().also { it[pos] = done })
         e.digests.remove(vd.index)
         afterStep(e, before, vd)
+    }
+
+    /** 把写盘协程选定的最终名称写进任务记录并立即保存（AU-D17）；任务已不在或文件已结束时不再提交。 */
+    private fun onPlanCommit(cmd: Cmd.PlanCommit) {
+        val e = entries[cmd.id]
+        val pos = e?.task?.files?.indexOfFirst { it.index == cmd.index } ?: -1
+        if (e == null || pos < 0 || e.task.files[pos].state.isTerminal) {
+            cmd.ack.complete(false)
+            return
+        }
+        val t = e.task
+        e.task = t.copy(files = t.files.toMutableList().also { it[pos] = it[pos].copy(finalName = cmd.name) })
+        save(e, force = true)
+        cmd.ack.complete(true)
     }
 
     // ---- 续传 ----
@@ -881,14 +945,22 @@ class FileTransferEngine(
         if (e.resumeAttempt !== cmd.attempt || e.task.state != TaskState.RESUMING) return
         val files = e.task.files
         val known = HashMap(e.digests)
+        val dir = e.task.receiveDir
         e.resumeJob = scope.launch(io) {
             val ready = try {
                 val states = ArrayList<ResumeFileState>(files.size)
                 val digests = HashMap<Int, PrefixDigest>()
+                val recovered = HashMap<Int, CommitResult.Ok>()
                 for (f in files) {
                     val u = f.index.toUInt()
                     if (f.state.isTerminal) {
                         states += ResumeFileState(u, if (f.state == FileState.COMPLETED) ResumeFileStatus.COMPLETED else ResumeFileStatus.TERMINAL, 0u)
+                        continue
+                    }
+                    val claimed = dir?.let { claimCommitted(it, f) }
+                    if (claimed != null) {
+                        recovered[f.index] = claimed
+                        states += ResumeFileState(u, ResumeFileStatus.COMPLETED, 0u)
                         continue
                     }
                     val d = f.tempRef?.let { prefixOf(it, known[f.index]) }
@@ -899,7 +971,7 @@ class FileTransferEngine(
                         states += ResumeFileState(u, ResumeFileStatus.PARTIAL, d.length.toULong())
                     }
                 }
-                Cmd.ResumeStateReady(cmd.id, cmd.attempt, cmd.session, states, digests)
+                Cmd.ResumeStateReady(cmd.id, cmd.attempt, cmd.session, states, digests, recovered)
             } catch (x: Exception) {
                 // 本次计算已被取消时照常结束；端口抛出的异常（含 CancellationException）按本次续传失败处理，与续传超时相同（R8）
                 if (x is CancellationException && !isActive) throw x
@@ -907,6 +979,26 @@ class FileTransferEngine(
             }
             inbox.send(ready ?: Cmd.ResumeTimeout(cmd.id, cmd.attempt))
         }
+    }
+
+    /**
+     * 找回已改名、但还没记为完成的文件（AU-D17）：任务记录中有改名前写入的最终名称，接收目录里有这个名称、
+     * 长度与文件大小相同的已提交文件，且临时文件已不在（MediaStore 的临时文件就是最终文件，引用相同时也算）。
+     * 以前续传会把整个文件再收一遍，另存为 “name (1)”。查询失败时按找不到处理。
+     */
+    private fun claimCommitted(dir: DirRef, f: TransferFile): CommitResult.Ok? = try {
+        val planned = f.finalName
+        val found = planned?.let { storage.findCommitted(dir, it) }
+        val temp = f.tempRef
+        when {
+            found == null || found.length != f.size -> null
+            temp != null && temp.value != found.result.storedRef.value && storage.length(temp) != null -> null
+            else -> found.result
+        }
+    } catch (x: CancellationException) {
+        throw x
+    } catch (_: Exception) {
+        null
     }
 
     /** 临时文件 [ref] 全部内容的哈希：长度与已知的哈希状态一致时直接复用，否则从头重算；读不出时为 null（E4：按 NONE 处理）。 */
@@ -931,10 +1023,14 @@ class FileTransferEngine(
         e.preparingOn = null
         e.digests.clear()
         e.digests.putAll(cmd.digests)
+        for ((index, r) in cmd.recovered) {
+            markCommitted(e, TransferEvent.VerifyDone(index, VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)))
+        }
         publish()
         if (!cmd.session.send(ResumeState(e.id, cmd.states))) {
             step(e, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED))
         } else {
+            e.resumeStateSentOn = cmd.session
             armResumeTimer(e, cmd.attempt, timings.resumeStepMs)
         }
     }
@@ -961,6 +1057,7 @@ class FileTransferEngine(
     /** 本机是接收方：收到 RESUME_PLAN。 */
     private fun onResumePlan(e: Entry, session: Session, msg: ResumePlan) {
         if (e.task.direction != Direction.RECEIVE || e.session !== session) return
+        if (e.resumeStateSentOn !== session) return // AU-L21：不是对本机 RESUME_STATE 的回复
         if (e.task.state != TaskState.RESUMING && !(e.task.state == TaskState.INTERRUPTED && session.isOpen)) return
         // start、size 在转换为 Long 之前检查范围：start ≤ size ≤ 单个文件大小上限，否则按协议错误关闭连接（不改变任务状态）
         for (p in msg.files) {
@@ -985,11 +1082,42 @@ class FileTransferEngine(
         e.checkingPrefix = false
         e.resumeDone?.complete(ResumeResult.Started)
         e.resumeDone = null
+        e.resumeStateSentOn = null
         val plan = msg.files.map { ResumePlanEntry(it.fileIndex.toInt(), it.action, it.start.toLong(), it.size?.toLong(), it.mtime) }
+        val noSpace = resumeNeedsMoreSpace(e, plan)
         step(e, TransferEvent.ResumePlanned(plan))
+        if (noSpace) {
+            // AU-L20：按写入失败处理（17.6），对方随即收到 FILE_RESULT(WRITE_FAILED) 并停止发送；释放空间后可再次“继续”
+            e.task.files.firstOrNull { !it.state.isTerminal }?.let { step(e, TransferEvent.WriteFailed(it.index, RESUME_NO_SPACE)) }
+            return
+        }
         val rx = e.receiver ?: return
         for (p in plan) if (p.action == ResumeAction.CONTINUE) rx.startOf[p.index] = p.start
         advanceWire(e, rx, 0)
+    }
+
+    /**
+     * 续传计划还要写入的字节数是否超过接收目录的可用空间（AU-L20）。RESTART 可以改变文件大小（17.5），最大到 1 TiB，
+     * 以前接收方不重新检查空间。RESTART 会先删除原临时文件，其长度计入可用空间。无法获知可用空间时不检查（同 14.3 的预检）。
+     */
+    private fun resumeNeedsMoreSpace(e: Entry, plan: List<ResumePlanEntry>): Boolean {
+        val dir = e.task.receiveDir ?: return false
+        val free = storage.freeSpace(dir) ?: return false
+        var need = 0L
+        var reclaim = 0L
+        for (p in plan) {
+            val f = e.task.files.firstOrNull { it.index == p.index } ?: continue
+            if (f.state.isTerminal) continue
+            when (p.action) {
+                ResumeAction.SKIP -> Unit
+                ResumeAction.CONTINUE -> need += (f.size - minOf(p.start, f.size)).coerceAtLeast(0)
+                ResumeAction.RESTART -> {
+                    need += p.size ?: f.size
+                    reclaim += f.tempRef?.let { storage.length(it) } ?: 0L
+                }
+            }
+        }
+        return need > free + reclaim
     }
 
     // ---- 取消与放弃 ----
@@ -1221,6 +1349,7 @@ class FileTransferEngine(
      * 不再被其他未结束任务引用的 .txt 缓存，撤销它们的系统通知。已收到的文件保留。
      */
     private fun forgetPeerNow(peer: DeviceId) {
+        lastPrecheckRecord.keys.removeAll { it.first == peer }
         val mine = entries.values.filter { it.peer == peer }
         mine.forEach { if (!it.task.state.isTerminal) localCancel(it, TransferCancelReason.USER) }
         for (e in mine) {
@@ -1303,7 +1432,7 @@ class FileTransferEngine(
                     }
                 }
                 FileState.READ_FAILED, FileState.CHECKSUM_FAILED, FileState.WRITE_FAILED -> {
-                    notifier.problem(NotifyKey.File(t.transferId, f.index), name, f.originalName, f.state.name)
+                    notifier.problem(NotifyKey.File(t.transferId, f.index), t.peer, name, f.originalName, f.state.name)
                     rememberNotified(t.peer, NotifyKey.File(t.transferId, f.index))
                     e.filesNotified += f.index
                 }
@@ -1312,7 +1441,7 @@ class FileTransferEngine(
         }
         if (before.state != t.state && t.state == TaskState.INTERRUPTED) {
             val file = t.files.firstOrNull { !it.state.isTerminal }?.originalName
-            notifier.problem(NotifyKey.Transfer(t.transferId), name, file, "INTERRUPTED:${t.interrupt?.reason?.name}")
+            notifier.problem(NotifyKey.Transfer(t.transferId), t.peer, name, file, "INTERRUPTED:${t.interrupt?.reason?.name}")
             rememberNotified(t.peer, NotifyKey.Transfer(t.transferId))
             e.transferNotified = true
         }
@@ -1750,18 +1879,32 @@ class FileTransferEngine(
             val ok = persisted == c.size && Bytes.of(md!!.digest()) == c.sha256
             val ref = temp!!
             closeWriter()
-            val outcome = if (!ok) {
-                VerifyOutcome.ChecksumMismatch
-            } else {
-                when (val r = storage.commit(ref, c.name)) {
+            val outcome = if (!ok) VerifyOutcome.ChecksumMismatch else commitPlanned(c, ref)
+            post(TransferEvent.VerifyDone(c.index, outcome))
+        }
+
+        /**
+         * 改名之前先选定最终名称、写进任务记录（经 actor 保存到数据库），再按这个名称不覆盖地改名（AU-D17）。
+         * 进程在改名之后、“已完成”写库之前被结束时，续传按记录的名称找回文件（claimCommitted），不再整个重收。
+         * 名称在改名前被占用时换下一个序号。
+         */
+        private suspend fun commitPlanned(c: WriteCmd.Verify, ref: TempRef): VerifyOutcome {
+            var startAt = 1
+            repeat(MAX_COMMIT_ATTEMPTS) {
+                val name = NameCollisionResolver.resolve(c.name, profile, exists = { storage.exists(dir, it) }, startAt = startAt)
+                val ack = CompletableDeferred<Boolean>()
+                inbox.send(Cmd.PlanCommit(id, c.index, name, ack))
+                if (!ack.await()) return VerifyOutcome.CommitFailed("任务已结束")
+                when (val r = storage.commitAs(ref, name)) {
                     is CommitResult.Ok -> {
                         committed += c.index
-                        VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)
+                        return VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)
                     }
-                    is CommitResult.Failed -> VerifyOutcome.CommitFailed(r.detail)
+                    CommitResult.NameTaken -> startAt++
+                    is CommitResult.Failed -> return VerifyOutcome.CommitFailed(r.detail)
                 }
             }
-            post(TransferEvent.VerifyDone(c.index, outcome))
+            return VerifyOutcome.CommitFailed("重名冲突次数过多")
         }
 
         private fun closeWriter() {
@@ -1819,5 +1962,17 @@ class FileTransferEngine(
 
         /** 每个对端记下的通知键数上限（R7）。 */
         const val NOTIFIED_KEYS_PER_PEER = 500
+
+        /** 同一对端同时等待确认或正在接收（含续传中）的任务数上限（AU-M4）。 */
+        const val MAX_ACTIVE_RECEIVES_PER_PEER = 16
+
+        /** 同一对端、同一拒绝原因两次记录“预检拒绝”任务之间的最短间隔（AU-M4）。 */
+        const val PRECHECK_RECORD_INTERVAL_MS = 60_000L
+
+        /** 提交时换名称重试的次数上限（AU-D17），与平台实现的不覆盖改名一致。 */
+        const val MAX_COMMIT_ATTEMPTS = 256
+
+        /** 续传时空间不足的写入失败说明（AU-L20），显示为“写入失败：存储空间不足”。 */
+        const val RESUME_NO_SPACE = "存储空间不足"
     }
 }

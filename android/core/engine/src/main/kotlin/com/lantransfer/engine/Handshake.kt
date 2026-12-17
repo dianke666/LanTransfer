@@ -18,7 +18,11 @@ import com.lantransfer.protocol.ProtocolVersion
 import com.lantransfer.protocol.RecordCipher
 import com.lantransfer.protocol.Role
 import com.lantransfer.protocol.X25519KeyPair
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 
 // 连接前导与 Noise_XX 握手（设计 C1.5、C1.6，规范第 5、6 节）。握手消息在 TCP 上封装为 len:u16 ‖ noise_message。
 
@@ -77,6 +81,42 @@ internal suspend fun <T> withDeadline(clock: Clock, deadlineMs: Long, block: sus
     return withTimeoutOrNull(remaining) { Timed.Value(block()) } ?: Timed.Expired
 }
 
+/**
+ * 握手看门狗（AU-M2）：到 [deadlineMs] 后再过 [graceMs] 仍未结束时关闭 [conn]，并按超时失败。
+ *
+ * [withDeadline] 靠协程取消实现超时，但 Android 套接字的读写是阻塞调用，取消打断不了它；只有关闭套接字才能让它返回。
+ * 看门狗比截止时刻晚 [graceMs]：可取消的读取（Windows、测试传输）先由 [withDeadline] 按 NoVersionResponse / Timeout 正常结束，
+ * 看门狗来不及触发；阻塞的读取被看门狗关闭后返回，[withDeadline] 此时已超时，同样得到 Expired，失败原因不变。
+ */
+internal suspend fun guardHandshake(
+    conn: TcpConn,
+    clock: Clock,
+    deadlineMs: Long,
+    graceMs: Long = HANDSHAKE_WATCHDOG_GRACE_MS,
+    block: suspend () -> HandshakeOutcome,
+): HandshakeOutcome = coroutineScope {
+    // 0 进行中，1 已结束，2 看门狗已关闭连接；两者只有一方能把状态从 0 改走，成功的握手不会被误关
+    val state = AtomicInteger(0)
+    val watchdog = launch {
+        delay(maxOf(0L, deadlineMs - clock.monotonicMs()) + graceMs)
+        if (state.compareAndSet(0, 2)) conn.close()
+    }
+    try {
+        val outcome = block()
+        when {
+            state.compareAndSet(0, 1) -> outcome
+            // 看门狗已关闭连接：保留握手自己给出的失败原因（NoVersionResponse / Timeout）；连接已关，不能再当作成功
+            outcome is HandshakeOutcome.Failed -> outcome
+            else -> HandshakeOutcome.Failed(OpenFailure.Timeout)
+        }
+    } finally {
+        watchdog.cancel()
+    }
+}
+
+/** 看门狗比握手截止时刻晚触发的时间。 */
+internal const val HANDSHAKE_WATCHDOG_GRACE_MS = 500L
+
 /** 本机在握手中出示的身份。 */
 internal class LocalIdentity(val deviceId: DeviceId, val keyPair: X25519KeyPair, val displayName: String, val deviceType: DeviceType)
 
@@ -110,6 +150,18 @@ internal object Handshake {
      * 前导在 [deadlineMs] 前未完成报 NoVersionResponse，之后的步骤超时报 Timeout。
      */
     suspend fun initiate(
+        conn: TcpConn,
+        local: LocalIdentity,
+        keys: EphemeralKeySource,
+        clock: Clock,
+        deadlineMs: Long,
+        version: ProtocolVersion,
+        decide: (PeerIdentity) -> Msg2Decision,
+    ): HandshakeOutcome = guardHandshake(conn, clock, deadlineMs) {
+        initiateUnguarded(conn, local, keys, clock, deadlineMs, version, decide)
+    }
+
+    private suspend fun initiateUnguarded(
         conn: TcpConn,
         local: LocalIdentity,
         keys: EphemeralKeySource,
@@ -163,6 +215,17 @@ internal object Handshake {
      * 前导 magic 不符、对方提前关闭报 ProtocolError（静默关闭）；版本不兼容、握手认证失败需要在接收方提示（E1）。
      */
     suspend fun respond(
+        conn: TcpConn,
+        local: LocalIdentity,
+        keys: EphemeralKeySource,
+        clock: Clock,
+        deadlineMs: Long,
+        version: ProtocolVersion,
+    ): HandshakeOutcome = guardHandshake(conn, clock, deadlineMs) {
+        respondUnguarded(conn, local, keys, clock, deadlineMs, version)
+    }
+
+    private suspend fun respondUnguarded(
         conn: TcpConn,
         local: LocalIdentity,
         keys: EphemeralKeySource,

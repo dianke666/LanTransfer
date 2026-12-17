@@ -24,7 +24,7 @@ public partial class IncomingOfferDialog : Window
         TitleText.Text = UiText.LabelIncomingOfferFrom(t.PeerName);
         var total = t.Files.Sum(f => f.Size);
         SummaryText.Text = $"{UiText.LabelFileCount(t.Files.Count)} · {UiText.LabelTotalSize(SizeFormatter.Format(total))}";
-        FileList.ItemsSource = t.Files.Select(f => new { Name = f.OriginalName, SizeText = SizeFormatter.Format(f.Size) }).ToList();
+        FileList.ItemsSource = t.Files.Select(f => new { Name = FileNameSanitizer.DisplayName(f.OriginalName), SizeText = SizeFormatter.Format(f.Size) }).ToList();
         Closing += (_, _) =>
         {
             if (!_decided)

@@ -284,6 +284,25 @@ class PairingServiceTest : FunSpec({
             }
         }
 
+        test("AU-L18：离开二维码界面后令牌立即作废，再次进入时生成新令牌") {
+            runTest {
+                val w = World(this)
+                val shown = ArrayList<QrScreenState>()
+                val job = backgroundScope.launch { w.b.service.qrScreen().collect { shown += it } }
+                runCurrent()
+                val text = (shown.last() as QrScreenState.Showing).text
+                job.cancel()
+                runCurrent()
+                w.a.service.pairByQr(text) shouldBe PairingOutcome.Done(PairingResult.TOKEN_INVALID)
+                runCurrent()
+                w.b.d.trust.get(w.a.d.id).shouldBeNull()
+                w.b.showQr()
+                runCurrent()
+                w.b.lastQr.text shouldNotBe text
+                w.a.service.pairByQr(w.b.lastQr.text) shouldBe PairingOutcome.Done(PairingResult.SUCCESS)
+            }
+        }
+
         test("令牌不符、超过 5 min、失败 5 次都使令牌失效，二维码随之刷新（8.6、8.9）") {
             runTest {
                 val w = World(this)

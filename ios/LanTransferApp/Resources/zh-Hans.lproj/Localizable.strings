@@ -205,6 +205,7 @@
 "dialog_clear_history_title" = "确认清空记录";
 "dialog_clear_history" = "将删除本机全部传输记录，已接收的文件不受影响。";
 "dialog_clear_history_unfinished" = "另有 %1$@ 个未完成的传输任务将被一并取消。";
+"toast_settings_save_failed" = "设置保存失败，请重试。";
 "notify_text_title" = "来自“%1$@”的新文字";
 "notify_file_done_title" = "已接收来自“%1$@”的文件";
 "notify_pair_req_title" = "收到配对请求";

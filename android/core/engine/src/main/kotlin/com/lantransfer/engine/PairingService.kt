@@ -209,33 +209,38 @@ class PairingService(
         var shownPort: Int? = null
         var shownName: String? = null
         var shown: QrScreenState? = null
-        while (true) {
-            val ips = AddressRules.qrAddressList(network.interfaces.value.toList())
-            val port = listenPort()
-            val name = displayName()
-            val next: QrScreenState? = if (ips.isEmpty() || port == null) {
-                QrScreenState.NoNetwork.takeIf { shown != it }
-            } else {
-                val now = clock.monotonicMs()
-                val refresh = shown !is QrScreenState.Showing || ips != shownIps || port != shownPort || name != shownName ||
-                    synchronized(tokens) { tokens.needsRefresh(now) }
-                if (refresh) {
-                    val token = synchronized(tokens) { tokens.issue(now) }
-                    val fp = Bytes.of(Fingerprint.of(identity.keyPair.publicKey.toByteArray()))
-                    val payload = QrPayload(identity.deviceId, name, ips.map { it.bits }, port, fp, token.value)
-                    QrScreenState.Showing(QrCodec.encode(payload), payload)
+        // 收集结束（离开二维码界面）时作废令牌（AU-L18）：以前令牌在离开后仍有效，最长 5 min 内可以不经确认被配对
+        try {
+            while (true) {
+                val ips = AddressRules.qrAddressList(network.interfaces.value.toList())
+                val port = listenPort()
+                val name = displayName()
+                val next: QrScreenState? = if (ips.isEmpty() || port == null) {
+                    QrScreenState.NoNetwork.takeIf { shown != it }
                 } else {
-                    null
+                    val now = clock.monotonicMs()
+                    val refresh = shown !is QrScreenState.Showing || ips != shownIps || port != shownPort || name != shownName ||
+                        synchronized(tokens) { tokens.needsRefresh(now) }
+                    if (refresh) {
+                        val token = synchronized(tokens) { tokens.issue(now) }
+                        val fp = Bytes.of(Fingerprint.of(identity.keyPair.publicKey.toByteArray()))
+                        val payload = QrPayload(identity.deviceId, name, ips.map { it.bits }, port, fp, token.value)
+                        QrScreenState.Showing(QrCodec.encode(payload), payload)
+                    } else {
+                        null
+                    }
                 }
+                if (next != null) {
+                    shown = next
+                    shownIps = ips
+                    shownPort = port
+                    shownName = name
+                    emit(next)
+                }
+                delay(QR_CHECK_MS)
             }
-            if (next != null) {
-                shown = next
-                shownIps = ips
-                shownPort = port
-                shownName = name
-                emit(next)
-            }
-            delay(QR_CHECK_MS)
+        } finally {
+            synchronized(tokens) { tokens.revoke() }
         }
     }
 

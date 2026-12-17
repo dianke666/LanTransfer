@@ -267,6 +267,36 @@
       }
     },
     {
+      "name": "双向控制字符伪装扩展名",
+      "input": "invoice‮fdp.exe",
+      "now": "2025-01-01T09:30:05",
+      "android": "invoice_fdp.exe",
+      "windows": "invoice_fdp.exe",
+      "steps": {
+        "android": [
+          "S2"
+        ],
+        "windows": [
+          "S2"
+        ]
+      }
+    },
+    {
+      "name": "全部双向控制字符",
+      "input": "a؜b‎c‏d‪e‫f‬g‭h⁦i⁧j⁨k⁩.txt",
+      "now": "2025-01-01T09:30:05",
+      "android": "a_b_c_d_e_f_g_h_i_j_k_.txt",
+      "windows": "a_b_c_d_e_f_g_h_i_j_k_.txt",
+      "steps": {
+        "android": [
+          "S2"
+        ],
+        "windows": [
+          "S2"
+        ]
+      }
+    },
+    {
       "name": "255 字节的中文名称",
       "input": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
       "now": "2025-01-01T09:30:05",

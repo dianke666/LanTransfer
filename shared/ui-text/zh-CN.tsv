@@ -219,11 +219,11 @@ dialog_clear_history	将删除本机全部传输记录，已接收的文件不�
 dialog_clear_history_unfinished	另有 {count} 个未完成的传输任务将被一并取消。	20.11	暂定	both	存在未完成任务时的补充说明
 dialog_exit_transfer_title	仍有传输进行中，确认退出？	21.5	原文	windows	托盘退出确认标题
 dialog_exit_transfer_desc	退出后，进行中的任务将标记为“已中断”并保留临时文件，下次打开后可点击继续。	21.5	暂定	windows	托盘退出确认说明
-dialog_open_executable_title	打开可执行文件	19.4	暂定	windows	打开可执行类文件前的确认标题
-dialog_open_executable_desc	“{name}”是可执行文件，打开后会直接运行其中的程序。请只打开来源可信的文件。	19.4	暂定	windows	打开可执行类文件前的确认正文
-btn_open_anyway	仍要打开	19.4	暂定	windows	确认打开可执行类文件
+dialog_open_executable_title	打开可执行文件	19.12	暂定	windows	打开可执行类文件前的确认标题
+dialog_open_executable_desc	“{name}”是可执行文件，打开后会直接运行其中的程序。请只打开来源可信的文件。	19.12	暂定	windows	打开可执行类文件前的确认正文
+btn_open_anyway	仍要打开	19.12	暂定	windows	确认打开可执行类文件
 dialog_no_file_manager	没有可打开目录的文件管理器，完整路径：{path}	19.3	暂定	android	Android 无文件管理器提示
-toast_share_temporary_access	{count} 个文件过大或存储空间不足，未能保存副本。请在发送完成前保持本应用运行，否则可能无法继续传输。	A8	暂定	android	系统分享的文件只有临时读权限且未复制时的提示
+toast_share_temporary_access	{count} 个文件过大或存储空间不足，未能保存副本。请在发送完成前保持本应用运行，否则可能无法继续传输。	14.11	暂定	android	系统分享的文件只有临时读权限且未复制时的提示
 guide_bg_title	允许后台运行	C6.5	暂定	android	后台运行引导标题
 guide_bg_intro_xiaomi	小米手机可能在后台暂停传输，请完成以下设置：	C6.5	暂定	android	小米引导简介
 guide_bg_intro_generic	为避免后台传输被系统暂停，请允许本应用不受电池优化限制。	C6.5	暂定	android	通用引导简介
@@ -235,7 +235,7 @@ btn_guide_autostart	允许自启	C6.5	暂定	android	引导按钮：小米自启
 btn_guide_done	知道了	C6.5	暂定	android	引导确认按钮
 notify_bg_blocked_title	后台传输可能被系统暂停	21.1	暂定	android	系统禁止启动前台服务时的通知标题
 notify_bg_blocked_body	系统未允许本应用在后台保持连接，点击返回应用继续	21.1	暂定	android	系统禁止启动前台服务时的通知正文
-toast_settings_save_failed	设置保存失败，请重试。	C6.5	暂定	android	设置项写入失败提示
+toast_settings_save_failed	设置保存失败，请重试。	C6.5	暂定	both	设置项写入失败提示
 error_temp_incomplete	已接收的部分不完整，无法从中断处继续	17.6	暂定	android	续传时临时文件短于续传位置
 toast_send_unexpected_error	发生意外错误，请重试。	C6.5	暂定	android	发送或传输操作遇到意外异常
 settings_background_run	后台运行设置	C6.5	暂定	android	设置中的引导常驻入口

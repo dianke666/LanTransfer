@@ -71,7 +71,13 @@ public abstract record CommitResult
     public sealed record Ok(string FinalName, string FullPath, StoredFileRef StoredRef) : CommitResult;
 
     public sealed record Failed(string Detail) : CommitResult;
+
+    /// <summary><see cref="IReceiveStorage.CommitAs"/>：目标名称已被占用，调用方换下一个名称（AU-D17）。</summary>
+    public sealed record NameTaken : CommitResult;
 }
+
+/// <summary>接收目录中已保存的文件及其长度（AU-D17：续传时认领已改名、尚未记为完成的文件）。</summary>
+public sealed record CommittedFile(CommitResult.Ok Result, long Length);
 
 /// <summary>源文件元数据：名称不含路径；无法识别类型时 Mime 为 application/octet-stream（14.4、14.9）。</summary>
 public sealed record SourceMeta(string Name, long Size, long? Mtime, string Mime, bool IsDirectory)
@@ -109,6 +115,15 @@ public interface IReceiveStorage
 
     /// <summary>内部做重名处理和不覆盖重命名。</summary>
     CommitResult Commit(TempRef temp, string sanitizedName);
+
+    /// <summary>
+    /// 按 <paramref name="finalName"/> 不覆盖地重命名，不做重名处理；名称已被占用时返回 <see cref="CommitResult.NameTaken"/>（AU-D17）。
+    /// 引擎先选定名称并写入任务记录，再调用它，进程在改名之后被结束时，续传能按记录的名称找回文件。
+    /// </summary>
+    CommitResult CommitAs(TempRef temp, string finalName);
+
+    /// <summary>接收目录 <paramref name="dir"/> 中名为 <paramref name="finalName"/>、已提交（不是临时文件）的文件；不存在时为 null（AU-D17）。</summary>
+    CommittedFile? FindCommitted(DirRef dir, string finalName);
 
     bool Delete(TempRef temp);
 

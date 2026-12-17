@@ -172,7 +172,7 @@ HandshakeIdentity（Struct）：
 | tag | 名称 | 类型 | 必需 | 约束 | 引入 |
 |---|---|---|---|---|---|
 | 1 | device_id | Bytes[16] | 是 | | 1.0 |
-| 2 | display_name | String | 是 | 接收方按显示名称规则（1–32 个码点、不含控制字符）检查 | 1.0 |
+| 2 | display_name | String | 是 | 1–32 个码点；接收方只检查码点数，控制字符原样保留（与 Discovery_Announcement 相同，需求 23.2） | 1.0 |
 | 3 | device_type | Enum | 是 | 1 = Android，2 = Windows，3 = iOS | 1.0 |
 | 4 | intent | Enum | msg3 中必需，msg2 中不得出现 | 1 = SESSION，2 = PAIR，3 = QR_PAIR | 1.0 |
 
@@ -468,13 +468,18 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
 
 ## 12 Session 规则
 
-- **待定阶段**：握手完成后连接处于 Pending 状态，直到 R 发送 SESSION_RESULT(ACCEPTED)，或点选配对、扫码配对完成。这一阶段只允许 SESSION_RESULT、SESSION_CLOSE、HEARTBEAT、PAIR_* 和 QR_PAIR_* 消息。收到其他消息（TEXT、FILE_* 等）时，回复 SESSION_RESULT(NOT_TRUSTED) 并关闭连接，不显示、不保存、不创建任何文件（需求 10.4）。
+- **待定阶段**：握手完成后连接处于 Pending 状态，直到 R 发送 SESSION_RESULT(ACCEPTED)，或点选配对、扫码配对完成。这一阶段只允许 SESSION_RESULT、SESSION_CLOSE、HEARTBEAT、PAIR_* 和 QR_PAIR_* 消息。收到其他消息（TEXT、FILE_* 等）时，回复 SESSION_RESULT(NOT_TRUSTED) 并关闭连接，不显示、不保存、不创建任何文件（需求 10.4）。另有以下限制，违反时按协议错误关闭连接，不回复：
+  - 帧头的类型不在上述白名单中时，收齐帧头即按上一条处理，不缓存载荷；
+  - 单帧载荷不超过 64 KiB（白名单中最大的配对消息只有几十字节），收齐帧头即检查；
+  - 最多交付 32 条消息（HEARTBEAT 与 SESSION_CLOSE 不计），合法的配对过程只需要几条；
+  - R 只在配对状态机等待 PAIR_COMPLETE 时接受它（点选配对中已发出 PAIR_DECISION(ACCEPTED)，或扫码配对中已发出 QR_PAIR_RESULT(OK)）；其他时候收到 PAIR_COMPLETE，例如仍在等待用户确认时，按协议错误关闭。
 - **intent = SESSION**：R 检查 I 的设备 ID 与公钥，回复 SESSION_RESULT：
   - ACCEPTED：I 是 R 的 Trusted_Device 且公钥一致；
   - NOT_TRUSTED：I 不是 R 的 Trusted_Device；
   - KEY_MISMATCH：I 的设备 ID 是 Trusted_Device，但公钥不一致；
   - DUPLICATE：与 I 之间已有保留的 Session（见下条）。
   除 ACCEPTED 外，R 发送后关闭连接。
+- **intent = PAIR / QR_PAIR**：I 的设备 ID 已是 R 的 Trusted_Device、公钥却不一致时，R 直接关闭连接，不发送任何配对消息，并提示安全警告（需求 9.4）。
 - **每个对端只保留 1 个 Session**：以对端设备 ID 为键。双方同时发起连接时，保留发起方设备 ID（按字节无符号比较）较小的那个连接；另一个连接回复 SESSION_RESULT(DUPLICATE) 或发送 SESSION_CLOSE(DUPLICATE) 后关闭。应用消息只在保留的 Session 上发送。
 - **心跳**：连续 5 s 没有发送任何 Frame 时，发送 1 次 HEARTBEAT。连续 15 s 没有收到任何 Frame 时，判定 Session 断开，原因为“对方无响应”（需求 18.5、18.6）。
 - **断开检测**：读到 EOF 或收到 RST，判定为“连接被对方关闭”；Session 所在的本地接口消失，判定为“本机网络已断开”。两者都在 2 s 内生效（需求 18.8）。

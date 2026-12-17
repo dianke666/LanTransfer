@@ -41,10 +41,20 @@ class LocalNetworkGuard(private val transport: Transport, private val network: N
     /** 入站连接的本地接口（按本地地址查找）；来源不是该接口子网内的私有地址时返回 null（2.9），调用方立即关闭。 */
     fun acceptInbound(conn: TcpConn): InboundRoute? {
         val ifaces = network.interfaces.value
-        val via = ifaces.firstOrNull { it.address == conn.local.ip }
+        val local = conn.local.ip
+        val via = ifaces.firstOrNull { it.address == local }
+        // AU-L14：本地地址已知、却不属于任何局域网接口（例如经 VPN 的虚拟接口进来）时拒绝。监听套接字绑定通配地址，
+        // 以前此时退回“任一接口的子网包含来源即可”，来源地址恰好在局域网子网内的 VPN 连接会被接受。
+        // 只有拿不到本地地址（0.0.0.0）时才退回按来源判断
+        if (via == null && local != UNSPECIFIED) return null
         return if (AddressRules.acceptsInbound(conn.remote.ip, via, ifaces)) InboundRoute(via) else null
     }
 
     /** 入站连接所在的本地接口；找不到时为 null（此时不做接口消失检测以外的限制）。 */
     data class InboundRoute(val via: LocalInterface?)
+
+    private companion object {
+        /** 拿不到入站连接本地地址时传输层给出的值。 */
+        val UNSPECIFIED = Ipv4(0)
+    }
 }

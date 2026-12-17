@@ -98,6 +98,10 @@ class SessionPropertiesTest : FunSpec({
                 val wrongForA = keyPairOf(91).publicKey
                 if (c.aTrustsB) a.trusts(b, key = if (c.aKeyOk) b.publicKey else wrongForB)
                 if (c.bTrustsA) b.trusts(a, key = if (c.bKeyOk) a.publicKey else wrongForA)
+                // AU-L16：A 不信任 B（intent 为 PAIR），B 却保存了 A 的设备 ID 与另一把公钥：B 拒绝这次配对并提示公钥不一致
+                val bRejectsPairing = !c.self && !c.aTrustsB && c.bTrustsA && !c.bKeyOk
+                val shown = backgroundScope.async { b.manager.inboundFailures.first() }
+                runCurrent()
                 val r = a.manager.open(Target.Address(ifB.address, b.port))
                 runCurrent()
                 val inbound = withTimeoutOrNull(1) { b.manager.pendingInbound.first() }
@@ -117,6 +121,14 @@ class SessionPropertiesTest : FunSpec({
                             b.trust.get(a.id)!!.publicKey shouldBe wrongForA
                         }
                         c.aTrustsB -> r shouldBe OpenResult.Failed(OpenFailure.NotTrusted)
+                        bRejectsPairing -> {
+                            val pairing = r.shouldBeInstanceOf<OpenResult.Pairing>().connection
+                            pairing.intent shouldBe Intent.PAIR
+                            pairing.closed.await()
+                            shown.await().failure shouldBe OpenFailure.KeyMismatch("A")
+                            inbound.shouldBeNull()
+                            b.trust.get(a.id)!!.publicKey shouldBe wrongForA
+                        }
                         else -> {
                             r.shouldBeInstanceOf<OpenResult.Pairing>().connection.intent shouldBe Intent.PAIR
                             inbound.shouldNotBeNull().intent shouldBe Intent.PAIR

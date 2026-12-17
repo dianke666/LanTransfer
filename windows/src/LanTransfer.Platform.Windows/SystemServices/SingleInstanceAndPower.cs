@@ -1,11 +1,9 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using LanTransfer.Domain;
-using Microsoft.Win32.SafeHandles;
 
 namespace LanTransfer.Platform.Windows.SystemServices;
 
@@ -30,22 +28,17 @@ public sealed class CryptoRng : IRng
 /// 单实例互斥体与命名管道唤醒（设计 Architecture、C7.5）：
 /// 保证当前用户会话的桌面上只运行一个 LanTransfer 实例；再次启动或通知激活时唤醒主窗口。
 /// 互斥体在 Local\ 命名空间（按会话隔离），唤醒管道名称同样带会话号和用户 SID，并限定只有当前用户能创建和连接。
-/// 另外创建一个 Global\ 标记互斥体，只供安装程序（AppMutex）检测其他会话中正在运行的实例，不参与单实例判断。
+/// 不创建 Global\ 命名对象（AU-L8）：任何本地用户都能抢先创建同名对象，让安装和卸载程序一直认为程序在运行。
+/// 安装程序按程序路径查找其他会话中的实例。
 /// </summary>
 public sealed class SingleInstance : IDisposable
 {
     public const string MutexName = @"Local\LanTransfer.SingleInstance";
 
-    /// <summary>跨会话的运行标记，安装程序 AppMutex 同时检测它与 <see cref="MutexName"/>。</summary>
-    public const string GlobalMarkerName = @"Global\LanTransfer.SingleInstance";
-
     /// <summary>管道监听连续失败的次数达到该值后停止监听（之后再次启动的实例无法唤醒本实例，但不再空转重试）。</summary>
     private const int MaxListenFailures = 10;
 
-    private const uint Synchronize = 0x00100000;
-
     private Mutex? _mutex;
-    private SafeWaitHandle? _globalMarker;
     private CancellationTokenSource? _cts;
 
     /// <summary>唤醒管道名称：按会话号和用户 SID 区分，不同用户或会话的实例互不干扰。</summary>
@@ -61,7 +54,6 @@ public sealed class SingleInstance : IDisposable
         }
 
         _mutex = m;
-        _globalMarker = CreateGlobalMarker();
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _ = Task.Run(() => ListenLoopAsync(onMessage, ct), CancellationToken.None);
@@ -150,51 +142,11 @@ public sealed class SingleInstance : IDisposable
         return $"LanTransfer.SingleInstance.{session}.{sid}";
     }
 
-    /// <summary>
-    /// 创建（或打开已存在的）Global\ 标记互斥体。安全描述符只允许所有用户 SYNCHRONIZE（安装程序以 OpenMutex(SYNCHRONIZE) 检测，
-    /// 其他会话中的实例也能打开同一对象），SYSTEM 与管理员完全控制。失败时返回 null，不影响单实例功能。
-    /// </summary>
-    private static SafeWaitHandle? CreateGlobalMarker()
-    {
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;WD)", 1, out var sd, out _))
-        {
-            return null;
-        }
-
-        try
-        {
-            var sa = new SecurityAttributes
-            {
-                Length = Marshal.SizeOf<SecurityAttributes>(),
-                SecurityDescriptor = sd,
-                InheritHandle = 0,
-            };
-            var handle = CreateMutexExW(ref sa, GlobalMarkerName, 0, Synchronize);
-            if (handle.IsInvalid)
-            {
-                handle.Dispose();
-                return null;
-            }
-
-            return handle;
-        }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            _ = LocalFree(sd);
-        }
-    }
-
     public void Dispose()
     {
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
-        _globalMarker?.Dispose();
-        _globalMarker = null;
         if (_mutex is not null)
         {
             try
@@ -208,24 +160,6 @@ public sealed class SingleInstance : IDisposable
             _mutex.Dispose();
             _mutex = null;
         }
-    }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string stringSecurityDescriptor, uint revision, out IntPtr securityDescriptor, out uint securityDescriptorSize);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeWaitHandle CreateMutexExW(ref SecurityAttributes mutexAttributes, string name, uint flags, uint desiredAccess);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr LocalFree(IntPtr hMem);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityAttributes
-    {
-        public int Length;
-        public IntPtr SecurityDescriptor;
-        public int InheritHandle;
     }
 }
 

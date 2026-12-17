@@ -225,6 +225,7 @@ public enum UiText: Sendable {
     public static var dialogClearHistoryTitle: String { lookup("dialog_clear_history_title") }
     public static var dialogClearHistory: String { lookup("dialog_clear_history") }
     public static func dialogClearHistoryUnfinished(count: Any) -> String { format("dialog_clear_history_unfinished", [String(describing: count) as NSString]) }
+    public static var toastSettingsSaveFailed: String { lookup("toast_settings_save_failed") }
     public static func notifyTextTitle(peer: Any) -> String { format("notify_text_title", [String(describing: peer) as NSString]) }
     public static func notifyFileDoneTitle(peer: Any) -> String { format("notify_file_done_title", [String(describing: peer) as NSString]) }
     public static var notifyPairReqTitle: String { lookup("notify_pair_req_title") }

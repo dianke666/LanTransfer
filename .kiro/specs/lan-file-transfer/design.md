@@ -594,6 +594,7 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
 #### C1.11 Session 规则
 
 - **待定阶段**：握手完成后，连接处于 Pending 状态，直到出现 SESSION_RESULT(ACCEPTED)，或配对、扫码配对完成。这一阶段只允许 SESSION_RESULT、PAIR_* 和 QR_PAIR_* 消息。收到 TEXT、FILE_* 等消息时，回复 `SESSION_RESULT(NOT_TRUSTED)` 并关闭连接，不显示、不保存、不创建任何文件（10.4）。
+- **入站配对与已保存的公钥**：intent 为 PAIR 或 QR_PAIR 的入站连接，如果对方的设备 ID 已是 Trusted_Device、出示的公钥却与保存的不同，R 直接关闭连接，并按公钥不一致显示安全警告（9.4、10.6），不交给配对服务，也不出现配对确认框。否则用户接受后，保存的公钥会被替换。要与该设备重新配对，需先在本机解除旧配对（AU-L16）。
 - **每个对端只保留 1 个 Session**：`SessionManager` 以对端设备 ID 为键，对同一对端的并发打开请求合并为一次。双方同时发起连接时，保留发起方设备 ID（按字节比较）较小的那个连接；另一个连接回复 `SESSION_RESULT(DUPLICATE)` 或发送 `SESSION_CLOSE(DUPLICATE)` 后关闭。应用消息只在注册成功的 Session 上发送。
 - **心跳**：连续 5 s 没有发送任何帧时，发送 1 次 HEARTBEAT（18.5）。连续 15 s 没有收到任何帧时，判定 Session 断开，原因为“对方无响应”（18.6）。
 - **主动断开检测**：读到 EOF 或收到 RST，判定为“连接被对方关闭”；Session 所在的本地接口从 NetworkMonitor 中消失，判定为“本机网络已断开”。两者都在 2 s 内生效（18.8）。
@@ -700,7 +701,7 @@ object NameCollisionResolver {
 
 - S0：每个 Unpaired_Surrogate 替换为 "_"。线上收到的名称已经过 StrictUtf8 校验，这一步只是保证对任意 String 都有定义（16.10）。
 - S1：只保留最后一个 "/" 或 "\" 之后的部分，结果为 "." 或 ".." 时视为空（16.4）。
-- S2：`\ / : * ? " < > |`、U+0000–U+001F、U+007F 各替换为 1 个 "_"（16.5）。记下此时的扩展名 ext₀，供回退名使用。
+- S2：`\ / : * ? " < > |`、U+0000–U+001F、U+007F，以及双向控制字符 U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069 各替换为 1 个 "_"（16.5）。双向控制字符会让 “invoice\u202Efdp.exe” 显示成 “invoiceexe.pdf”；界面显示对端提供的原始名称时也用 `FileNameSanitizer.displayName` 做同样的替换。记下此时的扩展名 ext₀，供回退名使用。
 - L：循环执行以下规则，直到一整轮没有任何变化：
   1. （WINDOWS）去除末尾连续的空格和 "."（16.7）；
   2. 结果为空、"." 或 ".." 时，改为 `file_YYYYMMDD_HHMMSS` + ext₀（16.9）；
@@ -847,6 +848,10 @@ sealed interface OpenFailure {
 - 时间预算：Device/Address 目标从调用起共用一个 10 s 截止时间，覆盖 TCP、前导、握手和 SESSION_RESULT（6.5、7.11、9.8、14.10、17.10）；Qr 目标每个候选地址 5 s。前导阶段超时报 `NoVersionResponse`（24.9）。
 - 同一对端的并发 open 合并为同一个 `Deferred` / `Task`；双方同时发起时按 C1.11 去重，结果只注册 1 个 Session。
 - 握手中对方出示的设备 ID 等于本机时报 `SelfConnection`（6.9）。可信设备名称与保存的不同时，在认证完成后更新 TrustStore（9.6）。
+- 注册前再次确认信任：接收方处理 intent = SESSION、发起方收到 `SESSION_RESULT(ACCEPTED)` 时，注册 Session 之前再读一次 TrustStore。信任已删除或公钥不一致时不注册；发起方此时以 `SESSION_CLOSE(UNPAIRED)` 关闭并报 `Unreachable`。
+  - 信任在 SessionManager 的锁外读取。读之前记下 close epoch（每次按对端关闭 Session 时在锁内加 1），进入注册临界区时 epoch 未变就采用读到的记录，变了就在锁内重读。
+  - 解除配对先删除信任、再按对端关闭 Session，所以与注册并发的解除配对总会被发现：删除早于读取时读到空；关闭早于注册时 epoch 已变、重读为空；关闭晚于注册时它会关闭刚注册的 Session。
+  - 锁内不等待存储：Windows 的 SQLite 读写共用一把锁，长写事务期间不会阻塞 Session 查询。
 - 监听端口依次尝试 42580、42590–42599，最后让系统分配（端口 0）；实际端口用于公告、二维码和主界面显示（5.7、6.1）。全部失败时报 `Failed`（5.9）。
 - UI 根据 `OpenFailure` 选择需求中规定的提示文案；文案和映射表放在 UI 层，引擎层只返回类型。
 
@@ -1002,7 +1007,7 @@ interface SourceFiles {
 ```
 
 - 临时文件不会以最终文件名出现（16.12）。Windows 放在 Receive_Directory 下的隐藏目录 `.lantransfer-tmp\`，与最终文件同卷，因此重命名是原子的。Android 默认目录使用 `IS_PENDING = 1` 的 MediaStore 条目，提交时一并更新 `DISPLAY_NAME` 并清除 pending 标记；SAF 目录使用同目录下的 `.lt-<id>-<n>.part` 文档。
-- Android 的 `SourceRef` 是 content URI，加入列表时调用 `takePersistableUriPermission`，保证应用重启后仍能续传；Windows 的 `SourceRef` 是完整路径。
+- Android 的 `SourceRef` 通常是 content URI，加入列表时调用 `takePersistableUriPermission`，保证应用重启后仍能续传。系统分享传入的文件多数只有临时读权限、不能持久化：不超过 512 MiB 且复制后剩余空间不少于 1 GiB 时复制为私有副本（M4），`SourceRef` 为副本的 `file://` URI；其余仍引用原 URI，并提示用户发送完成前保持应用运行（14.11）。Windows 的 `SourceRef` 是完整路径。
 
 #### C5.3 持久化
 
@@ -1077,7 +1082,7 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 
 - Clipboard（Windows）：在 STA 线程上调用 `OpenClipboard`，被占用时最多重试 1 s（13.9）。写入 `CF_UNICODETEXT` 的同时，再写一份带显式长度的私有格式 `LanTransfer.UnicodeText`；读回时，如果 `CF_UNICODETEXT` 与私有格式在第一个 NUL 之前一致，就以私有格式为准，从而保留 NUL（13.10）。
 - Clipboard（Android）：使用 `ClipData.newPlainText`。Android 10 起后台应用不能读剪贴板，所以读回校验只在前台进行；后台自动复制（13.8）只写入、不读回。
-- FileLocator：Windows 用 `SHOpenFolderAndSelectItems` 定位文件；打开文件直接调用 `ShellExecuteEx`，按返回的错误码判断没有关联程序（返回 `NO_HANDLER`）。打开即会运行程序的类型（.exe、.bat、.cmd、.js、.ps1、.msi 等，以及 PATHEXT 中的扩展名）先弹出确认框，提供“仍要打开”“打开所在位置”“取消”；文件名含双向控制字符、显示的扩展名与真实扩展名不一致的，不询问也不打开，按 `NO_HANDLER` 处理。Android 用 `ACTION_VIEW` + content URI + `FLAG_GRANT_READ_URI_PERMISSION`，`ActivityNotFoundException` 时返回 `NO_HANDLER`；打开目录使用 DocumentsContract 目录 URI，没有能处理的应用时返回 `NO_FILE_MANAGER`（19.3）。
+- FileLocator：Windows 用 `SHOpenFolderAndSelectItems` 定位文件；打开文件直接调用 `ShellExecuteEx`，按返回的错误码判断没有关联程序（返回 `NO_HANDLER`）。打开即会运行程序的类型（.exe、.bat、.cmd、.js、.ps1、.msi 等，以及 PATHEXT 中的扩展名）先弹出确认框（19.12），提供“仍要打开”“打开所在位置”“取消”；文件名含双向控制字符、显示的扩展名与真实扩展名不一致的，不询问也不打开，按 `NO_HANDLER` 处理。Android 用 `ACTION_VIEW` + content URI + `FLAG_GRANT_READ_URI_PERMISSION`，`ActivityNotFoundException` 时返回 `NO_HANDLER`；打开目录使用 DocumentsContract 目录 URI，没有能处理的应用时返回 `NO_FILE_MANAGER`（19.3）。
 - 只有 Windows 宿主使用、引擎层不依赖的平台服务：`FirewallManager`（检查规则、以 `--repair-firewall` 提权修复，3.8）和 `SingleInstance`。它们放在 `LanTransfer.Platform.Windows`，不算端口。
 
 ### C6 Android 平台适配（`android/app`）
@@ -1162,7 +1167,8 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
   - `ShareActivity` 声明 `ACTION_SEND` 和 `ACTION_SEND_MULTIPLE` 两个 intent-filter，mimeType 为 `*/*`，也覆盖 `text/plain`；
   - 带有 `EXTRA_STREAM` 时按文件处理，经 PendingListRules 加入待发送列表，其中的文件夹剔除；
   - 否则把 `EXTRA_TEXT` 原样填入输入框，发送时仍按 12.6 检查；
-  - 用户选定目标设备后，`ShareActivity` 把 URI 放进 `ClipData`，带 `FLAG_GRANT_READ_URI_PERMISSION` 启动 MainActivity 的会话界面，把临时授权转交过去，然后结束自身。
+  - 用户选定目标设备后，`ShareActivity` 把 URI 放进 `ClipData`，带 `FLAG_GRANT_READ_URI_PERMISSION` 启动 MainActivity 的会话界面，把临时授权转交过去，然后结束自身；
+  - MainActivity 把文件加入待发送列表时，拿不到持久化授权的文件按 C5.2 复制为私有副本。复制在 IO 线程进行，并与加入列表在同一把锁内完成，清理副本时不会删掉尚未加入列表的副本。
 - **扫码（8.4、8.8、8.11）**：
   - 使用 CameraX 的 `Preview` + `ImageAnalysis`（`STRATEGY_KEEP_ONLY_LATEST`）；
   - 识别链路：取 Y 平面 → `PlanarYUVLuminanceSource` → `HybridBinarizer` → `QRCodeReader`（只识别 QR 码）→ `QrCodec.decode`；
@@ -1272,8 +1278,9 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 
 - **基本设置**：`MinVersion` 和 `ArchitecturesAllowed` 见 D11。另设 `ArchitecturesInstallIn64BitMode=x64compatible` 和 `PrivilegesRequired=admin`，因为安装到 `{autopf}` 和创建防火墙规则都需要管理员权限。`x64compatible` 也允许在 Windows 11 ARM64（x64 仿真）上安装，但该平台不在测试矩阵内。
 - **语言与系统要求提示（1.6）**：只带 `ChineseSimplified.isl`，设置 `ShowLanguageDialog=no`。在 `[Messages]` 中改写 `WinVersionTooLowError` 和 `OnlyOnTheseArchitectures`，明确写出“需要 Windows 10 版本 1809 及以上的 64 位（x64）系统”。这两项检查都在安装开始前完成，检查不通过时不会执行 `[Run]`，因此不会创建防火墙规则。
+- **安装目录**：固定为 `{autopf}\LanTransfer`（`DisableDirPage=yes`、`UsePreviousAppDir=no`）；用 `/DIR` 指定其他位置时，在 `PrepareToInstall` 中拒绝。卸载时的 `--remove-firewall` 和“修复防火墙规则”会以管理员身份运行安装目录中的程序，安装目录必须是普通用户不可写的位置，否则替换其中的文件即可提权。
 - **快捷方式**：只创建开始菜单快捷方式，不提供开机自启（需求未要求）。
-- **升级**：`AppId` 固定不变。`AppMutex` 指向单实例互斥体，并设置 `CloseApplications=yes`。`%LOCALAPPDATA%\LanTransfer` 中的用户数据不受升级影响（4.2）。
+- **升级**：`AppId` 固定不变。`AppMutex` 指向 `Local\` 单实例互斥体，并设置 `CloseApplications=yes`。其他用户会话中正在运行的实例，由安装和卸载程序在启动时通过 WMI 按完整程序路径查找，找到时提示退出并重试。不使用 `Global\` 命名互斥体：任何本地用户都能抢先创建同名对象，让安装和卸载一直认为程序在运行（AU-L8）。`%LOCALAPPDATA%\LanTransfer` 中的用户数据不受升级影响（4.2）。
 - **卸载**：删除防火墙规则（3.5）。保留 `%LOCALAPPDATA%\LanTransfer` 中的身份、信任列表和传输记录，也保留已接收的文件。
 - **签名**：建议对 exe 和安装包做 Authenticode 签名，减少 SmartScreen 拦截。这属于发布流程的事项。
 
@@ -1720,6 +1727,7 @@ stateDiagram-v2
 | 临时文件：默认目录 | API 29+：MediaStore.Downloads 中 `IS_PENDING = 1` 的条目，`RELATIVE_PATH = Download/LanTransfer/`，`DISPLAY_NAME = lt-<tid>-<n>.part`<br>API 26–28：`Download/LanTransfer/.lantransfer-tmp/<tid>-<n>.part`，目录内放一个 `.nomedia` | `<Receive_Directory>\.lantransfer-tmp\<tid>-<n>.part`，目录设隐藏属性 |
 | 临时文件：用户选择的目录 | SAF：目标目录下的 `.lt-<tid>-<n>.part` | 同上 |
 | “以 .txt 文件发送”的缓存 | `cacheDir/outgoing-text/<随机 hex>/文字_YYYYMMDD_HHMMSS.txt` | `%LOCALAPPDATA%\LanTransfer\cache\outgoing-text\<随机 hex>\文字_YYYYMMDD_HHMMSS.txt` |
+| 系统分享文件的私有副本（14.11） | `filesDir/shared-copies/<随机 hex>/<原文件名>` | 不适用（直接引用原路径） |
 
 `<tid>` 是 transfer_id 的 32 位小写十六进制，`<n>` 是十进制 file_index。缓存文件放在随机命名的子目录里，同一秒内多次“以 .txt 文件发送”也不会冲突，文件名仍然符合 C1.12 的格式。日志不记录文字内容和任何密钥。
 
@@ -1734,6 +1742,7 @@ stateDiagram-v2
   - SAF 目录中只删除 `temp_ref` 已登记在数据库中的文件。用户目录里可能有恰好名为 `.lt-….part` 的已接收文件，按文件名匹配会误删。代价是数据库丢失后，SAF 目录中残留的临时文件不会被自动清理。
 - **“正在进行”的判定**：状态为 RUNNING 或 RESUMING 的任务。INTERRUPTED 任务的临时文件超过 24 h 未写入也会被删除，之后继续时，该文件按 17.5 从第 0 字节重新传输。
 - **缓存清理**：发送任务进入终态后，删除对应的 .txt 缓存子目录；启动时，删除没有被任何未结束发送任务引用的缓存子目录。Android 上缓存文件的 SourceRef 是 `file://` URI，`ContentResolverSourceFiles` 遇到 file scheme 时直接用 `java.io.File` 读取元数据。系统清理 `cacheDir` 后，续传会按 14.7 判定为读取失败。
+- **分享副本清理**：副本放在 `filesDir` 而不是 `cacheDir`，避免系统在空间紧张时清掉未结束任务的源文件。待发送列表、存储中的未结束任务和引擎内存中的未结束任务都不再引用某个副本时，删除它所在的子目录。触发时机：引擎启动、未结束任务引用的源文件集合变化、移出或清空待发送列表、删除会话。读取未结束任务失败时不删除。
 
 ### M5 设置项与默认值
 
@@ -2005,7 +2014,7 @@ stateDiagram-v2
 
 ### Property 41: 信任判定表
 
-对任意（对方设备 ID 是否等于本机、是否为 Trusted_Device、出示公钥是否与保存的一致、对方是否信任本机）的组合，连接结果与判定表一致：等于本机 → SelfConnection；可信且公钥一致 → intent 为 SESSION，对方信任本机时直接建立 Session、不出现任何配对界面，否则为 NotTrusted；任一侧发现公钥不一致 → KeyMismatch，不建立 Session，保存的公钥不变；不可信 → intent 为 PAIR。
+对任意（对方设备 ID 是否等于本机、是否为 Trusted_Device、出示公钥是否与保存的一致、对方是否信任本机）的组合，连接结果与判定表一致：等于本机 → SelfConnection；可信且公钥一致 → intent 为 SESSION，对方信任本机时直接建立 Session、不出现任何配对界面，否则为 NotTrusted；任一侧发现公钥不一致 → KeyMismatch，不建立 Session，保存的公钥不变；不可信 → intent 为 PAIR，但接收方已保存这个设备 ID 且公钥不一致时，接收方关闭连接、提示公钥不一致，不出现配对界面（AU-L16）。
 
 **Validates: Requirements 6.6, 6.7, 6.9, 9.2, 9.4, 9.5**
 

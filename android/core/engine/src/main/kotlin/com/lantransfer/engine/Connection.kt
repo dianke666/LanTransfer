@@ -5,6 +5,7 @@ import com.lantransfer.engine.ports.SocketAddr
 import com.lantransfer.engine.ports.TcpConn
 import com.lantransfer.protocol.DecodeBatch
 import com.lantransfer.protocol.EncodeResult
+import com.lantransfer.protocol.FileOffer
 import com.lantransfer.protocol.FrameDecoder
 import com.lantransfer.protocol.FrameEncoder
 import com.lantransfer.protocol.FrameGate
@@ -17,11 +18,14 @@ import com.lantransfer.protocol.ProtocolMessage
 import com.lantransfer.protocol.ProtocolVersion
 import com.lantransfer.protocol.RecordCipher
 import com.lantransfer.protocol.RecordFeedResult
+import com.lantransfer.protocol.ResumePlan
+import com.lantransfer.protocol.ResumeState
 import com.lantransfer.protocol.Role
 import com.lantransfer.protocol.SessionClose
 import com.lantransfer.protocol.SessionCloseReason
 import com.lantransfer.protocol.SessionResult
 import com.lantransfer.protocol.SessionResultCode
+import com.lantransfer.protocol.Text
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -90,6 +94,9 @@ class Connection internal constructor(
     private val receiveStream = receiveCipher.openStream()
     private val closing = AtomicBoolean(false)
 
+    /** P0、P1 中尚未写出的消息的估算字节数（AU-M5）；只计入队列中的消息，不含文件块源。 */
+    private val queuedBytes = java.util.concurrent.atomic.AtomicLong(0)
+
     @Volatile
     private var lastSentMs = clock.monotonicMs()
 
@@ -106,7 +113,7 @@ class Connection internal constructor(
     /** Pending 阶段已交付的消息数（只在读循环中访问）。 */
     private var pendingDelivered = 0
 
-    private class Outgoing(val message: ProtocolMessage?, val closeAfter: CloseReason?)
+    private class Outgoing(val message: ProtocolMessage?, val closeAfter: CloseReason?, val bytes: Long = 0)
 
     val state: StateFlow<ConnState> get() = stateFlow
 
@@ -133,12 +140,32 @@ class Connection internal constructor(
         completeExpected = true
     }
 
-    /** 入队一条消息；连接正在关闭或已关闭时返回 false。 */
+    /**
+     * 入队一条消息；连接正在关闭或已关闭时返回 false。
+     * 积压超过 [MAX_QUEUED_BYTES] 时以“对方无响应”关闭连接（AU-M5）：对端只发不收时，写出会一直阻塞，
+     * 本机对它每条消息的回复都会堆在队列里，没有上限就会耗尽内存。正常情况下队列很快清空，文字最多积压 10 s（11.6）。
+     */
     fun enqueue(msg: ProtocolMessage, priority: Priority): Boolean {
         if (closing.get()) return false
-        val ok = (if (priority == Priority.CONTROL) p0 else p1).trySend(Outgoing(msg, null)).isSuccess
+        val bytes = approxBytes(msg)
+        if (queuedBytes.addAndGet(bytes) > MAX_QUEUED_BYTES) {
+            queuedBytes.addAndGet(-bytes)
+            terminate(CloseReason.PeerUnresponsive)
+            return false
+        }
+        val ok = (if (priority == Priority.CONTROL) p0 else p1).trySend(Outgoing(msg, null, bytes)).isSuccess
+        if (!ok) queuedBytes.addAndGet(-bytes)
         wake()
         return ok
+    }
+
+    /** 估算一条消息编码后的字节数，只用于积压上限，不需要精确。 */
+    private fun approxBytes(m: ProtocolMessage): Long = MESSAGE_OVERHEAD + when (m) {
+        is Text -> m.text.size.toLong()
+        is FileOffer -> m.files.sumOf { it.name.length * 3L + it.mime.length + MESSAGE_OVERHEAD }
+        is ResumeState -> m.files.size * MESSAGE_OVERHEAD
+        is ResumePlan -> m.files.size * MESSAGE_OVERHEAD
+        else -> 0L
     }
 
     fun attachChunkSource(src: ChunkSource): ChunkSourceHandle {
@@ -303,8 +330,15 @@ class Connection internal constructor(
             }
             val msg = item.message
             if (msg != null && !(msg === Heartbeat && skipHeartbeat())) {
-                val frame = when (val e = FrameEncoder.encode(msg, version)) {
-                    is EncodeResult.Ok -> e.bytes
+                val encoded = try {
+                    FrameEncoder.encode(msg, version)
+                } catch (e: IllegalArgumentException) {
+                    // 消息无法编码（例如含孤立代理项的字符串，AU-L2）：关闭连接，不让写循环异常退出或使进程崩溃
+                    terminate(CloseReason.ProtocolError("cannot encode ${msg.type}"))
+                    return
+                }
+                val frame = when (encoded) {
+                    is EncodeResult.Ok -> encoded.bytes
                     is EncodeResult.PayloadTooLarge -> null // 调用方保证不超限；万一超限只丢弃这一条
                 }
                 if (frame != null) {
@@ -338,8 +372,14 @@ class Connection internal constructor(
     private fun skipHeartbeat(): Boolean = clock.monotonicMs() - lastSentMs < timings.heartbeatMs
 
     private fun nextOutgoing(): Outgoing? {
-        p0.tryReceive().getOrNull()?.let { return it }
-        p1.tryReceive().getOrNull()?.let { return it }
+        p0.tryReceive().getOrNull()?.let {
+            queuedBytes.addAndGet(-it.bytes)
+            return it
+        }
+        p1.tryReceive().getOrNull()?.let {
+            queuedBytes.addAndGet(-it.bytes)
+            return it
+        }
         return pollSources()?.let { Outgoing(it, null) }
     }
 
@@ -379,6 +419,12 @@ class Connection internal constructor(
 
     internal companion object {
         const val READ_BUFFER = 64 * 1024
+
+        /** 发送队列（P0 + P1）积压的估算字节数上限（AU-M5）。 */
+        const val MAX_QUEUED_BYTES = 32L * 1024 * 1024
+
+        /** 估算消息大小时每条消息（及每个列表项）的固定开销。 */
+        const val MESSAGE_OVERHEAD = 64L
 
         /** Pending 阶段最多交付的消息数（HEARTBEAT 与 SESSION_CLOSE 不计）。 */
         const val PENDING_INBOX_LIMIT = 32

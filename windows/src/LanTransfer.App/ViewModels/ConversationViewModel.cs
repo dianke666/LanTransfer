@@ -348,7 +348,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             var f = t.Files[i];
             var fp = i < tv.Files.Count ? tv.Files[i] : new Progress(f.State == FileState.Completed ? 100 : 0, f.Persisted, f.Size, 0, null);
             var row = card.Files[i];
-            row.Name = f.FinalName ?? f.OriginalName;
+            row.Name = FileNameSanitizer.DisplayName(f.FinalName ?? f.OriginalName);
             row.SizeText = SizeFormatter.Format(f.Size);
             row.StatusText = UiTextMapper.FileDisplayStatus(f.State, t.State, t.Direction, t.Interrupt);
             row.Percent = fp.Percent;

@@ -189,8 +189,10 @@ private fun HistoryCard(
                     style = MonoTextStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
                     color = colors.textMuted,
                 )
-                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
-                    Icon(AppIcons.Trash, contentDescription = UiText.btnDelete(ctx), tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                if (item.canDelete) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                        Icon(AppIcons.Trash, contentDescription = UiText.btnDelete(ctx), tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
 

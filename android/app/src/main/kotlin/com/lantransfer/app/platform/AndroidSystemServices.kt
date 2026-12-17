@@ -13,12 +13,16 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.PersistableBundle
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.lantransfer.app.CopyActivity
@@ -26,6 +30,7 @@ import com.lantransfer.app.MainActivity
 import com.lantransfer.app.R
 import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.domain.DirRef
+import com.lantransfer.domain.FileNameSanitizer
 import com.lantransfer.domain.Rng
 import com.lantransfer.domain.StoredFileRef
 import com.lantransfer.engine.ports.AppLifecycle
@@ -37,6 +42,7 @@ import com.lantransfer.engine.ports.LocateResult
 import com.lantransfer.engine.ports.Notifier
 import com.lantransfer.engine.ports.NotifyKey
 import com.lantransfer.engine.ports.RequestKind
+import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.TransferId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -76,8 +82,55 @@ class ProcessLifecycleAppLifecycle : AppLifecycle {
     }
 }
 
-/** Android 剪贴板适配（需求 13.1–13.10）：写入后立即读回逐码点校验。 */
-class AndroidClipboard(private val context: Context) : Clipboard {
+/**
+ * 异常通知的状态代码转为界面文字（AU-D15）。代码由引擎给出：文件状态（READ_FAILED 等）或 "INTERRUPTED:<原因>"。
+ * 未知代码显示为“已中断”。
+ */
+internal fun problemStatusText(ctx: Context, status: String): String = when (status) {
+    "READ_FAILED" -> UiText.statusFileReadFailed(ctx)
+    "CHECKSUM_FAILED" -> UiText.statusFileChecksumFailed(ctx)
+    "WRITE_FAILED" -> UiText.statusFileWriteFailed(ctx)
+    "INTERRUPTED:PEER_UNRESPONSIVE" -> UiText.statusInterruptPeerUnresponsive(ctx)
+    "INTERRUPTED:PEER_CLOSED" -> UiText.statusInterruptPeerClosed(ctx)
+    "INTERRUPTED:LOCAL_NETWORK_LOST" -> UiText.statusInterruptLocalNetworkLost(ctx)
+    "INTERRUPTED:INTEGRITY_FAILED" -> UiText.statusInterruptIntegrityFailed(ctx)
+    "INTERRUPTED:PROTOCOL_ERROR" -> UiText.statusInterruptProtocolError(ctx)
+    "INTERRUPTED:WRITE_FAILED" -> UiText.statusFileWriteFailed(ctx)
+    "INTERRUPTED:APP_EXIT" -> UiText.statusInterruptAppExit(ctx)
+    "INTERRUPTED:APP_KILLED" -> UiText.statusInterruptAppKilled(ctx)
+    else -> UiText.statusTaskInterrupted(ctx)
+}
+
+/** [dir] 在主外部存储 [externalRoot] 之内时，返回外部存储提供方中对应目录的文档 URI，否则返回 null（AU-D14）。 */
+internal fun externalStorageDocumentUri(dir: File, externalRoot: File): Uri? {
+    val rel = runCatching { dir.canonicalFile.relativeToOrNull(externalRoot.canonicalFile) }.getOrNull() ?: return null
+    if (rel.path.startsWith("..")) return null
+    val docId = "primary:" + rel.path.replace(File.separatorChar, '/')
+    return DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_AUTHORITY, docId)
+}
+
+private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
+/** 打开文件时使用的类型：按 [name] 的扩展名查系统的扩展名表，查不到时为任意类型，由用户选择应用（AU-L12）。 */
+internal fun mimeForOpening(name: String?): String =
+    name?.substringAfterLast('.', "")?.takeIf { it.isNotEmpty() }
+        ?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.lowercase()) }
+        ?.takeIf { it.isNotBlank() }
+        ?: "*/*"
+
+/**
+ * Android 剪贴板适配（需求 13.1–13.10）：前台写入后立即读回逐码点校验。
+ * Android 10 起后台应用读不到剪贴板，后台自动复制（13.8）只写入、不读回（设计 C5.4，AU-D13）。
+ * 写入的内容标记为敏感（AU-L15）：系统的剪贴板预览和输入法的剪贴板建议不显示原文，
+ * 传来的文字常是密码、验证码。
+ */
+class AndroidClipboard(
+    private val context: Context,
+    private val isForeground: () -> Boolean = ::processStarted,
+    private val readBack: (ClipboardManager) -> String? = { m ->
+        m.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+    },
+) : Clipboard {
     private val cm by lazy {
         context.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     }
@@ -95,21 +148,35 @@ class AndroidClipboard(private val context: Context) : Clipboard {
 
     override suspend fun writeText(s: String): ClipWrite = withContext(Dispatchers.Main) {
         try {
-            cm.setPrimaryClip(ClipData.newPlainText("LanTransfer", s))
-            val back = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-            if (back == s) ClipWrite.Ok else ClipWrite.Failed
+            val clip = ClipData.newPlainText("LanTransfer", s)
+            clip.description.extras = PersistableBundle().apply { putBoolean(EXTRA_IS_SENSITIVE, true) }
+            cm.setPrimaryClip(clip)
+            if (!isForeground()) return@withContext ClipWrite.Ok
+            if (readBack(cm) == s) ClipWrite.Ok else ClipWrite.Failed
         } catch (_: Throwable) {
             ClipWrite.Failed
         }
+    }
+
+    companion object {
+        /** 即 API 33 的 `ClipDescription.EXTRA_IS_SENSITIVE`；更早的系统上部分输入法也识别这个键。 */
+        const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
+        private fun processStarted(): Boolean =
+            ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     }
 }
 
 /** Android 文件打开与定位（需求 19.1–19.11）。 */
 class AndroidFileLocator(private val context: Context) : FileLocator {
+    /**
+     * [mime] 是对端在 FILE_OFFER 中提供的类型，不用来选择打开方式（AU-L12）：对端可以把任意文件标成另一种类型，
+     * 让它交给与扩展名不符的应用处理。改为按本机保存的文件名的扩展名推断，推断不出时让用户选择应用。
+     */
     override fun openFile(f: StoredFileRef, mime: String): LocateResult {
         val uri = toContentUri(f) ?: return LocateResult.NOT_FOUND
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime.ifBlank { "*/*" })
+            setDataAndType(uri, mimeForOpening(storedName(f, uri)))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return try {
@@ -131,7 +198,7 @@ class AndroidFileLocator(private val context: Context) : FileLocator {
             Uri.parse(f.value)
         } else {
             val parent = File(f.value).parentFile ?: return LocateResult.NO_ACCESS
-            Uri.fromFile(parent)
+            directoryUri(parent)
         }
         return openDirectoryUri(dirUri)
     }
@@ -144,9 +211,18 @@ class AndroidFileLocator(private val context: Context) : FileLocator {
         is DirRef.Tree -> openDirectoryUri(Uri.parse(dir.uri))
         is DirRef.Path -> {
             val f = File(dir.path)
-            if (!f.exists()) LocateResult.NO_ACCESS else openDirectoryUri(Uri.fromFile(f))
+            if (!f.exists()) LocateResult.NO_ACCESS else openDirectoryUri(directoryUri(f))
         }
     }
+
+    /**
+     * 直接路径的目录交给文件管理器时用的 URI（AU-D14）：Android 7 起把 file:// URI 放进 Intent 会抛出
+     * FileUriExposedException，Android 8/9 默认接收目录（直接路径）的“打开所在位置”因此总是失败。
+     * 改用外部存储提供方的文档 URI；目录不在主外部存储中时用 file:// 并由下面的回退处理。
+     */
+    @Suppress("DEPRECATION")
+    private fun directoryUri(dir: File): Uri =
+        externalStorageDocumentUri(dir, Environment.getExternalStorageDirectory()) ?: Uri.fromFile(dir)
 
     private fun openDirectoryUri(uri: Uri): LocateResult {
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -171,6 +247,18 @@ class AndroidFileLocator(private val context: Context) : FileLocator {
             LocateResult.NO_FILE_MANAGER
         }
     }
+
+    /** 本机保存的文件名：content:// 取 DISPLAY_NAME，直接路径取文件名。 */
+    private fun storedName(f: StoredFileRef, uri: Uri): String? =
+        if (f.value.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+        } else {
+            File(f.value).name
+        }
 
     private fun toContentUri(f: StoredFileRef): Uri? {
         if (f.value.startsWith("content://")) {
@@ -256,14 +344,29 @@ class AndroidNotifier(private val context: Context) : Notifier {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val openPi = PendingIntent.getActivity(appCtx, key.hashCode(), openIntent, PI_FLAGS)
-        val notification = NotificationCompat.Builder(appCtx, CHANNEL_CONTENT)
+        val builder = NotificationCompat.Builder(appCtx, CHANNEL_CONTENT)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(UiText.notifyFileDoneTitle(appCtx, peerName))
-            .setContentText(fileName)
+            .setContentText(FileNameSanitizer.displayName(fileName))
             .setAutoCancel(true)
             .setContentIntent(openPi)
-            .build()
-        notifySafe(key, notification)
+        // “打开文件”“打开所在位置”（21.7，AU-D15）：只带任务 ID 与文件序号，由应用从自己的记录中取出文件，
+        // 不把文件引用放进 Intent（MainActivity 是导出的，其他应用也能发来这个动作）
+        (key as? NotifyKey.File)?.let { fk ->
+            builder.addAction(0, UiText.btnOpenFile(appCtx), fileActionPi(ACTION_OPEN_FILE, fk, 0x0F11))
+            builder.addAction(0, UiText.btnRevealInFolder(appCtx), fileActionPi(ACTION_REVEAL_FILE, fk, 0x0F12))
+        }
+        notifySafe(key, builder.build())
+    }
+
+    private fun fileActionPi(action: String, key: NotifyKey.File, salt: Int): PendingIntent {
+        val intent = Intent(appCtx, MainActivity::class.java).apply {
+            this.action = action
+            putExtra(EXTRA_TID_HEX, key.transferId.value.toHex())
+            putExtra(EXTRA_FILE_INDEX, key.index)
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(appCtx, key.hashCode() xor salt, intent, PI_FLAGS)
     }
 
     override fun request(key: NotifyKey, peerName: String, kind: RequestKind, fileCount: Int?) {
@@ -290,11 +393,15 @@ class AndroidNotifier(private val context: Context) : Notifier {
         notifySafe(key, notification)
     }
 
-    override fun problem(key: NotifyKey, peerName: String, fileName: String?, status: String) {
+    override fun problem(key: NotifyKey, peer: DeviceId, peerName: String, fileName: String?, status: String) {
         if (!enabledFlow.value) return
-        val body = if (fileName.isNullOrBlank()) status else "$fileName：$status"
+        // 正文显示状态的中文说明，不显示引擎的内部代码（AU-D15）
+        val text = problemStatusText(appCtx, status)
+        val body = if (fileName.isNullOrBlank()) text else "${FileNameSanitizer.displayName(fileName)}：$text"
+        // 点击后打开与对方的会话（21.10）
         val intent = Intent(appCtx, MainActivity::class.java).apply {
-            action = ACTION_OPEN_HISTORY
+            action = ACTION_OPEN_PEER
+            putExtra(EXTRA_PEER_HEX, peer.value.toHex())
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val pi = PendingIntent.getActivity(appCtx, key.hashCode(), intent, PI_FLAGS)
@@ -332,7 +439,7 @@ class AndroidNotifier(private val context: Context) : Notifier {
     }
 
     override fun progress(task: TransferId, peerName: String, fileName: String, percent: Int) {
-        lastProgressCallback?.invoke(task, peerName, fileName, percent)
+        lastProgressCallback?.invoke(task, peerName, FileNameSanitizer.displayName(fileName), percent)
     }
 
     override fun cancel(key: NotifyKey) {
@@ -383,6 +490,10 @@ class AndroidNotifier(private val context: Context) : Notifier {
         const val ACTION_OPEN_MAIN = "com.lantransfer.app.OPEN_MAIN"
         const val ACTION_OPEN_PEER = "com.lantransfer.app.OPEN_PEER"
         const val ACTION_OPEN_HISTORY = "com.lantransfer.app.OPEN_HISTORY"
+        const val ACTION_OPEN_FILE = "com.lantransfer.app.OPEN_FILE"
+        const val ACTION_REVEAL_FILE = "com.lantransfer.app.REVEAL_FILE"
+        const val EXTRA_TID_HEX = "tid_hex"
+        const val EXTRA_FILE_INDEX = "file_index"
         const val EXTRA_PEER_HEX = "peer_hex"
         const val EXTRA_MSG_HEX = "msg_hex"
         private const val PI_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

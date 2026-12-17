@@ -393,7 +393,23 @@ class TextService(
         if (settings.current().autoCopy) copies.trySend(text)
     }
 
-    private fun append(item: TextItem) = conversationFlow(item.key.peer).update { it + item }
+    private fun append(item: TextItem) = conversationFlow(item.key.peer).update { capped(it + item) }
+
+    /**
+     * 只保留最新的会话条目（AU-M6）：每个对端最多 [MAX_CONVERSATION_ITEMS] 条、正文合计最多 [MAX_CONVERSATION_CHARS] 个 UTF-16 码元，
+     * 最新的一条总是保留。条目带完整正文，已配对的对端连发 1 MiB 的文字会把内存耗尽；更早的文字仍在传输记录中。
+     */
+    private fun capped(items: List<TextItem>): List<TextItem> {
+        var chars = 0L
+        var keep = 0
+        for (i in items.indices.reversed()) {
+            val c = items[i].text.length
+            if (keep >= MAX_CONVERSATION_ITEMS || (keep > 0 && chars + c > MAX_CONVERSATION_CHARS)) break
+            chars += c
+            keep++
+        }
+        return if (keep == items.size) items else items.subList(items.size - keep, items.size).toList()
+    }
 
     private fun restore() {
         val records = when (val r = history.list()) {
@@ -403,14 +419,22 @@ class TextService(
             }
             is ListResult.Ok -> r.items.filterIsInstance<HistoryRecord.Text>().map { it.record }
         }
-        val byPeer = LinkedHashMap<DeviceId, MutableList<TextItem>>()
-        val usable = ArrayList<TextRecord>(records.size)
-        for (r in records) {
-            val text = StrictUtf8.decode(r.textUtf8.toByteArray()) ?: continue
-            usable += r
-            byPeer.getOrPut(r.peer) { ArrayList() } += TextItem(TextKey(r.peer, r.messageId), r.direction, text, r.sentAtUtcMs, r.recordedAt, r.status)
+        // 先按原顺序筛出可解码的记录；解码出的文字随即丢弃，不在内存中同时保留上万条正文（AU-M6）
+        val usable = records.filter { StrictUtf8.decode(it.textUtf8.toByteArray()) != null }
+        val byPeer = LinkedHashMap<DeviceId, MutableList<TextRecord>>()
+        for (r in usable) byPeer.getOrPut(r.peer) { ArrayList() } += r
+        for ((peer, rs) in byPeer) {
+            // 从最新的往前取，取满上限就停（与 capped 的规则相同）
+            val items = ArrayDeque<TextItem>()
+            var chars = 0L
+            for (r in rs.asReversed()) {
+                val text = StrictUtf8.decode(r.textUtf8.toByteArray()) ?: continue
+                if (items.size >= MAX_CONVERSATION_ITEMS || (items.isNotEmpty() && chars + text.length > MAX_CONVERSATION_CHARS)) break
+                chars += text.length
+                items.addFirst(TextItem(TextKey(r.peer, r.messageId), r.direction, text, r.sentAtUtcMs, r.recordedAt, r.status))
+            }
+            conversationFlow(peer).update { capped(items + it) }
         }
-        for ((peer, items) in byPeer) conversationFlow(peer).update { items + it }
         step(TextEvent.Restored(usable))
     }
 
@@ -518,6 +542,12 @@ class TextService(
     companion object {
         /** 已显示集合中已保存部分的默认上限（S6）。 */
         const val SHOWN_SAVED_LIMIT = 10_000
+
+        /** 每个对端在内存中保留的会话条目数上限（AU-M6）。 */
+        const val MAX_CONVERSATION_ITEMS = 500
+
+        /** 每个对端在内存中保留的会话正文总长度上限，单位为 UTF-16 码元（AU-M6，约 8 MiB）。 */
+        const val MAX_CONVERSATION_CHARS = 4L * 1024 * 1024
 
         /** “以 .txt 文件发送”文件开头的 UTF‑8 BOM。 */
         private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())

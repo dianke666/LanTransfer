@@ -524,7 +524,36 @@ public sealed class TextService : IDisposable
         }
     }
 
-    private void Append(TextItem item) => ConversationState(item.Key.Peer).Update(items => new ValueList<TextItem>([.. items, item]));
+    private void Append(TextItem item) => ConversationState(item.Key.Peer).Update(items => Capped([.. items, item]));
+
+    /// <summary>每个对端在内存中保留的会话条目数上限（AU-M6）。</summary>
+    internal const int MaxConversationItems = 500;
+
+    /// <summary>每个对端在内存中保留的会话正文总长度上限，单位为 UTF-16 码元（AU-M6，约 8 MiB）。</summary>
+    internal const long MaxConversationChars = 4L * 1024 * 1024;
+
+    /// <summary>
+    /// 只保留最新的会话条目（AU-M6），规则与 Kotlin 侧 <c>capped</c> 相同：每个对端最多 <see cref="MaxConversationItems"/> 条、
+    /// 正文合计最多 <see cref="MaxConversationChars"/> 个码元，最新的一条总是保留。更早的文字仍在传输记录中。
+    /// </summary>
+    private static ValueList<TextItem> Capped(IReadOnlyList<TextItem> items)
+    {
+        long chars = 0;
+        var keep = 0;
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            var c = items[i].Body.Length;
+            if (keep >= MaxConversationItems || (keep > 0 && chars + c > MaxConversationChars))
+            {
+                break;
+            }
+
+            chars += c;
+            keep++;
+        }
+
+        return new ValueList<TextItem>(items.Skip(items.Count - keep));
+    }
 
     private void Restore()
     {
@@ -536,17 +565,12 @@ public sealed class TextService : IDisposable
 
             case ListResult<HistoryRecord>.Ok ok:
             {
-                var byPeer = new Dictionary<DeviceId, List<TextItem>>();
+                // 先按原顺序筛出可解码的记录；解码出的文字随即丢弃，不在内存中同时保留上万条正文（AU-M6）
+                var usable = ok.Items.OfType<HistoryRecord.Text>().Select(t => t.Record).Where(r => StrictUtf8.Decode(r.TextUtf8.Span) is not null).ToList();
+                var byPeer = new Dictionary<DeviceId, List<TextRecord>>();
                 var order = new List<DeviceId>();
-                var usable = new List<TextRecord>();
-                foreach (var r in ok.Items.OfType<HistoryRecord.Text>().Select(t => t.Record))
+                foreach (var r in usable)
                 {
-                    if (StrictUtf8.Decode(r.TextUtf8.Span) is not { } body)
-                    {
-                        continue;
-                    }
-
-                    usable.Add(r);
                     if (!byPeer.TryGetValue(r.Peer, out var list))
                     {
                         list = [];
@@ -554,13 +578,34 @@ public sealed class TextService : IDisposable
                         order.Add(r.Peer);
                     }
 
-                    list.Add(new TextItem(new TextKey(r.Peer, r.MessageId), r.Direction, body, r.SentAtUtcMs, r.RecordedAt, r.Status));
+                    list.Add(r);
                 }
 
                 foreach (var peer in order)
                 {
-                    var restored = byPeer[peer];
-                    ConversationState(peer).Update(items => new ValueList<TextItem>([.. restored, .. items]));
+                    // 从最新的往前取，取满上限就停（与 Capped 的规则相同）
+                    var restored = new List<TextItem>();
+                    long chars = 0;
+                    var records = byPeer[peer];
+                    for (var i = records.Count - 1; i >= 0; i--)
+                    {
+                        var r = records[i];
+                        if (StrictUtf8.Decode(r.TextUtf8.Span) is not { } body)
+                        {
+                            continue;
+                        }
+
+                        if (restored.Count >= MaxConversationItems || (restored.Count > 0 && chars + body.Length > MaxConversationChars))
+                        {
+                            break;
+                        }
+
+                        chars += body.Length;
+                        restored.Add(new TextItem(new TextKey(r.Peer, r.MessageId), r.Direction, body, r.SentAtUtcMs, r.RecordedAt, r.Status));
+                    }
+
+                    restored.Reverse();
+                    ConversationState(peer).Update(items => Capped([.. restored, .. items]));
                 }
 
                 Step(new TextEvent.Restored(new ValueList<TextRecord>(usable)));

@@ -97,8 +97,8 @@ public interface INotifier
     /// <summary>21.8；fileCount 只在 FileOffer 时给出。</summary>
     void Request(NotifyKey key, string peerName, RequestKind kind, int? fileCount);
 
-    /// <summary>21.10</summary>
-    void Problem(NotifyKey key, string peerName, string? fileName, string status);
+    /// <summary>21.10：点击后打开与 <paramref name="peer"/> 的会话（AU-D15）。</summary>
+    void Problem(NotifyKey key, DeviceId peer, string peerName, string? fileName, string status);
 
     /// <summary>21.1，Android 专用（前台服务通知）；Windows 实现可忽略。</summary>
     void Progress(TransferId task, string peerName, string fileName, int percent);

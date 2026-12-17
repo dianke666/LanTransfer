@@ -297,6 +297,7 @@
 8. IF 本次加入后待发送列表中的文件数量将超过 1000 个, THEN THE System SHALL 拒绝本次加入的全部文件、保持待发送列表不变，并显示单次最多发送 1000 个文件的提示。
 9. IF 用户通过拖放或系统“分享”加入的项目中包含文件夹, THEN THE System SHALL 不将该文件夹加入待发送列表、将其余文件照常加入，并显示“暂不支持发送文件夹”提示。
 10. IF 用户点击“发送”后 10 秒内未能与目标 Endpoint 建立 Session, THEN THE Transfer_Service SHALL 不发送 File_Offer、显示“无法连接到对方设备”提示，并保留待发送列表中的全部文件。
+11. IF Android_App 通过系统“分享”加入的文件无法取得持久读权限, THEN THE Android_App SHALL 在该文件不超过 512 MiB 且保存后剩余存储空间不少于 1 GiB 时保存一份应用私有副本用于发送和续传，并在该副本不再被待发送列表或未完成的 Transfer_Task 使用后删除它；否则照常加入该文件，并提示用户在发送完成前保持应用运行。
 
 ### Requirement 15: 文件接收确认
 
@@ -323,7 +324,7 @@
 2. THE Android_App SHALL 将 Receive_Directory 默认设置为设备内部共享存储中的 Download/LanTransfer 目录，使系统文件管理器可以浏览该目录并打开其中的文件。
 3. WHEN 用户在设置中选择一个可写入的目录作为新的 Receive_Directory, THE System SHALL 保存该设置，并将此后接受的 File_Offer 中的文件保存到新目录；已接收的文件不移动，变更前已接受的 Transfer_Task（包括之后按需求 17 第 4 条继续的“已中断”Transfer_Task）仍保存到原目录。
 4. THE File_Name_Sanitizer SHALL 仅保留收到的文件名中最后一个“/”或“\”之后的部分作为文件名，去除其余路径成分；若保留的部分为“.”或“..”，则视为空文件名。
-5. THE File_Name_Sanitizer SHALL 在 Android_App 和 Windows_Client 上均将文件名中的每个 \ / : * ? " < > |、U+0000–U+001F 及 U+007F 字符替换为 1 个下划线“_”。
+5. THE File_Name_Sanitizer SHALL 在 Android_App 和 Windows_Client 上均将文件名中的每个 \ / : * ? " < > |、U+0000–U+001F、U+007F 字符，以及改变文字显示方向的控制字符（U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069）替换为 1 个下划线“_”；在确认对话框、传输记录和通知中显示对端提供的文件名时，同样将这些改变显示方向的控制字符显示为“_”。
 6. IF 接收方为 Windows_Client 且文件名中第一个“.”之前的部分在去除末尾空格后不区分大小写地等于 Windows 保留名称（CON、PRN、AUX、NUL、COM1–COM9、LPT1–LPT9，如“con.txt”、“Nul.tar.gz”、“COM1”）, THEN THE File_Name_Sanitizer SHALL 在文件名前添加 1 个下划线“_”。
 7. IF 接收方为 Windows_Client 且文件名以空格或“.”结尾, THEN THE File_Name_Sanitizer SHALL 去除文件名末尾全部连续的空格和“.”。
 8. IF 文件名长度超过上限（Windows_Client 为 255 个 UTF‑16 码元，Android_App 为 255 个 UTF‑8 字节）, THEN THE File_Name_Sanitizer SHALL 从文件名主干末尾逐个删除完整的 Unicode 码点，直至整个文件名不超过上限，并保持扩展名不变；其中扩展名指文件名中最后一个“.”及其后的字符（“.”为首字符时视为无扩展名），文件名主干指扩展名之前的部分；若主干仅剩 1 个码点时仍超过上限，则继续从扩展名末尾删除码点；截断结果仍满足第 5 至 7 条。
@@ -385,6 +386,7 @@
 9. WHEN 用户点击“复制路径”按钮, THE Clipboard_Manager SHALL 将界面上显示的完整存储路径写入系统剪贴板，并显示“已复制”提示。
 10. IF 已接收文件的状态不是“已完成”（如“已中断”、“校验失败”或“写入失败”）, THEN THE System SHALL 在传输记录中不为该文件显示“打开文件”和“打开所在位置”按钮。
 11. IF 用户点击“打开接收目录”时，Receive_Directory 不存在或本应用无权访问, THEN THE File_Locator SHALL 显示“接收目录不存在或无法访问”提示，并显示 Receive_Directory 的完整路径和“复制路径”按钮。
+12. IF 用户在 Windows_Client 中点击“打开文件”的已接收文件属于打开后会直接运行程序的类型（如 .exe、.bat、.cmd、.js、.ps1、.msi，以及系统 PATHEXT 中的扩展名）, THEN THE File_Locator SHALL 先显示确认对话框，说明打开后会直接运行其中的程序，并提供“仍要打开”“打开所在位置”“取消”三个选项，用户选择“仍要打开”后才打开该文件；文件名中含有改变文字显示方向的控制字符时，SHALL 不打开该文件并按第 5 条处理。
 
 ### Requirement 20: 传输记录
 

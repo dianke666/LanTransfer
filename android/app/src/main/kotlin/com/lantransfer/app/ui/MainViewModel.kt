@@ -15,6 +15,7 @@ import com.lantransfer.app.ui.text.UiTextMapper
 import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.Direction
 import com.lantransfer.domain.DisplayNameRules
+import com.lantransfer.domain.FileNameSanitizer
 import com.lantransfer.domain.FileState
 import com.lantransfer.domain.InterruptInfo
 import com.lantransfer.domain.NameCheck
@@ -118,7 +119,16 @@ data class HistoryUiItem(
     val isCompletedReceived: Boolean,
     val isInterrupted: Boolean,
     val isUnfinished: Boolean,
+    /** 任务处于等待接收方响应、传输中或正在续传时不显示删除（20.9，AU-D22）；文字记录总可删除。 */
+    val canDelete: Boolean = true,
 )
+
+/**
+ * 文件记录能否删除（20.9，AU-D22）：所属任务等待接收方响应、传输中或正在续传时不能删除，用户须先取消或拒绝；
+ * 离开这些状态后，传输记录随任务状态变化重新加载，删除按钮在 1 s 内出现。与 Windows 的 HistoryViewModel 一致。
+ */
+internal fun canDeleteFileRecord(state: TaskState): Boolean =
+    state != TaskState.OFFERING && state != TaskState.AWAITING_USER && state != TaskState.RUNNING && state != TaskState.RESUMING
 
 sealed interface AppAlert {
     data class Security(val title: String, val message: String) : AppAlert
@@ -541,12 +551,18 @@ class MainViewModel(
         val files = app.getPendingFiles(peerId)
         val svc = app.services ?: return
         if (files.isEmpty()) return
+        // 同一对端已有一次发送在进行（正在建立连接）时忽略再次点击，避免同一批文件发出两次（AU-D10）
+        if (!app.beginSend(peerId, files)) return
         viewModelScope.launch(Dispatchers.IO) {
-            when (val res = guarded { svc.files.send(peerId, files) }) {
-                is SendOfferResult.Sent -> {
-                    app.setPendingFiles(peerId, emptyList())
-                    refreshPendingFiles(peerId)
-                }
+            var sent = false
+            val res = try {
+                guarded { svc.files.send(peerId, files) }.also { sent = it is SendOfferResult.Sent }
+            } finally {
+                // 只移除这次发出的文件；发送期间新加入的保留
+                app.finishSend(peerId, sent)
+            }
+            when (res) {
+                is SendOfferResult.Sent -> refreshPendingFiles(peerId)
                 is SendOfferResult.Unreadable -> showToast(UiText.errorFileSizeUnknown(ctx))
                 SendOfferResult.TooMany -> showToast(UiText.errorTooManyFiles(ctx))
                 is SendOfferResult.ConnectFailed -> handleOpenFailure(res.failure, peerId, forSendFile = true)
@@ -765,6 +781,24 @@ class MainViewModel(
         }
     }
 
+    /**
+     * 文件完成通知上的“打开文件”“打开所在位置”（21.7，AU-D15）：从本机记录中按任务 ID 与文件序号取出文件；
+     * 记录已删除或文件不在时转到传输记录页。
+     */
+    fun openNotifiedFile(tid: TransferId, index: Int, reveal: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val f = app.taskStore.get(tid)?.files?.firstOrNull { it.index == index }
+            val ref = f?.storedRef
+            if (f == null || ref == null) {
+                withContext(Dispatchers.Main) { openHistoryTab() }
+                return@launch
+            }
+            val hint = f.fullPath ?: f.finalName ?: f.originalName
+            val res = if (reveal) app.fileLocator.revealInFolder(ref) else app.fileLocator.openFile(ref, f.mime)
+            handleLocateResult(res, ref, null, hint)
+        }
+    }
+
     fun revealStoredFile(file: StoredFileRef, pathHint: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = app.fileLocator.revealInFolder(file)
@@ -878,7 +912,7 @@ class MainViewModel(
                         peerName = fr.peerName,
                         direction = fr.direction,
                         statusText = UiTextMapper.fileDisplayStatus(ctx, f.state, live, fr.direction, fr.interrupt),
-                        titleText = "${f.finalName ?: f.originalName}  (${SizeFormatter.format(f.size)})",
+                        titleText = "${FileNameSanitizer.displayName(f.finalName ?: f.originalName)}  (${SizeFormatter.format(f.size)})",
                         fullText = null,
                         fullPath = f.fullPath,
                         storedRef = f.storedRef,
@@ -886,6 +920,7 @@ class MainViewModel(
                         isCompletedReceived = fr.direction == Direction.RECEIVE && f.state == FileState.COMPLETED && f.storedRef != null,
                         isInterrupted = live == TaskState.INTERRUPTED,
                         isUnfinished = !live.isTerminal,
+                        canDelete = canDeleteFileRecord(live),
                     )
                 }
             }
@@ -896,6 +931,7 @@ class MainViewModel(
     }
 
     fun requestDeleteHistoryItem(item: HistoryUiItem) {
+        if (!item.canDelete) return
         if (item.isText) {
             val rid = item.textRecordId ?: return
             viewModelScope.launch(Dispatchers.IO) {

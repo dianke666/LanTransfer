@@ -138,6 +138,14 @@ internal sealed class HookedReceiveStorage(IReceiveStorage inner) : IReceiveStor
         return inner.Commit(temp, sanitizedName);
     }
 
+    public CommitResult CommitAs(TempRef temp, string finalName)
+    {
+        BeforeCommit?.Invoke(temp);
+        return inner.CommitAs(temp, finalName);
+    }
+
+    public CommittedFile? FindCommitted(DirRef dir, string finalName) => inner.FindCommitted(dir, finalName);
+
     public bool Delete(TempRef temp) => inner.Delete(temp);
 
     public IReadOnlyList<TempInfo> ListTemps() => inner.ListTemps();

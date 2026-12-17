@@ -28,15 +28,28 @@ jobs:
           global-json-file: windows/global.json
       - name: 自包含发布
         run: dotnet publish src/LanTransfer.App -c Release -o publish/LanTransfer
+      # 固定 Inno Setup 版本（AU-L10）：运行器镜像自带的版本会随镜像更新而变化，发布构建应可重现。
+      # 升级时同时修改这里的版本号，并在 GitHub 上手动运行一次本工作流
+      - name: 安装固定版本的 Inno Setup
+        env:
+          INNO_SETUP_VERSION: "6.7.1"
+        run: |
+          choco install innosetup --version=$env:INNO_SETUP_VERSION --allow-downgrade -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
       - name: 编译 Inno Setup 安装程序
+        env:
+          INNO_SETUP_VERSION: "6.7.1"
         run: |
           $iscc = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe",
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) { $iscc = (Get-Command iscc).Source }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
+          Write-Host "ISCC $iscc version $ver"
+          if (-not ($ver -like "$env:INNO_SETUP_VERSION*")) { throw "expected Inno Setup $env:INNO_SETUP_VERSION, got $ver" }
           & $iscc installer/LanTransfer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
       - name: 上传安装包与发布目录
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

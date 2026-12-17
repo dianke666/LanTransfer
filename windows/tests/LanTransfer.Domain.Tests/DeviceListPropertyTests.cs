@@ -182,4 +182,26 @@ public sealed class DeviceListPropertyTests
         Assert.Empty(DeviceListReducer.Reduce(s, new DeviceListEvent.Tick(15_001)).Entries);
         Assert.True(DeviceListReducer.Reduce(s, new DeviceListEvent.TrustChanged(new ValueSet<DeviceId>([peer.DeviceId]))).Entries.Single().Trusted);
     }
+
+    [Fact]
+    public void AU_L1_untrusted_entries_stop_growing_at_the_cap_existing_ones_update_and_trusted_ones_always_join()
+    {
+        var wifi = new LocalInterface("wlan0", IfaceKind.Wifi, Ipv4.Of(192, 168, 1, 5), 24);
+        var src = Ipv4.Of(192, 168, 1, 9);
+        static DeviceId Id(int n) => new(Bytes16.Of(Enumerable.Range(0, 16).Select(k => k < 4 ? (byte)(n >> (8 * k)) : (byte)1).ToArray()));
+        static Announcement Ann(int n) => new(Id(n), "D" + n, DeviceType.Android, ProtocolVersion.V1_0, 42580);
+        var trustedId = Id(100_000);
+        var s = new DeviceListState(new DeviceId(Bytes16.Of(new byte[16])), [wifi]) with { Trusted = new ValueSet<DeviceId>([trustedId]) };
+        for (var n = 0; n < DeviceListReducer.MaxUntrusted; n++)
+        {
+            s = DeviceListReducer.Reduce(s, new DeviceListEvent.Announced(Ann(n), src, wifi, 1_000));
+        }
+
+        Assert.Equal(DeviceListReducer.MaxUntrusted, s.Entries.Count);
+        Assert.Equal(s, DeviceListReducer.Reduce(s, new DeviceListEvent.Announced(Ann(DeviceListReducer.MaxUntrusted), src, wifi, 2_000)));
+        Assert.Equal(2_000, DeviceListReducer.Reduce(s, new DeviceListEvent.Announced(Ann(0), src, wifi, 2_000)).Entries[0].LastSeenMono);
+        var withTrusted = DeviceListReducer.Reduce(s, new DeviceListEvent.Announced(new Announcement(trustedId, "T", DeviceType.Windows, ProtocolVersion.V1_0, 42580), src, wifi, 2_000));
+        Assert.True(withTrusted.Entries[^1].Trusted);
+        Assert.Equal(DeviceListReducer.MaxUntrusted + 1, withTrusted.Entries.Count);
+    }
 }

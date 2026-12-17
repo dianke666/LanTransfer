@@ -110,6 +110,58 @@ public sealed class FileTransferEngineTests
     }
 
     [Fact]
+    public async Task AU_L2_unpaired_surrogates_in_sender_file_names_are_replaced_and_the_offer_is_sent()
+    {
+        using var w = new XferWorld();
+        var r = new SourceRef("src:A/bad");
+        w.A.Sources.Put(r, "a\uD800b.txt", Bytes.Of(new byte[] { 1, 2, 3 }));
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [r]));
+        await w.B.AwaitStateAsync(id, TaskState.AwaitingUser);
+        Assert.Equal("a\uFFFDb.txt", w.B.TaskOf(id).Files.Single().OriginalName);
+    }
+
+    [Fact]
+    public async Task AU_M4_offers_beyond_the_per_peer_limit_are_rejected_without_creating_a_task()
+    {
+        using var w = new XferWorld();
+        var ids = new List<TransferId>();
+        for (var i = 0; i < FileTransferEngine.MaxActiveReceivesPerPeer; i++)
+        {
+            ids.Add(SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File($"f{i}", 10)])));
+        }
+
+        foreach (var id in ids)
+        {
+            await w.B.AwaitStateAsync(id, TaskState.AwaitingUser);
+        }
+
+        var extra = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("extra", 10)]));
+        await w.A.AwaitStateAsync(extra, TaskState.Rejected);
+        Assert.Null(w.B.State(extra));
+        Assert.Null(w.B.Store.Get(extra));
+
+        // 处理掉一个之后又可以接收新的 Offer
+        w.B.Engine.Reject(ids[0]);
+        await w.B.AwaitStateAsync(ids[0], TaskState.Rejected);
+        var next = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("next", 10)]));
+        await w.B.AwaitStateAsync(next, TaskState.AwaitingUser);
+    }
+
+    [Fact]
+    public async Task AU_M4_precheck_rejections_with_the_same_reason_are_recorded_once_per_interval()
+    {
+        using var w = new XferWorld();
+        w.B.Storage.Dir(DirRef.Default.Instance).FreeSpace = 1;
+        var first = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("a", 100)]));
+        await w.A.AwaitStateAsync(first, TaskState.NoSpace);
+        var second = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("b", 100)]));
+        await w.A.AwaitStateAsync(second, TaskState.NoSpace);
+        Assert.Equal(TaskState.NoSpace, w.B.State(first));
+        Assert.Null(w.B.State(second));
+        Assert.Null(w.B.Store.Get(second));
+    }
+
+    [Fact]
     public async Task MoreThan1000Files_Refused_Exactly1000Accepted()
     {
         using var w = new XferWorld();
@@ -328,5 +380,59 @@ public sealed class FileTransferEngineTests
         var max = Tid(2);
         s.Send(new FileOffer(max, new ValueList<FileEntry>([new FileEntry("x", ProtocolConstants.MaxFileSize, "a/b")])));
         await w.B.AwaitStateAsync(max, TaskState.AwaitingUser);
+    }
+
+    [Fact]
+    public async Task AU_L20_L21_resume_plan_needing_more_space_fails_as_write_failure_and_unsolicited_plans_are_ignored()
+    {
+        using var w = new XferWorld();
+        var raw = new TestDevice("R", 5, Kit.Iface("wlan0", 192, 168, 1, 9), w.Net, w.Clock);
+        raw.Trusts(w.B.D);
+        w.B.D.Trusts(raw);
+        w.B.D.Trust.SetAutoAccept(raw.Id, true);
+        var tid = Tid(4);
+        var s = Assert.IsType<OpenResult.Ok>(await Kit.Within(raw.Manager.OpenAsync(new Target.Device(w.B.D.Id)))).Session;
+        s.Send(new FileOffer(tid, new ValueList<FileEntry>([new FileEntry("x", 1000, "a/b")])));
+        Assert.Equal(new FileOfferReply(tid, OfferDecision.Accept), await TextKit.NextAsync(s));
+        s.Send(new FileChunk(tid, 0, 0, Bytes.Of(new byte[10])));
+        await w.B.AwaitDataAsync(tid);
+        w.Cut();
+        await w.B.AwaitStateAsync(tid, TaskState.Interrupted);
+
+        var r = Assert.IsType<OpenResult.Ok>(await Kit.Within(raw.Manager.OpenAsync(new Target.Device(w.B.D.Id)))).Session;
+
+        async Task RequestStateAsync()
+        {
+            r.Send(new ResumeRequest(tid));
+            while (await TextKit.NextAsync(r) is not ResumeState)
+            {
+            }
+        }
+
+        ResumePlan Restart(ulong size) => new(tid, new ValueList<ResumeFilePlan>([new ResumeFilePlan(0, ResumeAction.Restart, 0, size, 1)]));
+
+        // AU-L20：RESTART 把大小改为 1 TiB，可用空间只有 1 MiB：按写入失败中断，并告诉对方
+        w.B.Storage.Dir(DirRef.Default.Instance).FreeSpace = 1L << 20;
+        await RequestStateAsync();
+        r.Send(Restart(ProtocolConstants.MaxFileSize));
+        ProtocolMessage m;
+        do
+        {
+            m = await TextKit.NextAsync(r);
+        }
+        while (m is not FileResult);
+        Assert.Equal(FileResultStatus.WriteFailed, ((FileResult)m).Status);
+        await w.B.AwaitStateAsync(tid, TaskState.Interrupted);
+        Assert.Equal(InterruptReason.WriteFailed, w.B.View(tid)!.Task.Interrupt?.Reason);
+
+        // AU-L21：写入失败后 Session 仍在，对方不经 RESUME_REQUEST / RESUME_STATE 直接发来的计划不被接受
+        r.Send(Restart(2000));
+        await Kit.Settle();
+        Assert.Equal(TaskState.Interrupted, w.B.View(tid)!.Task.State);
+
+        // 空间足够时照常续传
+        await RequestStateAsync();
+        r.Send(Restart(2000));
+        await w.B.AwaitStateAsync(tid, TaskState.Running);
     }
 }

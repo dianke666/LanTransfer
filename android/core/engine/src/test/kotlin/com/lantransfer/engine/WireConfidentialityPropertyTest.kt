@@ -22,7 +22,10 @@ import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.random.Random
@@ -89,9 +92,13 @@ class WireConfidentialityPropertyTest : FunSpec({
                 secrets["B 私钥"] = b.identity.keyPair.privateKeyBytes()
                 val byQr = rnd.nextBoolean()
                 if (byQr) {
-                    val shown = b.services.pairing.qrScreen().first { it is QrScreenState.Showing } as QrScreenState.Showing
+                    // 配对期间二维码界面保持打开：离开界面会作废令牌（AU-L18）
+                    val screen = MutableStateFlow<QrScreenState.Showing?>(null)
+                    val qrJob = backgroundScope.launch { b.services.pairing.qrScreen().collect { if (it is QrScreenState.Showing) screen.value = it } }
+                    val shown = screen.filterNotNull().first()
                     secrets["令牌"] = shown.payload.token.toByteArray()
                     a.services.pairing.pairByQr(shown.text) shouldBe PairingOutcome.Done(PairingResult.SUCCESS)
+                    qrJob.cancel()
                 } else {
                     val outcome = async { a.services.pairing.pair(Target.Address(b.transport.monitor.interfaces.value.first().address, bPort)) }
                     val req = b.services.pairing.state.first { it is PairingUiState.Request && it.sas != null } as PairingUiState.Request

@@ -10,7 +10,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -29,6 +31,24 @@ class TransferForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastUpdateMs: Long = 0L
+    private val handler = Handler(Looper.getMainLooper())
+
+    /**
+     * 传输进行中定期续期唤醒锁（AU-D12）：唤醒锁带 60 min 超时，防止异常时一直不释放；
+     * 以前到期后不会再获取，超过 1 小时的传输在灭屏后可能被系统挂起。非引用计数的锁再次 acquire 会重新开始计时。
+     */
+    private val renewWakeLock = object : Runnable {
+        override fun run() {
+            if (!(application as LanTransferApp).hasActiveTransfers()) return
+            val lock = wakeLock
+            if (lock == null) {
+                acquireLocks()
+                return
+            }
+            runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
+            handler.postDelayed(this, WAKE_LOCK_RENEW_MS)
+        }
+    }
 
     /** 最近一次的进度通知；有活跃传输时重新进入前台沿用它，避免用常驻通知覆盖进度（A6）。 */
     @Volatile
@@ -94,9 +114,11 @@ class TransferForegroundService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanTransfer:Transfer")?.apply {
                 setReferenceCounted(false)
-                runCatching { acquire(60 * 60 * 1000L) }
+                runCatching { acquire(WAKE_LOCK_TIMEOUT_MS) }
             }
         }
+        handler.removeCallbacks(renewWakeLock)
+        handler.postDelayed(renewWakeLock, WAKE_LOCK_RENEW_MS)
         if (wifiLock?.isHeld != true) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -113,6 +135,7 @@ class TransferForegroundService : Service() {
     }
 
     private fun releaseLocks() {
+        handler.removeCallbacks(renewWakeLock)
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
@@ -179,6 +202,10 @@ class TransferForegroundService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 42580
+
+        /** 唤醒锁的超时与续期间隔：续期早于到期，传输结束后最迟 60 min 自动释放。 */
+        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_MS = 50 * 60 * 1000L
 
         /** 请求启动（或刷新）前台服务；系统不允许从后台启动前台服务时返回 false（A11）。 */
         fun start(context: Context): Boolean {

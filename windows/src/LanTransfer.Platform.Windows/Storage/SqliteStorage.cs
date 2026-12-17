@@ -106,7 +106,8 @@ public sealed class SqliteDatabase : IDisposable
 
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;";
+                // secure_delete：删除的记录用 0 覆盖，原文不留在数据库文件的空闲空间里（AU-L9）
+                cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;";
                 cmd.ExecuteNonQuery();
             }
 
@@ -156,6 +157,23 @@ public sealed class SqliteDatabase : IDisposable
         catch (Exception ex)
         {
             _initError = ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// 删除记录后把 WAL 写回数据库并截断为 0（AU-L9）：WAL 中较早的帧仍带着被删除的原文，
+    /// 只开启 secure_delete 去不掉。只有这一个连接，检查点不会被读者挡住；失败时不影响删除本身。
+    /// </summary>
+    internal static void TruncateWal(SqliteConnection conn)
+    {
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException)
+        {
         }
     }
 
@@ -577,6 +595,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 cmd.CommandText = "DELETE FROM text_message WHERE seq = $seq;";
                 cmd.Parameters.AddWithValue("$seq", id.Seq);
                 cmd.ExecuteNonQuery();
+                SqliteDatabase.TruncateWal(conn);
                 return new StoreResult.Ok();
             },
             err => new StoreResult.Failed(err));
@@ -616,6 +635,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 }
 
                 tx.Commit();
+                SqliteDatabase.TruncateWal(conn);
                 return new StoreResult.Ok();
             },
             err => new StoreResult.Failed(err));
@@ -634,6 +654,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 }
 
                 tx.Commit();
+                SqliteDatabase.TruncateWal(conn);
                 return new StoreResult.Ok();
             },
             err => new StoreResult.Failed(err));
@@ -663,6 +684,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 }
 
                 tx.Commit();
+                SqliteDatabase.TruncateWal(conn);
                 return new StoreResult.Ok();
             },
             err => new StoreResult.Failed(err));

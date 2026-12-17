@@ -405,7 +405,8 @@ object TransferReducer {
                     if (f.state.isTerminal) {
                         f
                     } else {
-                        f.copy(state = FileState.WAITING, persisted = 0, size = p.size ?: f.size, mtime = if (p.size != null) p.mtime else f.mtime, sha256 = null)
+                        // 重新传输：上一次改名前记下的最终名称作废（AU-D17）
+                        f.copy(state = FileState.WAITING, persisted = 0, size = p.size ?: f.size, mtime = if (p.size != null) p.mtime else f.mtime, sha256 = null, finalName = null)
                     }
                 }
             }

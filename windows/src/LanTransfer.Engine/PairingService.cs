@@ -230,58 +230,69 @@ public sealed class PairingService : IDisposable
         int? shownPort = null;
         string? shownName = null;
         QrScreenState? shown = null;
-        while (!ct.IsCancellationRequested)
+        // 枚举结束（离开二维码界面）时作废令牌（AU-L18）：以前令牌在离开后仍有效，最长 5 min 内可以不经确认被配对
+        try
         {
-            var ips = AddressRules.QrAddressList(_network.Interfaces.Value);
-            var port = _listenPort();
-            var name = _displayName();
-            QrScreenState? next = null;
-            if (ips.Count == 0 || port is null)
+            while (!ct.IsCancellationRequested)
             {
-                if (shown is not QrScreenState.NoNetwork)
+                var ips = AddressRules.QrAddressList(_network.Interfaces.Value);
+                var port = _listenPort();
+                var name = _displayName();
+                QrScreenState? next = null;
+                if (ips.Count == 0 || port is null)
                 {
-                    next = QrScreenState.NoNetwork.Instance;
+                    if (shown is not QrScreenState.NoNetwork)
+                    {
+                        next = QrScreenState.NoNetwork.Instance;
+                    }
                 }
-            }
-            else
-            {
-                var now = _clock.MonotonicMs();
-                bool needs;
-                lock (_tokens)
+                else
                 {
-                    needs = _tokens.NeedsRefresh(now);
-                }
-
-                if (shown is not QrScreenState.Showing || shownIps is null || !shownIps.SequenceEqual(ips) || port != shownPort || name != shownName || needs)
-                {
-                    PairingToken token;
+                    var now = _clock.MonotonicMs();
+                    bool needs;
                     lock (_tokens)
                     {
-                        token = _tokens.Issue(now);
+                        needs = _tokens.NeedsRefresh(now);
                     }
 
-                    var fp = Bytes.Of(Fingerprint.Of(_identity.KeyPair.PublicKey.Span));
-                    var payload = new QrPayload(_identity.DeviceId, name, new ValueList<uint>(ips.Select(i => i.Bits)), (ushort)port.Value, fp, token.Value);
-                    next = new QrScreenState.Showing(QrCodec.Encode(payload), payload);
+                    if (shown is not QrScreenState.Showing || shownIps is null || !shownIps.SequenceEqual(ips) || port != shownPort || name != shownName || needs)
+                    {
+                        PairingToken token;
+                        lock (_tokens)
+                        {
+                            token = _tokens.Issue(now);
+                        }
+
+                        var fp = Bytes.Of(Fingerprint.Of(_identity.KeyPair.PublicKey.Span));
+                        var payload = new QrPayload(_identity.DeviceId, name, new ValueList<uint>(ips.Select(i => i.Bits)), (ushort)port.Value, fp, token.Value);
+                        next = new QrScreenState.Showing(QrCodec.Encode(payload), payload);
+                    }
+                }
+
+                if (next is not null)
+                {
+                    shown = next;
+                    shownIps = ips;
+                    shownPort = port;
+                    shownName = name;
+                    yield return next;
+                }
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(QrCheckMs), _clock.Time, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    yield break;
                 }
             }
-
-            if (next is not null)
+        }
+        finally
+        {
+            lock (_tokens)
             {
-                shown = next;
-                shownIps = ips;
-                shownPort = port;
-                shownName = name;
-                yield return next;
-            }
-
-            try
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(QrCheckMs), _clock.Time, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                yield break;
+                _tokens.Revoke();
             }
         }
     }

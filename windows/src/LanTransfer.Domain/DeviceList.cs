@@ -33,6 +33,9 @@ public static class DeviceListReducer
     /// <summary>最近接受时间早于 now − 10 s 的项在 Tick 时移除（5.4）。</summary>
     public const long ExpiryMs = 10_000;
 
+    /// <summary>列表中未配对设备的项数上限（AU-L1，与 Kotlin 侧 MAX_UNTRUSTED 一致）；已在列表中的项照常更新，过期移除后才能加入新的未配对设备。</summary>
+    public const int MaxUntrusted = 256;
+
     public static DeviceListState Reduce(DeviceListState s, DeviceListEvent e) => e switch
     {
         DeviceListEvent.Announced a => OnAnnounced(s, a),
@@ -57,13 +60,18 @@ public static class DeviceListReducer
         var entry = new DeviceEntry(e.A, e.Src, e.NowMono, s.Trusted.Contains(e.A.DeviceId));
         var list = s.Entries.ToList();
         var i = list.FindIndex(x => x.DeviceId == e.A.DeviceId);
-        if (i < 0)
+        if (i >= 0)
         {
-            list.Add(entry);
+            list[i] = entry;
+        }
+        else if (!entry.Trusted && list.Count(x => !x.Trusted) >= MaxUntrusted)
+        {
+            // 伪造的公告可以带任意设备 ID：未配对设备的项数达到上限时不再加入新的未配对设备（可信设备总是加入）
+            return s;
         }
         else
         {
-            list[i] = entry;
+            list.Add(entry);
         }
 
         return s with { Entries = new ValueList<DeviceEntry>(list) };

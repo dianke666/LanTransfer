@@ -107,21 +107,26 @@ public sealed class WireConfidentialityPropertyTests
             var byQr = rnd.Next(2) == 0;
             if (byQr)
             {
-                using var qrCts = new CancellationTokenSource();
-                QrScreenState.Showing? shown = null;
-                await foreach (var s in b.Services.Pairing.QrScreenAsync(qrCts.Token))
-                {
-                    if (s is QrScreenState.Showing sh)
+                // 配对期间二维码界面保持打开：离开界面会作废令牌（AU-L18）
+                using var qrCts = CancellationTokenSource.CreateLinkedTokenSource(Kit.Ct);
+                var first = new TaskCompletionSource<QrScreenState.Showing>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var qrReader = Task.Run(
+                    async () =>
                     {
-                        shown = sh;
-                        qrCts.Cancel();
-                        break;
-                    }
-                }
-
-                Assert.NotNull(shown);
+                        await foreach (var s in b.Services.Pairing.QrScreenAsync(qrCts.Token))
+                        {
+                            if (s is QrScreenState.Showing sh)
+                            {
+                                first.TrySetResult(sh);
+                            }
+                        }
+                    },
+                    Kit.Ct);
+                var shown = await Kit.Within(first.Task);
                 secrets["令牌"] = shown.Payload.Token.ToArray();
                 Assert.Equal(new PairingOutcome.Done(PairingResult.Success), await Kit.Within(a.Services.Pairing.PairByQrAsync(shown.Text)));
+                qrCts.Cancel();
+                await qrReader.WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
             }
             else
             {

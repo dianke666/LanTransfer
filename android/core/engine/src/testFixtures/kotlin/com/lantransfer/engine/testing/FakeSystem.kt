@@ -12,6 +12,7 @@ import com.lantransfer.engine.ports.LocateResult
 import com.lantransfer.engine.ports.Notifier
 import com.lantransfer.engine.ports.NotifyKey
 import com.lantransfer.engine.ports.RequestKind
+import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.TransferId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,7 +119,7 @@ class RecordingNotifier(enabled: Boolean = true) : Notifier {
     override fun request(key: NotifyKey, peerName: String, kind: RequestKind, fileCount: Int?) =
         show(key, NotifyEvent.Request(key, peerName, kind, fileCount))
 
-    override fun problem(key: NotifyKey, peerName: String, fileName: String?, status: String) =
+    override fun problem(key: NotifyKey, peer: DeviceId, peerName: String, fileName: String?, status: String) =
         show(key, NotifyEvent.Problem(key, peerName, fileName, status))
 
     override fun progress(task: TransferId, peerName: String, fileName: String, percent: Int) {

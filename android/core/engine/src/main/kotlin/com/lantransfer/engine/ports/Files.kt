@@ -52,7 +52,13 @@ sealed interface CommitResult {
     data class Ok(val finalName: String, val fullPath: String, val storedRef: StoredFileRef) : CommitResult
 
     data class Failed(val detail: String) : CommitResult
+
+    /** [ReceiveStorage.commitAs]：目标名称已被占用，调用方换下一个名称（AU-D17）。 */
+    data object NameTaken : CommitResult
 }
+
+/** 接收目录中已保存的文件及其长度（AU-D17：续传时认领已改名、尚未记为完成的文件）。 */
+data class CommittedFile(val result: CommitResult.Ok, val length: Long)
 
 /** 源文件元数据：名称不含路径；无法识别类型时 mime 为 application/octet-stream（14.4、14.9）。 */
 data class SourceMeta(val name: String, val size: Long, val mtime: Long?, val mime: String, val isDirectory: Boolean) {
@@ -90,6 +96,15 @@ interface ReceiveStorage {
 
     /** 内部做重名处理和不覆盖重命名。 */
     fun commit(temp: TempRef, sanitizedName: String): CommitResult
+
+    /**
+     * 按 [finalName] 不覆盖地重命名，不做重名处理；名称已被占用时返回 [CommitResult.NameTaken]（AU-D17）。
+     * 引擎先选定名称并写入任务记录，再调用它，进程在改名之后被结束时，续传能按记录的名称找回文件。
+     */
+    fun commitAs(temp: TempRef, finalName: String): CommitResult
+
+    /** 接收目录 [dir] 中名为 [finalName]、已提交（不是临时文件）的文件；不存在时为 null（AU-D17）。 */
+    fun findCommitted(dir: DirRef, finalName: String): CommittedFile?
 
     fun delete(temp: TempRef): Boolean
 

@@ -227,6 +227,26 @@ public partial class MainWindow : Window
 
     private Task<DeleteFileChoice> ConfirmDeleteFileAsync(HistoryItemVm item, bool isInterrupted)
     {
+        var localFileExists = item.IsReceivedCompleted && !string.IsNullOrEmpty(item.FullPath) && System.IO.File.Exists(item.FullPath);
+        if (isInterrupted && localFileExists)
+        {
+            // 20.10：已中断任务中已完成接收、文件仍在的记录：说明将取消整个任务，并提供“仅删除记录 / 同时删除本地文件 / 取消”
+            var choice = AppDialog.ShowDialog(
+                this,
+                UiText.DialogDeleteFileTitle,
+                UiText.DialogDeleteInterrupted + "\n\n" + UiText.DialogDeleteFileDesc,
+                UiText.BtnDeleteWithFile,
+                secondaryText: UiText.BtnDeleteRecordOnly,
+                cancelText: UiText.BtnCancel,
+                tone: DialogTone.Danger);
+            return Task.FromResult(choice switch
+            {
+                DialogOutcome.Primary => DeleteFileChoice.RecordAndLocalFile,
+                DialogOutcome.Secondary => DeleteFileChoice.RecordOnly,
+                _ => DeleteFileChoice.Cancel,
+            });
+        }
+
         if (isInterrupted)
         {
             var r = AppDialog.ShowDialog(

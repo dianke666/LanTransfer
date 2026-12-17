@@ -73,4 +73,83 @@ class FileNamesTest : FunSpec({
             "COM0", "lpt0.log", "COM\u00B9.txt", "com\u00B2.log", "LPT\u00B3", "CONIN$", "conout$.txt",
         )
     }
+
+    // ---- AU-M3：超长名称成批截短 ----
+
+    /** 原来的 L 循环（逐个删除码点），作为对照；输入不含 S0–S2 会改动的字符。 */
+    fun referenceLoop(s2: String, profile: FsProfile): String {
+        val ext0 = s2.substring(NameText.extensionStart(s2))
+        var name = s2
+        while (true) {
+            val before = name
+            if (profile == FsProfile.WINDOWS) name = name.trimEnd(' ', '.')
+            if (name.isEmpty() || name == "." || name == "..") name = FileNameSanitizer.fallback(now) + ext0
+            if (profile == FsProfile.WINDOWS && NameText.isReserved(name)) name = "_$name"
+            if (!NameText.fits(name, profile)) {
+                val e = NameText.extensionStart(name)
+                val stem = name.substring(0, e)
+                val ext = name.substring(e)
+                name = if (NameText.codePoints(stem) > 1) NameText.dropLastCodePoint(stem) + ext else stem + NameText.dropLastCodePoint(ext)
+            }
+            if (name == before) return name
+        }
+    }
+
+    test("AU-M3：超长名称的处理结果与逐个删除码点的原算法相同") {
+        val rnd = kotlin.random.Random(20261217)
+        val pool = listOf("a", "Z", " ", ".", "中", "\uD83D\uDE00", "C", "O", "N", "1", "é")
+        val heads = listOf("", "CON", "con ", "LPT1", "COM\u00B9", ".", " ")
+        repeat(400) {
+            fun piece(n: Int) = buildString { repeat(n) { append(pool[rnd.nextInt(pool.size)]) } }
+            fun run(n: Int, c: String) = c.repeat(n)
+            val stem = heads[rnd.nextInt(heads.size)] + when (rnd.nextInt(4)) {
+                0 -> piece(rnd.nextInt(400, 1600))
+                1 -> run(rnd.nextInt(400, 1200), " ") + piece(rnd.nextInt(0, 5))
+                2 -> piece(rnd.nextInt(0, 3)) + run(rnd.nextInt(500, 1500), "中")
+                else -> piece(rnd.nextInt(0, 300))
+            }
+            val ext = when (rnd.nextInt(5)) {
+                0 -> ""
+                1 -> ".txt"
+                2 -> "." + run(rnd.nextInt(400, 1200), " ") + piece(rnd.nextInt(0, 3))
+                3 -> "." + piece(rnd.nextInt(200, 1400)).replace(".", "_")
+                else -> "." + piece(rnd.nextInt(0, 20)).replace(".", "_") + run(rnd.nextInt(0, 700), ".")
+            }
+            val name = stem + ext
+            for (p in listOf(FsProfile.ANDROID, FsProfile.WINDOWS)) {
+                FileNameSanitizer.sanitize(name, p, now) shouldBe referenceLoop(name, p)
+            }
+        }
+    }
+
+    test("AU-M3：上百万个字符的名称在 2 秒内处理完，结果不超过上限") {
+        val huge = "中".repeat(1_000_000) + "." + "e".repeat(1_000_000)
+        val started = System.nanoTime()
+        val a = FileNameSanitizer.sanitize(huge, FsProfile.ANDROID, now)
+        val w = FileNameSanitizer.sanitize(huge, FsProfile.WINDOWS, now)
+        val ms = (System.nanoTime() - started) / 1_000_000
+        (ms < 2_000) shouldBe true
+        NameText.fits(a, FsProfile.ANDROID) shouldBe true
+        NameText.fits(w, FsProfile.WINDOWS) shouldBe true
+        a shouldBe referenceLoop("中" + "." + "e".repeat(600), FsProfile.ANDROID)
+    }
+
+    test("AU-L5：双向控制字符保存时替换为下划线，显示名称与保存结果一致，处理两次结果不变") {
+        val bidi = listOf('\u061C', '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u2066', '\u2067', '\u2068', '\u2069')
+        for (c in bidi) {
+            FileNameSanitizer.isBidiControl(c) shouldBe true
+            val raw = "a${c}b.txt"
+            for (p in FsProfile.entries) {
+                val once = FileNameSanitizer.sanitize(raw, p, now)
+                once shouldBe "a_b.txt"
+                FileNameSanitizer.sanitize(once, p, now) shouldBe once
+            }
+            FileNameSanitizer.displayName(raw) shouldBe "a_b.txt"
+        }
+        // 相邻的码点不在其中：U+200D（ZWJ，表情组合要用）、U+2065、U+202F
+        FileNameSanitizer.isBidiControl('\u200D') shouldBe false
+        FileNameSanitizer.isBidiControl('\u2065') shouldBe false
+        FileNameSanitizer.isBidiControl('\u202F') shouldBe false
+        FileNameSanitizer.displayName("报告.pdf") shouldBe "报告.pdf"
+    }
 })

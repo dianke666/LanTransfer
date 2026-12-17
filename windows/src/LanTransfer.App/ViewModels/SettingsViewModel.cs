@@ -90,9 +90,24 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public string DeviceIdHex => _app.Services?.Identity.DeviceId.Value.ToHex() ?? string.Empty;
 
+    // 写入失败后把开关拨回原状时不再写入（AU-L6）
+    private bool _revertingAutoCopy;
+
     partial void OnAutoCopyChanged(bool value)
     {
-        _app.SettingsStore.Update(s => s with { AutoCopy = value });
+        if (_revertingAutoCopy)
+        {
+            return;
+        }
+
+        if (_app.SettingsStore.Update(s => s with { AutoCopy = value }) is StoreResult.Failed)
+        {
+            // 写入失败：开关恢复为实际保存的状态并提示（AU-L6）
+            _revertingAutoCopy = true;
+            AutoCopy = _app.SettingsStore.Current().AutoCopy;
+            _revertingAutoCopy = false;
+            _showToast(UiText.ToastSettingsSaveFailed);
+        }
     }
 
     partial void OnThemeModeChanged(AppThemeMode value)
@@ -100,7 +115,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsThemeSystem));
         OnPropertyChanged(nameof(IsThemeLight));
         OnPropertyChanged(nameof(IsThemeDark));
-        _app.SettingsStore.SetTheme(value);
+        if (_app.SettingsStore.SetTheme(value) is StoreResult.Failed)
+        {
+            // 本次运行仍按所选主题显示，下次启动会恢复为原来的主题（AU-L6）
+            _showToast(UiText.ToastSettingsSaveFailed);
+        }
+
         ThemeManager.Apply(value);
     }
 
@@ -122,7 +142,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             case NameCheck.Ok ok:
                 NameError = string.Empty;
-                _app.IdentityStore.SetDisplayName(ok.Cleaned);
+                if (_app.IdentityStore.SetDisplayName(ok.Cleaned) is StoreResult.Failed)
+                {
+                    // 写入失败：保留输入框内容，不提示“已保存”（AU-L6）
+                    _showToast(UiText.ToastSettingsSaveFailed);
+                    break;
+                }
+
                 if (ok.RemovedAny)
                 {
                     // 4.8：替换输入框内容并显示 1–3 s 提示
@@ -164,7 +190,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         DirError = string.Empty;
-        _app.SettingsStore.Update(s => s with { ReceiveDirectory = candidate });
+        if (_app.SettingsStore.Update(s => s with { ReceiveDirectory = candidate }) is StoreResult.Failed)
+        {
+            _showToast(UiText.ToastSettingsSaveFailed);
+        }
+
         RefreshDirDisplay();
     }
 
@@ -178,7 +208,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public void ToggleAutoAccept(TrustedDeviceItemVm item, bool on)
     {
-        _app.TrustStore.SetAutoAccept(item.DeviceId, on);
+        if (_app.TrustStore.SetAutoAccept(item.DeviceId, on) is StoreResult.Failed)
+        {
+            // 写入失败：开关恢复原状并提示（AU-L6）。关闭失败时，自动接收实际上仍然开着
+            item.AutoAccept = !on;
+            _showToast(UiText.ToastSettingsSaveFailed);
+        }
     }
 
     [RelayCommand]

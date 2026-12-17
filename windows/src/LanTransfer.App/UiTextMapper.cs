@@ -8,6 +8,23 @@ namespace LanTransfer.App;
 /// <summary>引擎/领域/平台结果类型 → 界面文案（设计 C8.4、任务 23.5）。</summary>
 public static class UiTextMapper
 {
+    /// <summary>异常通知的状态代码转为界面文字（AU-D15），与 Android 的 problemStatusText 一致；未知代码显示为“已中断”。</summary>
+    public static string NotificationStatus(string code) => code switch
+    {
+        "READ_FAILED" => UiText.StatusFileReadFailed,
+        "CHECKSUM_FAILED" => UiText.StatusFileChecksumFailed,
+        "WRITE_FAILED" => UiText.StatusFileWriteFailed,
+        "INTERRUPTED:PEER_UNRESPONSIVE" => UiText.StatusInterruptPeerUnresponsive,
+        "INTERRUPTED:PEER_CLOSED" => UiText.StatusInterruptPeerClosed,
+        "INTERRUPTED:LOCAL_NETWORK_LOST" => UiText.StatusInterruptLocalNetworkLost,
+        "INTERRUPTED:INTEGRITY_FAILED" => UiText.StatusInterruptIntegrityFailed,
+        "INTERRUPTED:PROTOCOL_ERROR" => UiText.StatusInterruptProtocolError,
+        "INTERRUPTED:WRITE_FAILED" => UiText.StatusFileWriteFailed,
+        "INTERRUPTED:APP_EXIT" => UiText.StatusInterruptAppExit,
+        "INTERRUPTED:APP_KILLED" => UiText.StatusInterruptAppKilled,
+        _ => UiText.StatusTaskInterrupted,
+    };
+
     public static string DeviceTypeLabel(DeviceType type) => type switch
     {
         DeviceType.Android => UiText.DeviceTypeAndroid,

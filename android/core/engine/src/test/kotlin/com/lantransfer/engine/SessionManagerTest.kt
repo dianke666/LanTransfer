@@ -44,6 +44,10 @@ import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -348,6 +352,24 @@ class SessionManagerTest : FunSpec({
                 shown.await().failure shouldBe OpenFailure.KeyMismatch("A")
             }
         }
+
+        test("AU-L16：入站配对的设备 ID 已被信任但公钥不同：不交给配对服务，关闭连接、提示公钥不一致，保存的公钥不变") {
+            runTest {
+                val p = Pair2(this)
+                val oldKey = keyPairOf(98).publicKey
+                p.b.trusts(p.a, key = oldKey)
+                val shown = async { p.b.manager.inboundFailures.first() }
+                val inbound = async { p.b.manager.pendingInbound.first() }
+                runCurrent()
+                val mine = p.a.manager.open(Target.Address(ifB.address, p.b.port), Intent.PAIR).shouldBeInstanceOf<OpenResult.Pairing>().connection
+                shown.await().failure shouldBe OpenFailure.KeyMismatch("A")
+                mine.closed.await()
+                runCurrent()
+                inbound.isCompleted shouldBe false
+                inbound.cancel()
+                p.b.trust.get(p.a.id)?.publicKey shouldBe oldKey
+            }
+        }
     }
 
     context("出站尝试的登记与注销（S4）") {
@@ -502,6 +524,48 @@ class SessionManagerTest : FunSpec({
             }
         }
 
+        test("AU-L17：可信设备先用最近成功的地址，公告地址错误或最近地址失效时回退到另一个") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                val nobody = SocketAddr(Ipv4.of(192, 168, 1, 77), p.b.port)
+                // 公告地址错误（无人应答），最近成功地址正确：连接成功
+                p.a.addressBook[p.b.id] = nobody
+                p.a.trust.recordAddress(p.b.id, p.b.address.ip, p.b.address.port)
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+                p.a.manager.close(p.b.id, SessionCloseReason.NORMAL)
+                runCurrent()
+                // 最近成功地址失效，公告地址正确：回退到公告地址，连接成功
+                p.a.addressBook[p.b.id] = p.b.address
+                p.a.trust.recordAddress(p.b.id, nobody.ip, nobody.port)
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
+        test("AU-D16：停止网络时关闭正在握手的连接，名额归还；停止之后不再建立 Session") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                val c = p.net.host("C", setOf(iface("e11", 192, 168, 1, 11)))
+                val silent = List(3) { (c.connect(iface("e11", 192, 168, 1, 11), ifB.address, p.b.port, 1_000) as ConnectResult.Ok).conn }
+                runCurrent()
+                p.b.manager.preTrustCount shouldBe 3
+                p.b.manager.shutdown(SessionCloseReason.BACKGROUND)
+                runCurrent()
+                // 不等 10 s 握手到期：停止时立即关闭
+                silent.map { closedByPeer(it) } shouldBe listOf(true, true, true)
+                p.b.manager.preTrustCount shouldBe 0
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Failed>()
+                runCurrent()
+                p.b.manager.sessions.value shouldBe emptyMap()
+                // 重新开始监听后照常建立
+                p.b.listen()
+                p.a.knows(p.b)
+                runCurrent()
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
         test("名额在注册为 Session（接受 SESSION、配对 promote）或 Pending 连接关闭时归还") {
             runTest {
                 val p = Pair2(this)
@@ -540,9 +604,10 @@ class SessionManagerTest : FunSpec({
                 val p = Pair2(this)
                 p.mutualTrust()
                 var armed = true
-                // decide() 读取信任之后立即删除，模拟并发的解除配对
+                var reads = 0
+                // decide() 读取信任之后立即删除，模拟并发的解除配对。第 1 次读取是 openDevice 取最近成功地址（AU-L17），第 2 次在 decide() 中
                 p.a.trust.afterGet = { id ->
-                    if (armed && id == p.b.id) {
+                    if (armed && id == p.b.id && ++reads == 2) {
                         armed = false
                         p.a.trust.delete(id)
                     }
@@ -671,6 +736,61 @@ class SessionManagerTest : FunSpec({
                 next.forEach { it.close() }
                 runCurrent()
                 manager.preTrustCount shouldBe 0
+            }
+        }
+
+        test("AU-M2：读取不响应取消（Android 阻塞套接字）时，握手到期后关闭连接并归还名额，可信设备随后照常连入") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val net = InMemoryNetwork()
+                val host = net.host("B", setOf(ifB))
+                // 入站连接的读取像 Android 阻塞套接字一样不响应协程取消，只有关闭连接才返回
+                val transport = object : Transport by host {
+                    override fun listen(candidatePorts: List<Int>): TcpListener? {
+                        val l = host.listen(candidatePorts) ?: return null
+                        return object : TcpListener by l {
+                            override suspend fun accept(): TcpConn? {
+                                val c = l.accept() ?: return null
+                                val closed = CompletableDeferred<Unit>()
+                                return object : TcpConn by c {
+                                    override suspend fun read(buf: ByteArray, off: Int, len: Int): Int = withContext(NonCancellable) {
+                                        val r = async { c.read(buf, off, len) }
+                                        select {
+                                            r.onAwait { it }
+                                            closed.onAwait { r.cancel(); -1 }
+                                        }
+                                    }
+
+                                    override fun close() {
+                                        closed.complete(Unit)
+                                        c.close()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                val trust = InMemoryTrustStore()
+                val manager = SessionManager(
+                    transport, host.monitor, DeviceIdentity(deviceIdOf(2), keyPairOf(2), "B"), DeviceType.ANDROID,
+                    trust, clock, backgroundScope,
+                )
+                val port = manager.startListening().shouldBeInstanceOf<ListenResult.Ok>().port
+                val rawIf = iface("wlan0", 192, 168, 1, 9)
+                val raw = net.host("raw", setOf(rawIf))
+                // 4 条连上后什么都不发的连接占满该 IP 的名额
+                val silent = List(SessionManager.MAX_PRETRUST_INBOUND_PER_IP) { (raw.connect(rawIf, ifB.address, port, 1_000) as ConnectResult.Ok).conn }
+                runCurrent()
+                manager.preTrustCount shouldBe SessionManager.MAX_PRETRUST_INBOUND_PER_IP
+                advance(SessionTimings().inboundHandshakeMs + HANDSHAKE_WATCHDOG_GRACE_MS + 1)
+                manager.preTrustCount shouldBe 0
+                silent.forEach { closedByPeer(it) shouldBe true }
+
+                // 名额归还后可信设备照常建立 Session
+                val a = TestDevice("A", 1, ifA, net, clock, backgroundScope)
+                a.trust.upsert(TrustedDevice(deviceIdOf(2), "B", DeviceType.ANDROID, keyPairOf(2).publicKey, pairedAtUtcMs = 0))
+                trust.upsert(TrustedDevice(a.id, "A", DeviceType.ANDROID, a.publicKey, pairedAtUtcMs = 0))
+                a.manager.open(Target.Address(ifB.address, port)).shouldBeInstanceOf<OpenResult.Ok>()
             }
         }
     }

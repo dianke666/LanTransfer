@@ -60,6 +60,28 @@ internal static class NameText
         return n;
     }
 
+    /// <summary>前 <paramref name="n"/> 个码点（不足 <paramref name="n"/> 个时原样返回）。</summary>
+    public static string TakeCodePoints(string s, int n)
+    {
+        var count = 0;
+        for (var i = 0; i < s.Length; i++)
+        {
+            if (count == n)
+            {
+                return s[..i];
+            }
+
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                i++;
+            }
+
+            count++;
+        }
+
+        return s;
+    }
+
     /// <summary>第一个 "." 之前的部分去除末尾空格后，不区分大小写地等于 Windows 保留名。</summary>
     public static bool IsReserved(string s)
     {
@@ -98,18 +120,18 @@ public static class FileNameSanitizer
             s1 = string.Empty;
         }
 
-        // S2：非法字符与控制字符替换为 "_"；记下扩展名 ext₀
+        // S2：非法字符、控制字符与双向控制字符替换为 "_"；记下扩展名 ext₀
         var sb = new StringBuilder(s1.Length);
         foreach (var c in s1)
         {
-            sb.Append(Illegal.Contains(c, StringComparison.Ordinal) || c <= 0x1F || c == 0x7F ? '_' : c);
+            sb.Append(Illegal.Contains(c, StringComparison.Ordinal) || c <= 0x1F || c == 0x7F || IsBidiControl(c) ? '_' : c);
         }
 
         var s2 = sb.ToString();
         var ext0 = s2[NameText.ExtensionStart(s2)..];
 
         // L：循环执行 L1–L4 直到一整轮没有变化
-        var name = s2;
+        var name = PreShorten(s2, profile);
         while (true)
         {
             var before = name;
@@ -138,6 +160,57 @@ public static class FileNameSanitizer
                 return name;
             }
         }
+    }
+
+    /// <summary>成批截短的门槛与保留长度：上限 255 的 2 倍，留出足够余量（AU-M3）。</summary>
+    internal const int PreshortenCodePoints = 2 * NameText.MaxLength;
+
+    /// <summary>
+    /// 超长名称先成批截短，再进入 L 循环（AU-M3），结果与直接运行 L 循环相同，论证见 Kotlin 侧 <c>FileNameSanitizer.preShorten</c>。
+    /// L 循环每轮的代价与名称长度成正比、每轮只删 1 个码点，对方发来上百万个字符的名称时要运行数小时。
+    /// </summary>
+    private static string PreShorten(string s, FsProfile profile)
+    {
+        if (NameText.CodePoints(s) <= PreshortenCodePoints)
+        {
+            return s;
+        }
+
+        var name = profile == FsProfile.Windows ? s.TrimEnd(' ', '.') : s; // L1：第一轮的第一步
+        var e = NameText.ExtensionStart(name);
+        var stem = NameText.TakeCodePoints(name[..e], PreshortenCodePoints);
+        var ext = name[e..];
+        if (NameText.CodePoints(ext) > PreshortenCodePoints)
+        {
+            // 补一个字母作为结尾，避免截短后的扩展名以空格结尾、被 L1 提前去掉
+            ext = NameText.TakeCodePoints(ext, PreshortenCodePoints) + "x";
+        }
+
+        return stem + ext;
+    }
+
+    /// <summary>
+    /// 会改变文字显示方向的控制字符：U+061C、U+200E、U+200F、U+202A–U+202E、U+2066–U+2069（16.5，AU-L5）。
+    /// 文件名中含有它们时，“invoice\u202Efdp.exe” 会显示成 “invoiceexe.pdf”。
+    /// </summary>
+    public static bool IsBidiControl(char c) =>
+        c is '\u061C' or '\u200E' or '\u200F' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
+
+    /// <summary>显示对端提供的文件名时使用：双向控制字符替换为 "_"，与保存时的处理一致（AU-L5）。</summary>
+    public static string DisplayName(string name)
+    {
+        if (!name.Any(IsBidiControl))
+        {
+            return name;
+        }
+
+        var sb = new StringBuilder(name.Length);
+        foreach (var c in name)
+        {
+            sb.Append(IsBidiControl(c) ? '_' : c);
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>回退名 file_YYYYMMDD_HHMMSS。</summary>

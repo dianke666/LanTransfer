@@ -77,6 +77,11 @@ class HookedReceiveStorage(private val inner: ReceiveStorage) : ReceiveStorage b
         beforeCommit?.invoke(temp)
         return inner.commit(temp, sanitizedName)
     }
+
+    override fun commitAs(temp: TempRef, finalName: String): CommitResult {
+        beforeCommit?.invoke(temp)
+        return inner.commitAs(temp, finalName)
+    }
 }
 
 /** 包装任务存储：可让 unfinished / addPendingCancel 抛出异常（T8）。 */

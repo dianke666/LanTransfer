@@ -491,4 +491,213 @@ public sealed class PlatformWindowsTests : IDisposable
         Assert.Equal("existing", File.ReadAllText(Path.Combine(recvDir, "Report.TXT")));
         Assert.Equal("new-content", File.ReadAllText(committed.FullPath));
     }
+
+    [Fact]
+    public void AU_L3_open_append_fails_when_the_temp_file_is_shorter_than_the_offset()
+    {
+        var recvDir = Path.Combine(_tempDir, "recv-short");
+        Directory.CreateDirectory(recvDir);
+        var storage = new FileSystemReceiveStorage(() => [new DirRef.Path(recvDir)]);
+        var temp = storage.CreateTemp(new DirRef.Path(recvDir), new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0x34, 16).ToArray())), 0);
+        var w = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(temp, 0)).Value;
+        Assert.IsType<IoResult.Ok>(w.Write("0123456789"u8));
+        w.Close();
+
+        // 续传位置在文件末尾之内：截到 offset 后追加
+        var w2 = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(temp, 4)).Value;
+        Assert.IsType<IoResult.Ok>(w2.Write("xy"u8));
+        w2.Close();
+        Assert.Equal("0123xy", File.ReadAllText(temp.Value));
+
+        // 文件被外部截短后，offset 超过长度：返回失败，文件不被清空
+        Assert.IsType<WriteResult<ITempWriter>.Failed>(storage.OpenAppend(temp, 100));
+        Assert.Equal("0123xy", File.ReadAllText(temp.Value));
+    }
+
+    [Fact]
+    public void AU_L4_types_that_install_apply_settings_or_run_code_need_confirmation()
+    {
+        foreach (var ext in new[] { ".theme", ".appinstaller", ".msix", ".appx", ".msu", ".ppkg", ".rdp", ".searchConnector-ms", ".website", ".wsb", ".xll", ".xlam", ".py", ".pyw" })
+        {
+            Assert.True(ShellFileLocator.IsHighRiskExtension(ext), ext);
+        }
+    }
+
+    [Fact]
+    public void AU_D8_notification_text_drops_characters_xml_does_not_allow()
+    {
+        Assert.Equal("abc", AppNotificationNotifier.XmlSafe("a\u0001b\u0000c"));
+        Assert.Equal("a\tb\nc\r", AppNotificationNotifier.XmlSafe("a\tb\nc\r"));
+        Assert.Equal("ab", AppNotificationNotifier.XmlSafe("a\uFFFEb\uFFFF"));
+        Assert.Equal("ab", AppNotificationNotifier.XmlSafe("a\uD800b"));
+        Assert.Equal("👍中文", AppNotificationNotifier.XmlSafe("👍中文"));
+    }
+
+    [Fact]
+    public void AU_L9_deleted_text_does_not_remain_in_the_database_or_wal_file()
+    {
+        var dbPath = Path.Combine(_tempDir, "secure.db");
+        using var db = new SqliteDatabase(dbPath, new FakeClock());
+        var history = new SqliteHistoryStore(db);
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x05, 16).ToArray()));
+
+        TextRecord Text(byte b, string body) =>
+            new(0, peer, "p", new MessageId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray())), Direction.Receive, Bytes.Of(StrictUtf8.Encode(body)), 1, new RecordTime(1, 0), TextStatus.Delivered);
+
+        byte[] OnDisk()
+        {
+            var all = new List<byte>();
+            foreach (var p in new[] { dbPath, dbPath + "-wal" })
+            {
+                if (File.Exists(p))
+                {
+                    using var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var ms = new MemoryStream();
+                    fs.CopyTo(ms);
+                    all.AddRange(ms.ToArray());
+                }
+            }
+
+            return all.ToArray();
+        }
+
+        bool Contains(byte[] hay, string marker)
+        {
+            var needle = System.Text.Encoding.UTF8.GetBytes(marker);
+            return hay.AsSpan().IndexOf(needle) >= 0;
+        }
+
+        var one = "secret-one-" + Guid.NewGuid().ToString("N");
+        var two = "secret-two-" + Guid.NewGuid().ToString("N");
+        var kept = "kept-" + Guid.NewGuid().ToString("N");
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Text(1, one)));
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Text(2, two)));
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Text(3, kept)));
+        Assert.True(Contains(OnDisk(), one));
+
+        var items = Assert.IsType<ListResult<HistoryRecord>.Ok>(history.List()).Items;
+        var first = items.OfType<HistoryRecord.Text>().Single(t => System.Text.Encoding.UTF8.GetString(t.Record.TextUtf8.Span) == one);
+        Assert.IsType<StoreResult.Ok>(history.Delete(new RecordId(first.Record.Seq)));
+        var disk = OnDisk();
+        Assert.False(Contains(disk, one));
+        Assert.True(Contains(disk, two));
+
+        Assert.IsType<StoreResult.Ok>(history.DeletePeerRecords(peer));
+        disk = OnDisk();
+        Assert.False(Contains(disk, two));
+        Assert.False(Contains(disk, kept));
+    }
+
+    [Fact]
+    public void AU_L7_temp_folder_that_is_a_junction_is_neither_written_listed_nor_cleaned()
+    {
+        var recvDir = Path.Combine(_tempDir, "recv-junction");
+        var outside = Path.Combine(_tempDir, "outside");
+        Directory.CreateDirectory(recvDir);
+        Directory.CreateDirectory(outside);
+        var tid = new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0x47, 16).ToArray()));
+        var victim = Path.Combine(outside, $"{tid.Value.ToHex()}-0.part");
+        File.WriteAllText(victim, "keep");
+
+        // 其他用户把 .lantransfer-tmp 换成指向接收目录外的目录联接（mklink /J 不需要管理员权限）
+        var link = Path.Combine(recvDir, FileSystemReceiveStorage.TempFolderName);
+        using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{outside}\"")
+               {
+                   UseShellExecute = false,
+                   CreateNoWindow = true,
+                   RedirectStandardOutput = true,
+               })!)
+        {
+            p.WaitForExit(10_000);
+        }
+
+        Assert.True((File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0, "目录联接未建立");
+
+        var storage = new FileSystemReceiveStorage(() => [new DirRef.Path(recvDir)]);
+        var temp = storage.CreateTemp(new DirRef.Path(recvDir), tid, 0);
+        Assert.IsType<WriteResult<ITempWriter>.Failed>(storage.OpenAppend(temp, 0));
+        Assert.IsType<ReadResult<IChunkReader>.Failed>(storage.OpenRead(temp));
+        Assert.IsType<CommitResult.Failed>(storage.Commit(temp, "a.txt"));
+        Assert.Empty(storage.ListTemps());
+        Assert.False(storage.Delete(temp));
+        Assert.Equal("keep", File.ReadAllText(victim));
+        Assert.False(File.Exists(Path.Combine(recvDir, "a.txt")));
+
+        Directory.Delete(link);
+    }
+
+    [Fact]
+    public void AU_D6_commit_works_when_the_full_path_exceeds_260_characters()
+    {
+        Assert.Equal(@"\\?\C:\a\b.txt", FileSystemReceiveStorage.ExtendedPath(@"C:\a\b.txt"));
+        Assert.Equal(@"\\?\UNC\srv\share\b.txt", FileSystemReceiveStorage.ExtendedPath(@"\\srv\share\b.txt"));
+        Assert.Equal(@"\\?\C:\a\b.txt", FileSystemReceiveStorage.ExtendedPath(@"\\?\C:\a\b.txt"));
+
+        var recvDir = Path.Combine(_tempDir, "recv-long");
+        Directory.CreateDirectory(recvDir);
+        var storage = new FileSystemReceiveStorage(() => [new DirRef.Path(recvDir)]);
+        var temp = storage.CreateTemp(new DirRef.Path(recvDir), new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0x36, 16).ToArray())), 0);
+        var w = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(temp, 0)).Value;
+        Assert.IsType<IoResult.Ok>(w.Write("long"u8));
+        w.Close();
+
+        // 名称 250 个字符（未超过单个文件名 255 的上限），加上目录后完整路径超过 260
+        var name = new string('长', 246) + ".txt";
+        Assert.True(Path.Combine(recvDir, name).Length > 260);
+        var ok = Assert.IsType<CommitResult.Ok>(storage.Commit(temp, name));
+        Assert.Equal(name, ok.FinalName);
+        Assert.Equal("long", File.ReadAllText(Path.Combine(recvDir, name)));
+
+        // 重名时同样能追加序号
+        var temp2 = storage.CreateTemp(new DirRef.Path(recvDir), new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0x37, 16).ToArray())), 0);
+        var w2 = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(temp2, 0)).Value;
+        Assert.IsType<IoResult.Ok>(w2.Write("two"u8));
+        w2.Close();
+        var ok2 = Assert.IsType<CommitResult.Ok>(storage.Commit(temp2, name));
+        Assert.NotEqual(name, ok2.FinalName);
+        Assert.Equal("two", File.ReadAllText(Path.Combine(recvDir, ok2.FinalName)));
+    }
+
+    [Fact]
+    public void AU_D9_notification_arguments_parse_to_the_same_action_for_launch_and_running_activation()
+    {
+        Assert.Equal(new NotificationAction("open_file", null, "ab", 3), AppNotificationNotifier.ActionOf("action=open_file&id=ab&idx=3"));
+        Assert.Equal(new NotificationAction("copy_text", "p1", "m1", null), AppNotificationNotifier.ActionOf("action=copy_text&peer=p1&id=m1"));
+        Assert.Null(AppNotificationNotifier.ActionOf("peer=p1"));
+        Assert.Null(AppNotificationNotifier.ActionOf(string.Empty));
+    }
+
+    [Fact]
+    public void AU_D17_commit_as_uses_the_exact_name_never_overwrites_and_find_committed_locates_it()
+    {
+        var recvDir = Path.Combine(_tempDir, "recv-commit-as");
+        Directory.CreateDirectory(recvDir);
+        var dir = new DirRef.Path(recvDir);
+        var storage = new FileSystemReceiveStorage(() => [dir]);
+
+        TempRef Temp(byte b, string content)
+        {
+            var t = storage.CreateTemp(dir, new TransferId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray())), 0);
+            var w = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(t, 0)).Value;
+            Assert.IsType<IoResult.Ok>(w.Write(System.Text.Encoding.UTF8.GetBytes(content)));
+            w.Close();
+            return t;
+        }
+
+        File.WriteAllText(Path.Combine(recvDir, "taken.txt"), "old");
+        var t1 = Temp(0x41, "new");
+        Assert.IsType<CommitResult.NameTaken>(storage.CommitAs(t1, "taken.txt"));
+        Assert.Equal("old", File.ReadAllText(Path.Combine(recvDir, "taken.txt")));
+        Assert.True(File.Exists(t1.Value));
+
+        var ok = Assert.IsType<CommitResult.Ok>(storage.CommitAs(t1, "exact.txt"));
+        Assert.Equal("exact.txt", ok.FinalName);
+        Assert.False(File.Exists(t1.Value));
+
+        var found = storage.FindCommitted(dir, "exact.txt");
+        Assert.NotNull(found);
+        Assert.Equal(3, found.Length);
+        Assert.Equal(ok.StoredRef, found.Result.StoredRef);
+        Assert.Null(storage.FindCommitted(dir, "missing.txt"));
+    }
 }

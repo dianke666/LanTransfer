@@ -306,6 +306,36 @@ public sealed class PairingServiceTests
     // ---- 扫码配对 ----
 
     [Fact]
+    public async Task AU_L18_leaving_the_qr_screen_revokes_the_token_and_returning_issues_a_new_one()
+    {
+        var w = new World();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Kit.Ct);
+        string? text = null;
+        var reader = Task.Run(
+            async () =>
+            {
+                await foreach (var s in w.B.Service.QrScreenAsync(cts.Token))
+                {
+                    if (s is QrScreenState.Showing sh)
+                    {
+                        Volatile.Write(ref text, sh.Text);
+                    }
+                }
+            },
+            Kit.Ct);
+        await Kit.WaitUntilAsync(() => Volatile.Read(ref text) is not null, "first qr");
+        cts.Cancel();
+        await reader.WaitAsync(TimeSpan.FromSeconds(10), Kit.Ct);
+        Assert.Equal(Done(PairingResult.TokenInvalid), await Kit.Within(w.A.Service.PairByQrAsync(text!)));
+        Assert.Null(w.B.D.Trust.Get(w.A.D.Id));
+
+        w.B.ShowQr();
+        await Kit.WaitUntilAsync(() => w.B.Qr.Count > 0, "second qr");
+        Assert.NotEqual(text, w.B.LastQr.Text);
+        Assert.Equal(Done(PairingResult.Success), await Kit.Within(w.A.Service.PairByQrAsync(w.B.LastQr.Text)));
+    }
+
+    [Fact]
     public async Task Qr_pairing_succeeds_and_used_token_is_refreshed_within_2s()
     {
         var w = new World();

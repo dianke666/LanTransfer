@@ -448,6 +448,48 @@ public sealed class TextServiceTests
     }
 
     [Fact]
+    public async Task AU_M6_restore_keeps_only_the_newest_items_per_peer_within_the_caps()
+    {
+        var w = new TextWorld();
+        static MessageId Id(int i)
+        {
+            var b = new byte[16];
+            b[0] = (byte)(i >> 8);
+            b[1] = (byte)i;
+            b[15] = 0x5A;
+            return new MessageId(Bytes16.Of(b));
+        }
+
+        var baseRec = new TextRecord(0, w.B.D.Id, "B", Id(0), Direction.Receive, Bytes.Of(Utf8("x")), 1_000, new RecordTime(1_000, 480), TextStatus.Received);
+        for (var i = 0; i < 600; i++)
+        {
+            w.A.History.AppendText(baseRec with { MessageId = Id(i), TextUtf8 = Bytes.Of(Utf8("m" + i)) });
+        }
+
+        await w.A.Service.RestoreOnStartupAsync();
+        var items = w.A.Items(w.B.D);
+        Assert.Equal(TextService.MaxConversationItems, items.Count);
+        Assert.Equal("m100", items[0].Body);
+        Assert.Equal("m599", items[^1].Body);
+        Assert.Equal("m0", w.A.Service.OriginalText(w.B.D.Id, Id(0)));
+    }
+
+    [Fact]
+    public async Task AU_M6_restore_keeps_only_the_newest_bodies_within_the_character_cap()
+    {
+        var w = new TextWorld();
+        var big = new string('a', (1024 * 1024) - 1);
+        for (var i = 0; i < 5; i++)
+        {
+            w.A.History.AppendText(new TextRecord(0, w.B.D.Id, "B", TextKit.MessageIdOf(40 + i), Direction.Receive, Bytes.Of(Utf8(big + i)), 1_000, new RecordTime(1_000, 480), TextStatus.Received));
+        }
+
+        await w.A.Service.RestoreOnStartupAsync();
+        // 4 条约 1 MiB 的正文正好在 4 MiB 码元以内，第 5 条（最早的）不保留
+        Assert.Equal(['1', '2', '3', '4'], w.A.Items(w.B.D).Select(i => i.Body[^1]));
+    }
+
+    [Fact]
     public async Task Restore_DeliveredRecordsAreNotKeptInOutgoing_FailedStillRetriable()
     {
         var w = new TextWorld();

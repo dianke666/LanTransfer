@@ -72,8 +72,8 @@ interface Notifier {
     /** 21.8；fileCount 只在 FILE_OFFER 时给出。 */
     fun request(key: NotifyKey, peerName: String, kind: RequestKind, fileCount: Int?)
 
-    /** 21.10 */
-    fun problem(key: NotifyKey, peerName: String, fileName: String?, status: String)
+    /** 21.10：点击后打开与 [peer] 的会话（AU-D15）。 */
+    fun problem(key: NotifyKey, peer: DeviceId, peerName: String, fileName: String?, status: String)
 
     /** 21.1，Android 专用（前台服务通知）；Windows 实现可忽略。 */
     fun progress(task: TransferId, peerName: String, fileName: String, percent: Int)

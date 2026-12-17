@@ -100,6 +100,12 @@ class LanTransferApp : Application() {
     /** 保护 [backgroundShutdownJob] 与 [serviceKey]。 */
     private val serviceLock = Any()
     private val sourceGrantLock = Any()
+
+    /** 正在复制、还没放进待发送列表的分享副本的子目录名（AU-L11），只在 [sourceGrantLock] 内访问。 */
+    private val copiesInFlight = HashSet<String>()
+
+    /** 每个对端进行中的那次发送所发出的文件（AU-D10），只在 [sourceGrantLock] 内修改。 */
+    private val sendingSources = ConcurrentHashMap<DeviceId, List<SourceRef>>()
     private var backgroundShutdownJob: Job? = null
 
     /** 最近一次请求的前台服务状态（keepAlive, 有活跃传输）；null 表示未知，下次同步时一定重新请求。 */
@@ -362,63 +368,101 @@ class LanTransferApp : Application() {
      * - 能持久化读权限的（文件选择器返回的文档）持久化后直接引用原 URI；
      * - 不能持久化的（系统分享传入的临时授权）在 [AndroidSharedFileCopies.MAX_COPY_BYTES] 以内、剩余空间足够时
      *   复制为私有副本并引用副本；其余仍引用原 URI，计入 [AddSourcesResult.temporaryCount]。
-     * 复制与加入列表在同一把锁内完成，清理副本（[releaseUnusedSharedCopies]）不会删掉还没放进列表的副本。
+     *
+     * 复制在锁外进行（AU-L11）：分享方的数据可能很慢甚至一直不结束，持锁复制会让其他添加和清理全部等待。
+     * 复制前在锁内登记副本的子目录名，清理（[releaseUnusedSharedCopies]）跳过登记中的目录，不会删掉还没放进列表的副本。
      */
-    fun addPendingSources(peer: DeviceId, uris: List<Uri>): AddSourcesResult = synchronized(sourceGrantLock) {
+    fun addPendingSources(peer: DeviceId, uris: List<Uri>): AddSourcesResult {
         if (uris.isEmpty()) return AddSourcesResult(tooMany = false, temporaryCount = 0)
-        if (pendingFiles[peer].orEmpty().size + uris.size > PendingListRules.MAX_FILES) {
-            return AddSourcesResult(tooMany = true, temporaryCount = 0)
+        val refs = arrayOfNulls<SourceRef>(uris.size)
+        val toCopy = ArrayList<Pair<Int, String>>()
+        synchronized(sourceGrantLock) {
+            if (pendingFiles[peer].orEmpty().size + uris.size > PendingListRules.MAX_FILES) {
+                return AddSourcesResult(tooMany = true, temporaryCount = 0)
+            }
+            // 系统对每个应用的持久化授权数有上限（Android 11 起 512，之前 128），超出时淘汰最早的授权，
+            // 其中可能有接收目录的授权：先释放不再需要的，再只在预算内持久化
+            releaseUnusedSourceGrants()
+            var count = runCatching { contentResolver.persistedUriPermissions.size }.getOrDefault(Int.MAX_VALUE)
+            val budget = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) 512 else 128) - GRANT_HEADROOM
+            for ((i, uri) in uris.withIndex()) {
+                val persisted = count < budget &&
+                    runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isSuccess
+                if (persisted) {
+                    count++
+                    refs[i] = SourceRef(uri.toString())
+                } else {
+                    // 每个副本一个随机命名的子目录：保留原文件名（对端看到的名称），同名文件互不覆盖
+                    val dirName = Bytes16.of(SecureRandomRng.nextBytes(16)).toHex()
+                    copiesInFlight += dirName
+                    toCopy += i to dirName
+                }
+            }
         }
-        // 系统对每个应用的持久化授权数有上限（Android 11 起 512，之前 128），超出时淘汰最早的授权，
-        // 其中可能有接收目录的授权：先释放不再需要的，再只在预算内持久化
-        releaseUnusedSourceGrants()
-        var count = runCatching { contentResolver.persistedUriPermissions.size }.getOrDefault(Int.MAX_VALUE)
-        val budget = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) 512 else 128) - GRANT_HEADROOM
-        val refs = ArrayList<SourceRef>(uris.size)
         var temporary = 0
-        for (uri in uris) {
-            val original = SourceRef(uri.toString())
-            val persisted = count < budget &&
-                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isSuccess
-            if (persisted) {
-                count++
-                refs += original
-                continue
+        try {
+            for ((i, dirName) in toCopy) {
+                val original = SourceRef(uris[i].toString())
+                val copy = sourceFiles.describe(original)?.takeIf { !it.isDirectory }?.let { meta ->
+                    sharedCopies.copy(uris[i], meta.name, meta.size, dirName)
+                }
+                refs[i] = copy ?: original.also { temporary++ }
             }
-            // 每个副本一个随机命名的子目录：保留原文件名（对端看到的名称），同名文件互不覆盖
-            val copy = sourceFiles.describe(original)?.takeIf { !it.isDirectory }?.let { meta ->
-                sharedCopies.copy(uri, meta.name, meta.size, Bytes16.of(SecureRandomRng.nextBytes(16)).toHex())
+            val list = refs.map { requireNotNull(it) }
+            synchronized(sourceGrantLock) {
+                // 复制期间界面线程可能改过列表（移除、清空、发送）：在当前列表上追加，并重新检查数量上限
+                var added = false
+                pendingFiles.compute(peer) { _, cur ->
+                    val base = cur.orEmpty()
+                    if (base.size + list.size > PendingListRules.MAX_FILES) {
+                        base.ifEmpty { null }
+                    } else {
+                        added = true
+                        base + list
+                    }
+                }
+                if (!added) {
+                    list.forEach { if (sharedCopies.owns(it)) sharedCopies.delete(it) }
+                    return AddSourcesResult(tooMany = true, temporaryCount = 0)
+                }
             }
-            if (copy != null) {
-                refs += copy
-            } else {
-                refs += original
-                temporary++
-            }
+        } finally {
+            synchronized(sourceGrantLock) { toCopy.forEach { copiesInFlight -= it.second } }
         }
-        // 复制期间界面线程可能改过列表（移除、清空、发送）：在当前列表上追加，并重新检查数量上限
-        var added = false
-        pendingFiles.compute(peer) { _, cur ->
-            val base = cur.orEmpty()
-            if (base.size + refs.size > PendingListRules.MAX_FILES) {
-                base.ifEmpty { null }
-            } else {
-                added = true
-                base + refs
-            }
-        }
-        if (!added) {
-            refs.forEach { if (sharedCopies.owns(it)) sharedCopies.delete(it) }
-            return AddSourcesResult(tooMany = true, temporaryCount = 0)
-        }
-        AddSourcesResult(tooMany = false, temporaryCount = temporary)
+        return AddSourcesResult(tooMany = false, temporaryCount = temporary)
     }
 
-    /** 删除不再被待发送列表和未结束任务引用的分享文件副本（A8）；读取未结束任务失败时不删。 */
+    /**
+     * 开始发送 [peer] 的待发送列表中的 [files]（AU-D10）：同一对端已有一次发送在进行时返回 false。
+     * 发送期间这些引用计入 [referencedSources]：建立连接最多要等 10 s，期间用户移除或清空列表，副本也不会被删掉。
+     */
+    fun beginSend(peer: DeviceId, files: List<SourceRef>): Boolean = synchronized(sourceGrantLock) {
+        sendingSources.putIfAbsent(peer, files) == null
+    }
+
+    /**
+     * 结束 [beginSend] 开始的发送。[sent] 为真（已发出 Offer）时只从待发送列表移除这次发出的文件，
+     * 发送期间新加入的保留（AU-D10）。引擎在 send 返回前已发布新任务，所以移除之后的清理仍能看到这些引用。
+     */
+    fun finishSend(peer: DeviceId, sent: Boolean) {
+        synchronized(sourceGrantLock) {
+            val files = sendingSources.remove(peer) ?: return
+            if (sent) {
+                pendingFiles.compute(peer) { _, cur ->
+                    val rest = cur.orEmpty().toMutableList()
+                    files.forEach { rest.remove(it) }
+                    rest.ifEmpty { null }
+                }
+            }
+        }
+        releaseUnusedSharedCopies()
+    }
+
+    /** 删除不再被待发送列表、进行中的发送和未结束任务引用的分享文件副本（A8）；读取未结束任务失败时不删。 */
     fun releaseUnusedSharedCopies() = synchronized(sourceGrantLock) {
         runCatching {
             val keep = referencedSources() ?: return@runCatching
-            sharedCopies.deleteUnused(keep)
+            sharedCopies.deleteUnused(keep, keepDirs = copiesInFlight.toSet())
         }
     }
 
@@ -431,6 +475,7 @@ class LanTransferApp : Application() {
             .filter { !it.task.state.isTerminal }
             .forEach { v -> v.task.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
         pendingFiles.values.forEach { list -> list.forEach { keep += it.value } }
+        sendingSources.values.forEach { list -> list.forEach { keep += it.value } }
         return keep
     }
 

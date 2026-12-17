@@ -5,6 +5,7 @@ package com.lantransfer.engine
 import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.FileState
 import com.lantransfer.domain.InterruptReason
+import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.TaskState
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
@@ -12,8 +13,11 @@ import com.lantransfer.protocol.FileChunk
 import com.lantransfer.protocol.FileEntry
 import com.lantransfer.protocol.FileOffer
 import com.lantransfer.protocol.FileOfferReply
+import com.lantransfer.protocol.FileResult
+import com.lantransfer.protocol.FileResultStatus
 import com.lantransfer.protocol.OfferDecision
 import com.lantransfer.protocol.ProtocolConstants
+import com.lantransfer.protocol.ProtocolMessage
 import com.lantransfer.protocol.ResumeAction
 import com.lantransfer.protocol.ResumeFilePlan
 import com.lantransfer.protocol.ResumePlan
@@ -132,6 +136,58 @@ class FileTransferEngineTest : FunSpec({
                 val id2 = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("y", 100))))
                 w.a.awaitState(id2, TaskState.CANNOT_SAVE)
                 w.b.state(id2) shouldBe TaskState.CANNOT_SAVE
+            }
+        }
+
+        test("AU-L2：发送方文件名中的孤立代理项替换为 U+FFFD，Offer 照常发出") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val ref = SourceRef("src:A/bad")
+                w.a.sources.put(ref, "a\uD800b.txt", Bytes.of(ByteArray(5) { 1 }))
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(ref)))
+                w.b.awaitState(id, TaskState.AWAITING_USER)
+                w.b.task(id).files.single().originalName shouldBe "a\uFFFDb.txt"
+                w.a.task(id).files.single().originalName shouldBe "a\uFFFDb.txt"
+            }
+        }
+
+        test("AU-M4：同一对端等待确认的任务达到上限后，新的 Offer 直接被拒绝，接收方不建任务") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val limit = FileTransferEngine.MAX_ACTIVE_RECEIVES_PER_PEER
+                val ids = (0 until limit).map { i -> sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))) }
+                for (id in ids) w.b.awaitState(id, TaskState.AWAITING_USER)
+                val extra = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("extra", 10))))
+                w.a.awaitState(extra, TaskState.REJECTED)
+                w.b.state(extra) shouldBe null
+                w.b.store.get(extra) shouldBe null
+                // 处理掉一个之后又可以接收新的 Offer
+                w.b.engine.reject(ids[0])
+                runCurrent()
+                val next = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("next", 10))))
+                w.b.awaitState(next, TaskState.AWAITING_USER)
+            }
+        }
+
+        test("AU-M4：同一原因的预检拒绝每个对端每 60 s 只记录 1 个，其余只回复") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                w.b.storage.dir(DirRef.Default).freeSpace = 1
+                val first = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("a", 100))))
+                w.a.awaitState(first, TaskState.NO_SPACE)
+                val second = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("b", 100))))
+                w.a.awaitState(second, TaskState.NO_SPACE)
+                w.b.state(first) shouldBe TaskState.NO_SPACE
+                w.b.state(second) shouldBe null
+                w.b.store.get(second) shouldBe null
+                testScheduler.advanceTimeBy(FileTransferEngine.PRECHECK_RECORD_INTERVAL_MS)
+                runCurrent()
+                val third = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("c", 100))))
+                w.a.awaitState(third, TaskState.NO_SPACE)
+                w.b.state(third) shouldBe TaskState.NO_SPACE
             }
         }
 
@@ -435,6 +491,53 @@ class FileTransferEngineTest : FunSpec({
                     w.b.state(tid) shouldBe TaskState.INTERRUPTED
                 }
                 resumeWith(ResumeFilePlan(0u, ResumeAction.CONTINUE, 10u))
+                w.b.state(tid) shouldBe TaskState.RUNNING
+            }
+        }
+
+        test("AU-L20、AU-L21：续传计划要写入的字节超过可用空间时按写入失败中断；没有续传请求的计划被忽略") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                val raw = TestDevice("R", 5, iface("wlan0", 192, 168, 1, 9), w.net, w.clock, backgroundScope)
+                raw.trusts(w.b.d)
+                w.b.d.trusts(raw)
+                w.b.d.trust.setAutoAccept(raw.id, true)
+                val tid = TransferId(Bytes16.of(ByteArray(16) { 4 }))
+                val s = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+                s.send(FileOffer(tid, listOf(FileEntry("x", 1000u, "a/b"))))
+                s.incoming.receive() shouldBe FileOfferReply(tid, OfferDecision.ACCEPT)
+                s.send(FileChunk(tid, 0u, 0u, Bytes.of(ByteArray(10) { 1 })))
+                runCurrent()
+                w.cut()
+                runCurrent()
+                w.b.state(tid) shouldBe TaskState.INTERRUPTED
+
+                val r = (raw.manager.open(Target.Device(w.b.d.id)) as OpenResult.Ok).session
+
+                // AU-L20：RESTART 把大小改为 1 TiB，可用空间只有 1 MiB：按写入失败中断，并告诉对方
+                w.b.storage.dir(DirRef.Default).freeSpace = 1L shl 20
+                r.send(ResumeRequest(tid))
+                while (r.incoming.receive() !is ResumeState) Unit
+                r.send(ResumePlan(tid, listOf(ResumeFilePlan(0u, ResumeAction.RESTART, 0u, ProtocolConstants.MAX_FILE_SIZE.toULong(), 1L))))
+                runCurrent()
+                w.b.state(tid) shouldBe TaskState.INTERRUPTED
+                w.b.view(tid).shouldNotBeNull().task.interrupt?.reason shouldBe InterruptReason.WRITE_FAILED
+                var result: ProtocolMessage
+                do { result = r.incoming.receive() } while (result !is FileResult)
+                (result as FileResult).status shouldBe FileResultStatus.WRITE_FAILED
+
+                // AU-L21：写入失败后 Session 仍在，对方不经 RESUME_REQUEST / RESUME_STATE 直接发来的计划不被接受
+                r.send(ResumePlan(tid, listOf(ResumeFilePlan(0u, ResumeAction.RESTART, 0u, 2000u, 1L))))
+                runCurrent()
+                w.b.state(tid) shouldBe TaskState.INTERRUPTED
+
+                // 空间足够时照常续传（RESTART 改为 2000 字节）
+                w.b.storage.dir(DirRef.Default).freeSpace = 1L shl 20
+                r.send(ResumeRequest(tid))
+                while (r.incoming.receive() !is ResumeState) Unit
+                r.send(ResumePlan(tid, listOf(ResumeFilePlan(0u, ResumeAction.RESTART, 0u, 2000u, 1L))))
+                runCurrent()
                 w.b.state(tid) shouldBe TaskState.RUNNING
             }
         }

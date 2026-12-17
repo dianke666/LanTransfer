@@ -260,3 +260,28 @@
 1. **iOS 真机侧载与三端互通实测（任务 5.7）**：从 GitHub Actions 下载 `LanTransfer-1.0.0-unsigned.ipa`，在 Windows 上通过 Sideloadly / AltStore 侧载到 iPhone / iPad，在 Wi-Fi 与手机热点下验证 iOS ↔ Windows / Android 扫码配对、手动连接、无损文字、多文件与断点续传。
 2. **可选 CI 优化**：为 `android-instrumented.yml`、`android-jvm.yml`、`windows.yml` 补充 `paths` 路径过滤，避免单端修改重复触发全平台模拟器矩阵。
 3. **跨端自动化互通测试（任务 22 / 34 / 35）**：按需推进 `interop-tests/` 自动化场景与性能基准。
+
+## 2026-12-11 至 12-17 阶段汇总（多轮审计修复、删除会话与三端同步）
+
+### 提交
+- `7779520`：第一、二轮审计修复。会话界面显示已结束的文件任务（从 TaskStore 读取最近 500 个并与引擎内任务合并）；新增“删除会话”，带二次确认，删除该设备的信任、文字与文件记录、未结束任务和待发送列表，已接收的文件保留；审计问题 W1–W14、A1–A17、T1–T9、S1–S9、IC1–IC16、IA1–IA14 与第二轮 R1–R8、SC1–SC5、IA-R1–IA-R6。
+- `a1d106d`：合并 origin/main 的 Windows / Android 加固与“以 .txt 发送”加 UTF‑8 BOM；修复连接关闭后、注销前仍会拿到已关闭 Session 的窗口（C# / Kotlin `LiveLocked`）。
+- `4bacf42`：iOS 同步已关闭 Session 窗口修复与 .txt BOM。
+- `87c8792`：iOS“以 .txt 发送”文件名改为 `文字_YYYYMMDD_HHMMSS.txt`（C1.12）；`.gitignore` 忽略 `__pycache__/`。
+- `dd98539`：
+  - Kotlin / C# SessionManager 注册前的信任检查改为锁外读取、锁内核对 close epoch（设计 C4.1）；
+  - Windows 打开可执行类文件前确认（需求 19.12）；
+  - Android 系统分享传入、无法持久授权的文件复制为私有副本（需求 14.11，设计 C5.2、M4）。
+
+### 验证（dd98539）
+- Windows：`dotnet build` 0 警告 0 错误；测试 400 项（Protocol 69、Domain 111、Engine 188、Platform.Windows 32）全部通过。
+- Android：protocol 64、domain 103、engine 184、app 20（1 项原有跳过）通过；lint 0 错误。
+- GitHub Actions：ios、windows、android-jvm、android-instrumented、interop 全部通过。iOS 只能靠 CI 编译验证，本机没有 Swift 工具链。
+
+### 审计跟踪
+- 2026-12-17 全工程审计的待修复项、历次已修复项与已接受的风险见 [audit-tracker.md](audit-tracker.md)。
+
+### 已知未处理（经确认保持现状）
+- 未配对入站连接名额（全局 16、每 IP 4）可被 4 个 IP 占满，期间可信设备的入站 Session 也会被拒。
+- iOS：写库失败的文字在前台不显示；界面有少量硬编码中文。iOS 相关问题暂停处理。
+- Android：Keystore 永久不可用时停在“重试”；超过 512 MiB 的分享文件不复制，离开应用后可能无法续传。

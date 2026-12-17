@@ -2,8 +2,11 @@
 
 package com.lantransfer.engine
 
+import com.lantransfer.engine.ports.TcpConn
 import com.lantransfer.engine.testing.FakeClock
 import com.lantransfer.protocol.Bytes
+import com.lantransfer.protocol.FileEntry
+import com.lantransfer.protocol.FileOffer
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.FileChunk
 import com.lantransfer.protocol.FrameEncoder
@@ -34,6 +37,7 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.toList
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -290,6 +294,62 @@ class ConnectionTest : FunSpec({
                 t.peer.receive() shouldBe TextAck(MessageId(Bytes16.of(ByteArray(16))))
                 t.peer.receive() shouldBe SessionClose(SessionCloseReason.NORMAL)
                 t.peer.receive().shouldBeNull()
+            }
+        }
+    }
+
+    context("无法编码的消息（AU-L2）") {
+        test("写循环遇到无法编码的消息时以协议错误关闭连接，不抛出异常") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                t.conn.activate()
+                val bad = FileOffer(TransferId(Bytes16.of(ByteArray(16))), listOf(FileEntry("a\uD800.txt", 1u, "text/plain")))
+                t.conn.enqueue(bad, Priority.CONTROL) shouldBe true
+                runCurrent()
+                t.conn.state.value.shouldBeInstanceOf<ConnState.Closed>().reason.shouldBeInstanceOf<CloseReason.ProtocolError>()
+            }
+        }
+    }
+
+    context("发送积压上限（AU-M5）") {
+        test("对端不读取、写出一直阻塞时，发送队列积压超过上限即以 PeerUnresponsive 关闭，之后入队返回 false") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                // 对端从不读取：写出永远不返回
+                val t = connectionUnderTest(backgroundScope, clock) { c ->
+                    object : TcpConn by c {
+                        override suspend fun write(b: ByteArray, off: Int, len: Int): Boolean = awaitCancellation()
+                    }
+                }
+                t.conn.activate()
+                val body = Bytes.of(ByteArray(1024 * 1024))
+                var accepted = 0
+                for (i in 0 until 64) {
+                    val msg = Text(MessageId(Bytes16.of(ByteArray(16) { i.toByte() })), 0, body)
+                    if (!t.conn.enqueue(msg, Priority.TEXT)) break
+                    accepted++
+                    runCurrent()
+                }
+                // 32 MiB 上限内最多容纳 31 条 1 MiB 的文字，写循环取走的一条不再计入
+                (accepted in 30..32) shouldBe true
+                t.conn.state.value shouldBe ConnState.Closed(CloseReason.PeerUnresponsive)
+                t.conn.enqueue(text(99), Priority.TEXT) shouldBe false
+            }
+        }
+
+        test("队列正常清空时，累计发送远超上限也不会关闭") {
+            runTest {
+                val clock = FakeClock(testScheduler)
+                val t = connectionUnderTest(backgroundScope, clock)
+                t.conn.activate()
+                val body = Bytes.of(ByteArray(1024 * 1024))
+                repeat(48) { i ->
+                    t.conn.enqueue(Text(MessageId(Bytes16.of(ByteArray(16) { i.toByte() })), 0, body), Priority.TEXT) shouldBe true
+                    runCurrent()
+                    t.peer.receive().shouldBeInstanceOf<Text>()
+                }
+                t.conn.state.value shouldBe ConnState.Active
             }
         }
     }

@@ -224,6 +224,7 @@ public static class UiText
     public static string DialogOpenExecutableTitle => Get("dialog_open_executable_title");
     public static string DialogOpenExecutableDesc(object name) => string.Format(ZhCn, Get("dialog_open_executable_desc"), name);
     public static string BtnOpenAnyway => Get("btn_open_anyway");
+    public static string ToastSettingsSaveFailed => Get("toast_settings_save_failed");
     public static string NotifyTextTitle(object peer) => string.Format(ZhCn, Get("notify_text_title"), peer);
     public static string NotifyFileDoneTitle(object peer) => string.Format(ZhCn, Get("notify_file_done_title"), peer);
     public static string NotifyPairReqTitle => Get("notify_pair_req_title");

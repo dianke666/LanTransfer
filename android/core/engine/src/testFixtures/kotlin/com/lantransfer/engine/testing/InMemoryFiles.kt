@@ -12,6 +12,7 @@ import com.lantransfer.domain.TempRef
 import com.lantransfer.engine.ports.ChunkReader
 import com.lantransfer.engine.ports.Clock
 import com.lantransfer.engine.ports.CommitResult
+import com.lantransfer.engine.ports.CommittedFile
 import com.lantransfer.engine.ports.IoResult
 import com.lantransfer.engine.ports.OutgoingTextCache
 import com.lantransfer.engine.ports.ReadResult
@@ -54,6 +55,9 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
 
     /** 返回非 null 时提交失败。 */
     var commitFailure: (TempRef) -> String? = { null }
+
+    /** commitAs 改名成功之后调用；抛出异常可模拟改名之后、写库之前进程被结束（AU-D17）。 */
+    var afterCommit: (TempRef, String) -> Unit = { _, _ -> }
 
     /** 返回非 null 时 createTemp 抛出该异常（模拟 SAF 授权被收回、MediaStore 插入返回 null）。 */
     var createTempFailure: (DirRef, TransferId, Int) -> Exception? = { _, _, _ -> null }
@@ -166,6 +170,29 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
         temps.remove(temp)
         val fullPath = "${pathOf(t.dir)}/$final"
         CommitResult.Ok(final, fullPath, StoredFileRef("mem:$fullPath"))
+    }
+
+    override fun commitAs(temp: TempRef, finalName: String): CommitResult {
+        val r = synchronized(this) {
+            val t = temps[temp] ?: return CommitResult.Failed("临时文件不存在")
+            commitFailure(temp)?.let { return CommitResult.Failed(it) }
+            val d = dir(t.dir)
+            if (!d.exists || !d.writable) return CommitResult.Failed("接收目录不可写入")
+            if (d.files.keys.any { sameName(it, finalName) }) return CommitResult.NameTaken
+            d.files[finalName] = Bytes.of(t.bytes())
+            temps.remove(temp)
+            val fullPath = "${pathOf(t.dir)}/$finalName"
+            CommitResult.Ok(finalName, fullPath, StoredFileRef("mem:$fullPath"))
+        }
+        afterCommit(temp, finalName)
+        return r
+    }
+
+    override fun findCommitted(dir: DirRef, finalName: String): CommittedFile? = synchronized(this) {
+        val d = dir(dir)
+        val name = d.files.keys.firstOrNull { sameName(it, finalName) } ?: return null
+        val fullPath = "${pathOf(dir)}/$name"
+        CommittedFile(CommitResult.Ok(name, fullPath, StoredFileRef("mem:$fullPath")), d.files.getValue(name).size.toLong())
     }
 
     override fun delete(temp: TempRef): Boolean = synchronized(this) { temps.remove(temp) != null }

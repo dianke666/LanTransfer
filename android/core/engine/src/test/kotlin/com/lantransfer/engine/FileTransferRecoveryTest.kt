@@ -42,6 +42,7 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.matchers.types.shouldBeSameInstanceAs
 import kotlinx.coroutines.CancellationException
@@ -650,6 +651,60 @@ class FileTransferRecoveryTest : FunSpec({
                 w.b.engine.forgetPeer(w.a.d.id)
                 runCurrent()
                 done.forEach { w.b.notifier.active.keys.contains(NotifyKey.File(it, 0)) shouldBe false }
+            }
+        }
+    }
+
+    context("AU-D17：改名之后、记为完成之前进程被结束") {
+        test("改名前已把最终名称写进任务记录；续传时找回已改名的文件，不再重收，也不另存为 name (1)") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                var plannedInStore: String? = null
+                var armed = true
+                w.b.storage.afterCommit = { _, _ ->
+                    if (armed) {
+                        armed = false
+                        plannedInStore = w.b.store.unfinished().single().files.single().finalName
+                        throw java.io.IOException("进程被结束")
+                    }
+                }
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("report.pdf", 5_000))))
+                w.b.awaitState(id, TaskState.INTERRUPTED)
+                // 改名已完成、任务没有记为完成：与改名之后进程被结束时数据库中的状态相同
+                plannedInStore shouldBe "report.pdf"
+                w.b.storage.filesIn(DirRef.Default).keys shouldBe setOf("report.pdf")
+                w.b.view(id).shouldNotBeNull().task.files.single().state shouldNotBe FileState.COMPLETED
+
+                w.b.engine.resume(id) shouldBe ResumeResult.Started
+                w.b.awaitState(id, TaskState.COMPLETED)
+                w.a.awaitState(id, TaskState.COMPLETED)
+                w.b.storage.filesIn(DirRef.Default).keys shouldBe setOf("report.pdf")
+                val f = w.b.view(id).shouldNotBeNull().task.files.single()
+                f.finalName shouldBe "report.pdf"
+                f.storedRef.shouldNotBeNull()
+            }
+        }
+    }
+
+    context("AU-L19：重用已移出内存的任务的 transfer_id") {
+        test("对方用已结束任务的 transfer_id 发来新的 Offer：忽略，数据库中的旧记录不变") {
+            runTest {
+                val w = XferWorld(this, timings = TransferTimings(settledKept = 1))
+                w.autoAccept()
+                runCurrent()
+                val done = (1..3).map { i ->
+                    sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))).also { w.b.awaitState(it, TaskState.COMPLETED) }
+                }
+                runCurrent()
+                w.b.view(done[0]).shouldBeNull() // 已移出内存
+                val before = w.b.store.get(done[0]).shouldNotBeNull()
+                val s = w.a.d.manager.session(w.b.d.id).shouldNotBeNull()
+                s.send(FileOffer(done[0], listOf(FileEntry("evil.bin", 5u, "a/b"))))
+                runCurrent()
+                w.b.view(done[0]).shouldBeNull()
+                w.b.store.get(done[0]) shouldBe before
             }
         }
     }

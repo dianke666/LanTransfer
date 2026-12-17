@@ -83,6 +83,14 @@ class PairingTokenRegistry(private val rng: Rng) {
         if (activeLease == lease.id) activeLease = null
     }
 
+    /**
+     * 离开二维码界面：当前令牌立即作废，之后的校验一律失败（AU-L18）。正在进行的扫码配对（已校验通过）不受影响，
+     * 仍可 markUsed / release。再次进入二维码界面时重新 issue。
+     */
+    fun revoke() {
+        current = null
+    }
+
     /** 当前令牌已失效（或从未 issue）→ 调用方在 2 s 内重新 issue（8.7）。使用中不算失效。 */
     fun needsRefresh(nowMono: Long): Boolean = current == null || !isUsable(nowMono)
 

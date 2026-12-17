@@ -38,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.security.KeyStoreException
 import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -169,6 +170,15 @@ class DataStoreSettingsStore(
     }
 }
 
+/** 身份文件的加密密钥来源，默认是 AndroidKeyStore；测试可换成软件密钥。 */
+interface IdentityKeySource {
+    /** 只读取已有密钥：不存在时返回 null；密钥库暂时不可用时抛出异常。 */
+    fun find(): SecretKey?
+
+    /** 读取或创建密钥；不可用时返回 null。 */
+    fun getOrCreate(): SecretKey?
+}
+
 /**
  * Android Keystore 保护的本机身份存储（设计 M4、需求 4.1–4.7、Q14）：
  * 使用 AndroidKeyStore AES-256-GCM 密钥加密 device_id(16) || private_key(32) || public_key(32)，
@@ -181,13 +191,15 @@ class KeystoreIdentityStore(
     private val context: Context,
     private val settings: DataStoreSettingsStore,
     private val rng: Rng,
+    private val keys: IdentityKeySource = AndroidKeystoreKeys(),
 ) : IdentityStore {
     private val identityFile = File(context.applicationContext.noBackupFilesDir, "identity.bin")
     private val backupFile = File(identityFile.parentFile, "${identityFile.name}.bak")
     private var cached: DeviceIdentity? = null
 
     private sealed interface LoadOutcome {
-        data class Ok(val identity: DeviceIdentity) : LoadOutcome
+        /** [fromPlain]：读自 Keystore 不可用时写入的明文格式。 */
+        data class Ok(val identity: DeviceIdentity, val fromPlain: Boolean) : LoadOutcome
 
         /** 数据本身无效，无法再读出原身份。 */
         data object Corrupt : LoadOutcome
@@ -220,6 +232,7 @@ class KeystoreIdentityStore(
             when (r) {
                 is LoadOutcome.Ok -> {
                     cached = r.identity
+                    if (r.fromPlain) encryptPlainFile(r.identity)
                     return IdentityLoad.Loaded(r.identity)
                 }
                 is LoadOutcome.Unavailable -> return IdentityLoad.SaveFailed(r.detail, corrupted = false)
@@ -267,7 +280,8 @@ class KeystoreIdentityStore(
             // 文件被占用、无法访问等
             return LoadOutcome.Unavailable(e.message ?: "无法读取身份文件")
         }
-        val plain = when (raw.firstOrNull()?.toInt()) {
+        val format = raw.firstOrNull()?.toInt()
+        val plain = when (format) {
             FORMAT_KEYSTORE_GCM -> {
                 if (raw.size != GCM_FILE_SIZE) return LoadOutcome.Corrupt
                 val key = when (val k = loadKeystoreKey()) {
@@ -276,9 +290,7 @@ class KeystoreIdentityStore(
                     is KeyLookup.Unavailable -> return LoadOutcome.Unavailable(k.detail)
                 }
                 try {
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 1 + GCM_IV_SIZE)))
-                    cipher.doFinal(raw.copyOfRange(1 + GCM_IV_SIZE, raw.size))
+                    decrypt(raw, key)
                 } catch (_: BadPaddingException) {
                     // 含 AEADBadTagException：认证标签不符或密文格式无效，数据已损坏
                     return LoadOutcome.Corrupt
@@ -300,15 +312,17 @@ class KeystoreIdentityStore(
         val id = DeviceId(Bytes16.of(plain.copyOfRange(0, 16)))
         val kp = runCatching { X25519KeyPair.fromPrivateKey(plain.copyOfRange(16, 48)) }.getOrNull() ?: return LoadOutcome.Corrupt
         if (kp.publicKey != Bytes.of(plain.copyOfRange(48, IDENTITY_SIZE))) return LoadOutcome.Corrupt
-        return LoadOutcome.Ok(DeviceIdentity(id, kp, displayName()))
+        return LoadOutcome.Ok(DeviceIdentity(id, kp, displayName()), fromPlain = format == FORMAT_FALLBACK_PLAIN)
     }
 
+    private fun plainBytes(identity: DeviceIdentity): ByteArray = ByteBuffer.allocate(IDENTITY_SIZE)
+        .put(identity.deviceId.value.toByteArray())
+        .put(identity.keyPair.privateKeyBytes())
+        .put(identity.keyPair.publicKey.toByteArray())
+        .array()
+
     private fun trySave(identity: DeviceIdentity): String? = try {
-        val plain = ByteBuffer.allocate(IDENTITY_SIZE)
-            .put(identity.deviceId.value.toByteArray())
-            .put(identity.keyPair.privateKeyBytes())
-            .put(identity.keyPair.publicKey.toByteArray())
-            .array()
+        val plain = plainBytes(identity)
 
         // 优先用 Keystore 加密保存；Keystore 不可用或加密失败时退回明文格式（文件位于应用私有目录），保证身份总能保存、应用照常联网
         val encoded = encryptWithKeystore(plain) ?: ByteBuffer.allocate(1 + plain.size)
@@ -316,6 +330,13 @@ class KeystoreIdentityStore(
             .put(plain)
             .array()
 
+        writeAtomically(encoded)
+        null
+    } catch (e: Throwable) {
+        e.message ?: "无法写入身份文件"
+    }
+
+    private fun writeAtomically(encoded: ByteArray) {
         identityFile.parentFile?.mkdirs()
         val tmp = File(identityFile.parentFile, "${identityFile.name}.tmp")
         tmp.writeBytes(encoded)
@@ -323,19 +344,30 @@ class KeystoreIdentityStore(
             identityFile.writeBytes(encoded)
             tmp.delete()
         }
-        null
-    } catch (e: Throwable) {
-        e.message ?: "无法写入身份文件"
+    }
+
+    /**
+     * 明文格式的身份在 Keystore 恢复可用后改为加密保存（AU-L13）。
+     * 先确认新文件能解密回原文再替换；任何一步失败都保持明文，下次启动再试，不影响本次使用。
+     */
+    private fun encryptPlainFile(identity: DeviceIdentity) {
+        val plain = plainBytes(identity)
+        val encoded = encryptWithKeystore(plain) ?: return
+        val key = (loadKeystoreKey() as? KeyLookup.Found)?.key ?: return
+        val back = runCatching { decrypt(encoded, key) }.getOrNull() ?: return
+        if (!back.contentEquals(plain)) return
+        runCatching { writeAtomically(encoded) }
+    }
+
+    private fun decrypt(raw: ByteArray, key: SecretKey): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 1 + GCM_IV_SIZE)))
+        return cipher.doFinal(raw.copyOfRange(1 + GCM_IV_SIZE, raw.size))
     }
 
     /** 只读取已有密钥、不创建：读取已加密的身份时密钥不存在，说明原身份已无法解密。 */
     private fun loadKeystoreKey(): KeyLookup = try {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        when (val k = ks.getKey(KEY_ALIAS, null)) {
-            is SecretKey -> KeyLookup.Found(k)
-            null -> if (ks.containsAlias(KEY_ALIAS)) KeyLookup.Unavailable("密钥库暂时不可用") else KeyLookup.Missing
-            else -> KeyLookup.Missing
-        }
+        keys.find()?.let { KeyLookup.Found(it) } ?: KeyLookup.Missing
     } catch (e: Exception) {
         // 包括 UnrecoverableKeyException：非用户认证绑定的密钥读取失败多为密钥库暂时不可用
         KeyLookup.Unavailable(e.message ?: "密钥库暂时不可用")
@@ -343,7 +375,7 @@ class KeystoreIdentityStore(
 
     /** 用 Keystore 包装密钥加密；Keystore 不可用或加密失败时返回 null。 */
     private fun encryptWithKeystore(plain: ByteArray): ByteArray? = runCatching {
-        val key = getOrCreateKeystoreKey() ?: return@runCatching null
+        val key = keys.getOrCreate() ?: return@runCatching null
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -355,22 +387,32 @@ class KeystoreIdentityStore(
             .array()
     }.getOrNull()
 
-    private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    /** AndroidKeyStore 中的 AES-256-GCM 包装密钥。 */
+    private class AndroidKeystoreKeys : IdentityKeySource {
+        override fun find(): SecretKey? {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val k = ks.getKey(KEY_ALIAS, null)
+            if (k == null && ks.containsAlias(KEY_ALIAS)) throw KeyStoreException("密钥库暂时不可用")
+            return k as? SecretKey
+        }
+
+        override fun getOrCreate(): SecretKey? = runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build(),
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        gen.generateKey()
-    }.getOrNull()
+            gen.generateKey()
+        }.getOrNull()
+    }
 
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"

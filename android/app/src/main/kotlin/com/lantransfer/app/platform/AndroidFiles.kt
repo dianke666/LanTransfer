@@ -14,6 +14,7 @@ import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.system.Os
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
@@ -29,6 +30,7 @@ import com.lantransfer.domain.TempInfo
 import com.lantransfer.domain.TempRef
 import com.lantransfer.engine.ports.ChunkReader
 import com.lantransfer.engine.ports.CommitResult
+import com.lantransfer.engine.ports.CommittedFile
 import com.lantransfer.engine.ports.IoResult
 import com.lantransfer.engine.ports.OutgoingTextCache
 import com.lantransfer.engine.ports.ReadResult
@@ -59,6 +61,12 @@ class AndroidReceiveStorage(
 ) : ReceiveStorage {
     private val resolver = context.applicationContext.contentResolver
     private val tempMeta = HashMap<String, TempRecord>()
+
+    /**
+     * 提交互斥（AU-M7）：几个接收任务的写盘协程会同时提交，“查重名”和“改名”之间不能交错，
+     * 否则两个同名文件都会判定为不重名、后改名的覆盖先改名的（Linux 的 rename 会替换已有文件）。
+     */
+    private val commitLock = Any()
 
     private data class TempRecord(val dir: DirRef, val task: TransferId, val index: Int)
 
@@ -129,10 +137,29 @@ class AndroidReceiveStorage(
         val path = when (dir) {
             DirRef.Default -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             is DirRef.Path -> File(dir.path)
-            is DirRef.Tree -> Environment.getExternalStorageDirectory()
+            is DirRef.Tree -> return@runCatching safFreeSpace(Uri.parse(dir.uri))
         }
         if (path.exists()) StatFs(path.absolutePath).availableBytes else null
     }.getOrNull()
+
+    /**
+     * SAF 目录所在存储的可用空间（AU-D11）：在目录中建一个探测文件，对它的文件描述符做 fstatvfs。
+     * 以前总按内部存储计算，目录在 SD 卡或 U 盘上时结果不对。提供方给出的不是真实文件（例如云盘提供方返回管道）时，
+     * 统计信息中的总块数为 0，返回 null，按“无法获知可用空间”处理，不做空间检查（OfferPrecheck）。
+     */
+    private fun safFreeSpace(treeUri: Uri): Long? {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        val probe = DocumentsContract.createDocument(resolver, parentDoc, SourceMeta.OCTET_STREAM, ".lt-probe") ?: return null
+        try {
+            return resolver.openFileDescriptor(probe, "w")?.use { pfd ->
+                val st = Os.fstatvfs(pfd.fileDescriptor)
+                freeBytesOf(st.f_blocks, st.f_bavail, st.f_frsize)
+            }
+        } finally {
+            runCatching { DocumentsContract.deleteDocument(resolver, probe) }
+        }
+    }
 
     override fun exists(dir: DirRef, name: String): Boolean = when (dir) {
         DirRef.Default -> {
@@ -240,7 +267,88 @@ class AndroidReceiveStorage(
         }
     }.getOrNull()
 
-    override fun commit(temp: TempRef, sanitizedName: String): CommitResult {
+    override fun commit(temp: TempRef, sanitizedName: String): CommitResult = synchronized(commitLock) { commitLocked(temp, sanitizedName) }
+
+    /** 按 [finalName] 不覆盖地提交（AU-D17）；三种目录的做法与 [commitLocked] 相同，只是名称已被占用时返回 NameTaken。 */
+    override fun commitAs(temp: TempRef, finalName: String): CommitResult = synchronized(commitLock) {
+        val meta = synchronized(tempMeta) { tempMeta[temp.value] }
+        val dir = meta?.dir ?: DirRef.Default
+        try {
+            when {
+                dir is DirRef.Default && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && temp.value.startsWith("content://") -> {
+                    if (exists(dir, finalName)) return@synchronized CommitResult.NameTaken
+                    val uri = Uri.parse(temp.value)
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, finalName)
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, values, null, null)
+                    // MediaProvider 遇到重名时可能自行改名：以实际的名称为准
+                    val actual = displayNameOf(uri) ?: finalName
+                    CommitResult.Ok(actual, "Download/$DEFAULT_SUBDIR/$actual", StoredFileRef(uri.toString()))
+                }
+                dir is DirRef.Tree && temp.value.startsWith("content://") -> {
+                    if (findSafChild(Uri.parse(dir.uri), finalName) != null) return@synchronized CommitResult.NameTaken
+                    val srcUri = Uri.parse(temp.value)
+                    val renamed = DocumentsContract.renameDocument(resolver, srcUri, finalName) ?: srcUri
+                    val actual = displayNameOf(renamed) ?: finalName
+                    CommitResult.Ok(actual, "${formatTreeDisplayPath(dir.uri)}/$actual", StoredFileRef(renamed.toString()))
+                }
+                else -> {
+                    val dest = File(directDir(dir).apply { mkdirs() }, finalName)
+                    try {
+                        // 不带 REPLACE_EXISTING：目标已存在时抛 FileAlreadyExistsException，不覆盖（AU-M7）
+                        java.nio.file.Files.move(File(temp.value).toPath(), dest.toPath())
+                    } catch (_: java.nio.file.FileAlreadyExistsException) {
+                        return@synchronized CommitResult.NameTaken
+                    }
+                    CommitResult.Ok(dest.name, dest.absolutePath, StoredFileRef(dest.absolutePath))
+                }
+            }
+        } catch (e: Throwable) {
+            CommitResult.Failed(e.message ?: "提交接收文件失败")
+        }
+    }
+
+    override fun findCommitted(dir: DirRef, finalName: String): CommittedFile? = runCatching {
+        when (dir) {
+            DirRef.Default -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // 默认查询不含待定项（IS_PENDING = 1），查到的就是已提交的文件
+                queryMediaStoreItem(finalName)?.let { uri ->
+                    sizeOf(uri)?.let { CommittedFile(CommitResult.Ok(finalName, "Download/$DEFAULT_SUBDIR/$finalName", StoredFileRef(uri.toString())), it) }
+                }
+            } else {
+                directCommitted(dir, finalName)
+            }
+            is DirRef.Tree -> findSafChild(Uri.parse(dir.uri), finalName)?.let { uri ->
+                sizeOf(uri)?.let { CommittedFile(CommitResult.Ok(finalName, "${formatTreeDisplayPath(dir.uri)}/$finalName", StoredFileRef(uri.toString())), it) }
+            }
+            is DirRef.Path -> directCommitted(dir, finalName)
+        }
+    }.getOrNull()
+
+    private fun directDir(dir: DirRef): File = when (dir) {
+        is DirRef.Path -> File(dir.path)
+        else -> legacyDefaultDir()
+    }
+
+    private fun directCommitted(dir: DirRef, finalName: String): CommittedFile? {
+        val f = File(directDir(dir), finalName)
+        if (!f.isFile) return null
+        return CommittedFile(CommitResult.Ok(f.name, f.absolutePath, StoredFileRef(f.absolutePath)), f.length())
+    }
+
+    private fun displayNameOf(uri: Uri): String? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull()
+
+    private fun sizeOf(uri: Uri): Long? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+        }
+    }.getOrNull()
+
+    private fun commitLocked(temp: TempRef, sanitizedName: String): CommitResult {
         val meta = synchronized(tempMeta) { tempMeta[temp.value] }
         val dir = meta?.dir ?: DirRef.Default
         val finalName = NameCollisionResolver.resolve(sanitizedName, FsProfile.ANDROID, exists = { candidate ->
@@ -270,12 +378,24 @@ class AndroidReceiveStorage(
                         is DirRef.Path -> File(dir.path)
                         else -> legacyDefaultDir()
                     }.apply { mkdirs() }
-                    val dest = File(targetDir, finalName)
-                    if (!srcFile.renameTo(dest)) {
-                        srcFile.copyTo(dest, overwrite = false)
-                        srcFile.delete()
+                    // 不覆盖已存在的文件（AU-M7）：Files.move 不带 REPLACE_EXISTING，目标已存在时抛 FileAlreadyExistsException，
+                    // 例如其他应用刚好建了同名文件；此时换下一个序号再试
+                    var name = finalName
+                    var startAt = 1
+                    var moved: File? = null
+                    for (attempt in 0 until MAX_COMMIT_ATTEMPTS) {
+                        val dest = File(targetDir, name)
+                        try {
+                            java.nio.file.Files.move(srcFile.toPath(), dest.toPath())
+                            moved = dest
+                            break
+                        } catch (_: java.nio.file.FileAlreadyExistsException) {
+                            startAt++
+                            name = NameCollisionResolver.resolve(sanitizedName, FsProfile.ANDROID, exists = { File(targetDir, it).exists() }, startAt = startAt)
+                        }
                     }
-                    CommitResult.Ok(finalName, dest.absolutePath, StoredFileRef(dest.absolutePath))
+                    val dest = moved ?: return CommitResult.Failed("重名冲突次数过多")
+                    CommitResult.Ok(dest.name, dest.absolutePath, StoredFileRef(dest.absolutePath))
                 }
             }
         } catch (e: Throwable) {
@@ -467,6 +587,9 @@ class AndroidReceiveStorage(
     companion object {
         const val DEFAULT_SUBDIR = "LanTransfer"
         private const val LEGACY_TMP_DIR = ".lantransfer-tmp"
+
+        /** 提交时目标被占用后换序号重试的次数上限（AU-M7，与 Windows 一致）。 */
+        private const val MAX_COMMIT_ATTEMPTS = 256
     }
 }
 
@@ -653,6 +776,10 @@ class ContentResolverSourceFiles(
         if (mime.length <= 255 && mime.all { it in ' '..'~' }) mime else SourceMeta.OCTET_STREAM
 }
 
+/** fstatvfs 结果换算为可用字节数；总块数或块大小为 0（不是真实的文件系统）时返回 null（AU-D11）。 */
+internal fun freeBytesOf(blocks: Long, availableBlocks: Long, blockSize: Long): Long? =
+    if (blocks <= 0 || blockSize <= 0 || availableBlocks < 0) null else availableBlocks * blockSize
+
 /** “以 .txt 文件发送”的缓存目录（cacheDir/outgoing-text/，设计 M4）。 */
 class AndroidOutgoingTextCache(context: Context) : OutgoingTextCache {
     private val root = File(context.applicationContext.cacheDir, "outgoing-text")
@@ -708,6 +835,8 @@ class AndroidSharedFileCopies(context: Context) {
         dirName: String,
         maxBytes: Long = MAX_COPY_BYTES,
         reserveBytes: Long = FREE_SPACE_RESERVE,
+        stallMs: Long = STALL_TIMEOUT_MS,
+        open: (Uri) -> java.io.InputStream? = { resolver.openInputStream(it) },
     ): SourceRef? {
         if (size < 0 || size > maxBytes) return null
         var dir: File? = null
@@ -717,23 +846,37 @@ class AndroidSharedFileCopies(context: Context) {
             dir = File(root, dirName).apply { mkdirs() }
             val file = File(dir, safeName(name))
             var copied = 0L
-            val input = resolver.openInputStream(uri) ?: run {
+            val input = open(uri) ?: run {
                 dir.deleteRecursively()
                 return null
             }
-            input.use { ins ->
-                FileOutputStream(file).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n < 0) break
-                        copied += n
-                        // 实际内容比声明的大小长：不是一个稳定的文件，不复制
-                        if (copied > size) throw IOException("source grew while copying")
-                        out.write(buf, 0, n)
-                    }
-                    out.fd.sync()
+            // 看门狗（AU-L11）：连续 [stallMs] 没有读到新数据时关闭输入流，阻塞中的 read 随之抛出异常，这次复制放弃
+            val progress = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            val stalled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val watchdog = WATCHDOG.scheduleWithFixedDelay({
+                if (System.nanoTime() - progress.get() > stallMs * 1_000_000 && stalled.compareAndSet(false, true)) {
+                    runCatching { input.close() }
                 }
+            }, WATCHDOG_TICK_MS, WATCHDOG_TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            try {
+                input.use { ins ->
+                    FileOutputStream(file).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (stalled.get()) throw IOException("source stalled while copying")
+                            if (n < 0) break
+                            progress.set(System.nanoTime())
+                            copied += n
+                            // 实际内容比声明的大小长：不是一个稳定的文件，不复制
+                            if (copied > size) throw IOException("source grew while copying")
+                            out.write(buf, 0, n)
+                        }
+                        out.fd.sync()
+                    }
+                }
+            } finally {
+                watchdog.cancel(false)
             }
             if (copied != size) throw IOException("source size changed while copying")
             SourceRef(Uri.fromFile(file).toString())
@@ -763,9 +906,10 @@ class AndroidSharedFileCopies(context: Context) {
         return parent.deleteRecursively()
     }
 
-    /** 删除不在 [keep] 中的副本及其子目录，以及没有文件的空子目录。 */
-    fun deleteUnused(keep: Set<String>) {
+    /** 删除不在 [keep] 中的副本及其子目录，以及没有文件的空子目录；[keepDirs] 中的子目录（正在复制）不动。 */
+    fun deleteUnused(keep: Set<String>, keepDirs: Set<String> = emptySet()) {
         root.listFiles()?.forEach { sub ->
+            if (sub.name in keepDirs) return@forEach
             val files = sub.listFiles()?.filter { it.isFile }.orEmpty()
             if (files.none { Uri.fromFile(it).toString() in keep }) sub.deleteRecursively()
         }
@@ -774,6 +918,17 @@ class AndroidSharedFileCopies(context: Context) {
     companion object {
         /** 超过这个大小的分享文件不复制（直接引用原 URI，离开应用后可能无法续传）。 */
         const val MAX_COPY_BYTES = 512L * 1024 * 1024
+
+        /** 复制时连续这么久读不到新数据就放弃（AU-L11）。 */
+        const val STALL_TIMEOUT_MS = 30_000L
+
+        /** 看门狗检查进度的间隔。 */
+        private const val WATCHDOG_TICK_MS = 1_000L
+
+        /** 所有复制共用的看门狗线程（守护线程，不阻止进程退出）。 */
+        private val WATCHDOG = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "shared-copy-watchdog").apply { isDaemon = true }
+        }
 
         /** 复制后至少保留的剩余空间，避免把存储写满影响接收和系统。 */
         const val FREE_SPACE_RESERVE = 1024L * 1024 * 1024
