@@ -89,10 +89,12 @@ object FileNameSanitizer {
             for (c in s1) append(if (c in ILLEGAL || c.code <= 0x1F || c.code == 0x7F || isBidiControl(c)) '_' else c)
         })
         val ext0 = s2.substring(NameText.extensionStart(s2))
-        // L：循环执行 L1–L4 直到一整轮没有变化
-        var name = preShorten(s2, profile, ::note)
+        // L：循环执行 L1–L4 直到一整轮没有变化。每轮开始时，超长的名称先成批截短（AU-M3）。
+        // L2 换成“回退名 + ext₀”后名称可能再次超长（ext₀ 未经截短），下一轮开始时同样截短（RV-M1）
+        var name = s2
         while (true) {
             val before = name
+            name = preShorten(name, profile, ::note)
             if (profile == FsProfile.WINDOWS) name = note("L1", name, name.trimEnd(' ', '.'))
             if (name.isEmpty() || name == "." || name == "..") name = note("L2", name, fallback(now) + ext0)
             if (profile == FsProfile.WINDOWS && NameText.isReserved(name)) name = note("L3", name, "_$name")
@@ -102,8 +104,11 @@ object FileNameSanitizer {
     }
 
     /**
-     * 超长名称先成批截短，再进入 L 循环（AU-M3）。L 循环每轮的代价与名称长度成正比、每轮只删 1 个码点，
-     * 对方发来上百万个字符的名称时要运行数小时。结果与直接运行 L 循环相同：
+     * 每轮 L 循环开始时把超长名称成批截短（AU-M3）。L 循环每轮的代价与名称长度成正比、每轮只删 1 个码点，
+     * 对方发来上百万个字符的名称时要运行数小时。
+     * 第一轮之后也要检查（RV-M1）：L1 把截短后的名称整个去掉时，L2 换成“回退名 + ext₀”，ext₀ 是未经截短的原扩展名。
+     * L2 之后名称以回退名开头，不会再变成空，此后的处理只取决于当前名称，下面的论证同样成立。
+     * 结果与直接运行 L 循环相同：
      * - 名称超过 [PRESHORTEN_CODE_POINTS] 个码点时一定超出上限。L 循环先逐个删除主干末尾的码点，主干剩 1 个码点后再删扩展名末尾；
      *   其间 L1 只去掉末尾的空格和“.”，L3 只看第一个“.”之前的部分，所以从末尾成批删除不改变结果。
      * - Windows 先做一次 L1：它就是第一轮的第一步。扩展名整个被去掉时，主干和扩展名的分界会前移，必须在截短前确定。

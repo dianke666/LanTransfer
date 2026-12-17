@@ -93,6 +93,25 @@ object TextRules {
         return Collapse.Collapsed(best)
     }
 
+    /**
+     * 按字节截取的 UTF-8 前缀 [bytes] 中，去掉末尾不完整的多字节序列之后的长度（RV-M4）。
+     * 只看最后 1 个序列：首字节声明的长度超出末尾时去掉这个序列；其余内容是否合法由解码时判断。
+     */
+    fun utf8CompletePrefix(bytes: ByteArray): Int {
+        var lead = bytes.size - 1
+        while (lead >= 0 && bytes.size - lead <= 4 && (bytes[lead].toInt() and 0xC0) == 0x80) lead--
+        if (lead < 0 || bytes.size - lead > 4) return bytes.size
+        val b = bytes[lead].toInt() and 0xFF
+        val need = when {
+            b < 0x80 -> 1
+            b in 0xC2..0xDF -> 2
+            b in 0xE0..0xEF -> 3
+            b in 0xF0..0xF4 -> 4
+            else -> 1
+        }
+        return if (lead + need > bytes.size) lead else bytes.size
+    }
+
     /** 前 100 个码点，超出时以 "…" 结尾（21.6）。 */
     fun notificationPreview(text: String): String {
         if (text.codePointCount(0, text.length) <= PREVIEW_CODE_POINTS) return text

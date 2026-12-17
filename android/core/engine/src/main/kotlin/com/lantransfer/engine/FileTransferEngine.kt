@@ -139,6 +139,9 @@ class FileTransferEngine(
     /** 每个对端、每种拒绝原因（空间不足、目录不可用）最近一次记录“预检拒绝”任务的时刻（AU-M4），只在 actor 内访问。 */
     private val lastPrecheckRecord = HashMap<Pair<DeviceId, OfferDecision>, Long>()
 
+    /** 每个对端最近 [NEW_RECEIVE_WINDOW_MS] 内新建接收任务的时刻（RV-M2），按时间先后，只在 actor 内访问。 */
+    private val recentReceiveCreations = HashMap<DeviceId, ArrayDeque<Long>>()
+
     /** 每个对端最近发出过的任务 / 文件通知（R7）：任务移出内存时不清除，删除会话时全部撤销。 */
     private val notifiedKeys = HashMap<DeviceId, LinkedHashSet<NotifyKey>>()
     private var publishScheduled = false
@@ -631,9 +634,19 @@ class FileTransferEngine(
         // AU-L19：已结束的任务不一定还在内存中，transfer_id 也要和数据库中的记录比对。以前对方重用旧的 transfer_id 时，
         // 新任务会覆盖数据库中的旧记录（含已接收文件的记录）。正常的发送方每次随机生成，不会重用；与内存中的重复同样忽略
         if (store.get(offer.transferId) != null) return
-        // AU-M4：同一对端同时等待确认或正在接收的任务数有上限；超出时直接拒绝，不建任务、不写库
-        val active = entries.values.count { it.task.peer == peer && it.task.direction == Direction.RECEIVE && (it.task.state == TaskState.AWAITING_USER || it.task.state.isActive) }
-        if (active >= MAX_ACTIVE_RECEIVES_PER_PEER) {
+        // AU-M4：同一对端未结束的接收任务数有上限；超出时直接拒绝，不建任务、不写库。
+        // RV-M2：已中断的任务同样计入（以前只算等待确认、传输中和续传中，开启自动接收时，接受后断开就能让任务无限累积）
+        val unfinished = entries.values.count { it.task.peer == peer && it.task.direction == Direction.RECEIVE && !it.task.state.isTerminal }
+        if (unfinished >= MAX_UNFINISHED_RECEIVES_PER_PEER) {
+            session.send(FileOfferReply(offer.transferId, OfferDecision.REJECT))
+            return
+        }
+        // RV-M2：同一对端每分钟最多新建 MAX_NEW_RECEIVES_PER_WINDOW 个接收任务。只限制同时存在的任务数时，
+        // 对方发完 Offer 立即取消或断开，名额马上释放，每个 Offer 仍会写库
+        val createdAt = clock.monotonicMs()
+        val recent = recentReceiveCreations.getOrPut(peer) { ArrayDeque() }
+        while (recent.isNotEmpty() && createdAt - recent.first() >= NEW_RECEIVE_WINDOW_MS) recent.removeFirst()
+        if (recent.size >= MAX_NEW_RECEIVES_PER_WINDOW) {
             session.send(FileOfferReply(offer.transferId, OfferDecision.REJECT))
             return
         }
@@ -655,6 +668,7 @@ class FileTransferEngine(
             }
             lastPrecheckRecord[key] = now
         }
+        recent.addLast(createdAt)
         val files = offer.files.mapIndexed { i, f -> TransferFile(offer.transferId, i, 0, f.name, f.size.toLong(), f.mime, f.mtime, FileState.WAITING) }
         val state = when (decision) {
             is PrecheckDecision.Reject -> if (decision.reply == OfferDecision.NO_SPACE) TaskState.NO_SPACE else TaskState.CANNOT_SAVE
@@ -784,7 +798,9 @@ class FileTransferEngine(
     private fun onPlanCommit(cmd: Cmd.PlanCommit) {
         val e = entries[cmd.id]
         val pos = e?.task?.files?.indexOfFirst { it.index == cmd.index } ?: -1
-        if (e == null || pos < 0 || e.task.files[pos].state.isTerminal) {
+        // RV-D3：任务已结束（取消、对方取消等）时同样不再提交。取消不改变文件状态，以前只看文件状态，
+        // 校验期间取消时文件仍会改名并留在接收目录中（18.3 要求删除未完成的文件）
+        if (e == null || pos < 0 || e.task.state.isTerminal || e.task.files[pos].state.isTerminal) {
             cmd.ack.complete(false)
             return
         }
@@ -985,15 +1001,23 @@ class FileTransferEngine(
      * 找回已改名、但还没记为完成的文件（AU-D17）：任务记录中有改名前写入的最终名称，接收目录里有这个名称、
      * 长度与文件大小相同的已提交文件，且临时文件已不在（MediaStore 的临时文件就是最终文件，引用相同时也算）。
      * 以前续传会把整个文件再收一遍，另存为 “name (1)”。查询失败时按找不到处理。
+     * RV-D1：临时文件本身就是最终文件时（MediaStore），先按临时引用判断它是否已提交。按名称查到的引用写法可能与
+     * 临时引用不同（external 与 external_primary 卷），MediaProvider 也可能自行改名，按名称找不到。
      */
     private fun claimCommitted(dir: DirRef, f: TransferFile): CommitResult.Ok? = try {
         val planned = f.finalName
-        val found = planned?.let { storage.findCommitted(dir, it) }
         val temp = f.tempRef
-        when {
-            found == null || found.length != f.size -> null
-            temp != null && temp.value != found.result.storedRef.value && storage.length(temp) != null -> null
-            else -> found.result
+        // 临时文件已不是待定项本身就说明提交过，不要求记录中有最终名称
+        val self = temp?.let { storage.committedTemp(it) }
+        if (self != null) {
+            self.result.takeIf { self.length == f.size }
+        } else {
+            val found = planned?.let { storage.findCommitted(dir, it) }
+            when {
+                found == null || found.length != f.size -> null
+                temp != null && temp.value != found.result.storedRef.value && storage.length(temp) != null -> null
+                else -> found.result
+            }
         }
     } catch (x: CancellationException) {
         throw x
@@ -1350,6 +1374,7 @@ class FileTransferEngine(
      */
     private fun forgetPeerNow(peer: DeviceId) {
         lastPrecheckRecord.keys.removeAll { it.first == peer }
+        recentReceiveCreations.remove(peer)
         val mine = entries.values.filter { it.peer == peer }
         mine.forEach { if (!it.task.state.isTerminal) localCancel(it, TransferCancelReason.USER) }
         for (e in mine) {
@@ -1889,9 +1914,11 @@ class FileTransferEngine(
          * 名称在改名前被占用时换下一个序号。
          */
         private suspend fun commitPlanned(c: WriteCmd.Verify, ref: TempRef): VerifyOutcome {
-            var startAt = 1
+            // RV-D4：改名时被占用的名称记下来，之后按已占用处理，序号仍取最小可用的（16.11）。以前改为从下一个序号开始，
+            // 基础名被占用时会跳过 “(1)”；名称查询与改名结果不一致时，每次都选回同一个名称，重试满 256 次才失败
+            val taken = HashSet<String>()
             repeat(MAX_COMMIT_ATTEMPTS) {
-                val name = NameCollisionResolver.resolve(c.name, profile, exists = { storage.exists(dir, it) }, startAt = startAt)
+                val name = NameCollisionResolver.resolve(c.name, profile, exists = { n -> taken.any { it.equals(n, ignoreCase = profile == FsProfile.WINDOWS) } || storage.exists(dir, n) })
                 val ack = CompletableDeferred<Boolean>()
                 inbox.send(Cmd.PlanCommit(id, c.index, name, ack))
                 if (!ack.await()) return VerifyOutcome.CommitFailed("任务已结束")
@@ -1900,7 +1927,7 @@ class FileTransferEngine(
                         committed += c.index
                         return VerifyOutcome.Committed(r.finalName, r.fullPath, r.storedRef)
                     }
-                    CommitResult.NameTaken -> startAt++
+                    CommitResult.NameTaken -> taken += name
                     is CommitResult.Failed -> return VerifyOutcome.CommitFailed(r.detail)
                 }
             }
@@ -1963,8 +1990,14 @@ class FileTransferEngine(
         /** 每个对端记下的通知键数上限（R7）。 */
         const val NOTIFIED_KEYS_PER_PEER = 500
 
-        /** 同一对端同时等待确认或正在接收（含续传中）的任务数上限（AU-M4）。 */
-        const val MAX_ACTIVE_RECEIVES_PER_PEER = 16
+        /** 同一对端未结束（等待确认、传输中、已中断、续传中）的接收任务数上限（AU-M4、RV-M2）。 */
+        const val MAX_UNFINISHED_RECEIVES_PER_PEER = 16
+
+        /** 同一对端在 [NEW_RECEIVE_WINDOW_MS] 内最多新建的接收任务数（RV-M2）。 */
+        const val MAX_NEW_RECEIVES_PER_WINDOW = 30
+
+        /** 新建接收任务的计数窗口（RV-M2）。 */
+        const val NEW_RECEIVE_WINDOW_MS = 60_000L
 
         /** 同一对端、同一拒绝原因两次记录“预检拒绝”任务之间的最短间隔（AU-M4）。 */
         const val PRECHECK_RECORD_INTERVAL_MS = 60_000L

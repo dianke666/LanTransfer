@@ -204,6 +204,9 @@ public sealed class HistoryItemVm
 
     public string? FullText { get; init; }
 
+    /// <summary>文字较长、FullText 只是正文前缀时为完整正文的字节数（RV-M4）：复制时再读出完整原文，搜索时再查完整正文。</summary>
+    public long? TextTruncatedFrom { get; init; }
+
     public string? SizeText { get; init; }
 
     public string? FullPath { get; init; }

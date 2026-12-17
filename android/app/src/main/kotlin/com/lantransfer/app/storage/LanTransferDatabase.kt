@@ -50,6 +50,21 @@ data class TrustedDeviceEntity(
     override fun hashCode(): Int = deviceId.contentHashCode()
 }
 
+/** 正文只取前缀的文字记录（RV-M4），listTextPrefixes 的结果行；[fullLength] 是完整正文的字节数。 */
+class TextPrefixRow(
+    @Embedded val text: TextMessageEntity,
+    @ColumnInfo(name = "full_length") val fullLength: Long,
+)
+
+/** 文字记录的摘要（RV-M3），listTextHeaders 的结果行。 */
+class TextHeaderRow(
+    @ColumnInfo(name = "seq") val seq: Long,
+    @ColumnInfo(name = "peer_id", typeAffinity = ColumnInfo.BLOB) val peerId: ByteArray,
+    @ColumnInfo(name = "direction") val direction: Int,
+    @ColumnInfo(name = "status") val status: Int,
+    @ColumnInfo(name = "byte_length") val byteLength: Long,
+)
+
 @Entity(
     tableName = "text_message",
     indices = [
@@ -259,6 +274,25 @@ interface LanTransferDao {
             "ORDER BY recorded_at ASC, seq ASC",
     )
     fun listTexts(limit: Int): List<TextMessageEntity>
+
+    /** 与 [listTexts] 相同，但正文只取前 [prefix] 个字节，另给出完整正文的字节数（RV-M4，传输记录页用）。 */
+    @Query(
+        "SELECT * FROM (SELECT seq, peer_id, message_id, direction, peer_name, substr(text_utf8, 1, :prefix) AS text_utf8, " +
+            "sent_at, recorded_at, recorded_tz, status, length(text_utf8) AS full_length FROM text_message " +
+            "ORDER BY recorded_at DESC, seq DESC LIMIT :limit) ORDER BY recorded_at ASC, seq ASC",
+    )
+    fun listTextPrefixes(limit: Int, prefix: Int): List<TextPrefixRow>
+
+    /** 最新的 [limit] 条文字记录的摘要与正文长度，不读正文（RV-M3）；按记录时间从新到旧。 */
+    @Query(
+        "SELECT seq, peer_id, direction, status, length(text_utf8) AS byte_length FROM text_message " +
+            "ORDER BY recorded_at DESC, seq DESC LIMIT :limit",
+    )
+    fun listTextHeaders(limit: Int): List<TextHeaderRow>
+
+    /** 按 seq 读取文字记录（RV-M3）；[seqs] 的个数由调用方控制在 SQLite 参数上限以内。 */
+    @Query("SELECT * FROM text_message WHERE seq IN (:seqs)")
+    fun textsBySeq(seqs: List<Long>): List<TextMessageEntity>
 
     @Query("DELETE FROM text_message WHERE seq = :seq")
     fun deleteText(seq: Long)

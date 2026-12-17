@@ -80,7 +80,8 @@ public abstract record HistoryRecord
 
     public abstract long Seq { get; }
 
-    public sealed record Text(TextRecord Record) : HistoryRecord
+    /// <summary>TruncatedFrom：正文只返回了前缀时（List 的 textPrefixBytes，RV-M4）为完整正文的字节数，否则为 null。</summary>
+    public sealed record Text(TextRecord Record, long? TruncatedFrom = null) : HistoryRecord
     {
         public override RecordTime RecordedAt => Record.RecordedAt;
 
@@ -142,8 +143,21 @@ public interface IHistoryStore
     /// <summary>插入或更新一个文件行；已存在的行保留原来的 Seq。所属任务行不存在时一并创建。</summary>
     StoreResult UpsertFile(FileRecord r);
 
-    /// <summary>按记录时间、再按插入顺序排序，最多 <paramref name="limit"/> 条（20.2）。</summary>
-    ListResult<HistoryRecord> List(int limit = 10_000);
+    /// <summary>
+    /// 按记录时间、再按插入顺序排序，最多 <paramref name="limit"/> 条（20.2）。
+    /// 文字正文最多返回 <paramref name="textPrefixBytes"/> 个字节（RV-M4，传输记录页用）：更长时只返回前缀，可能截断在多字节字符中间，
+    /// 并在 <see cref="HistoryRecord.Text.TruncatedFrom"/> 给出完整的字节数。
+    /// </summary>
+    ListResult<HistoryRecord> List(int limit = 10_000, int textPrefixBytes = int.MaxValue);
+
+    /// <summary>
+    /// 最新的 <paramref name="limit"/> 条文字记录的摘要（不含正文），按记录时间、再按插入顺序升序（RV-M3）。
+    /// 启动恢复只需要其中一部分正文：先读摘要，再用 <see cref="LoadTexts"/> 分批读需要的正文，不一次读入全部正文。
+    /// </summary>
+    ListResult<TextHeader> ListTextHeaders(int limit = 10_000);
+
+    /// <summary>按 Seq 读取文字记录（含正文）；不存在的跳过，返回顺序不限（RV-M3）。</summary>
+    ListResult<TextRecord> LoadTexts(IReadOnlyList<long> seqs);
 
     /// <summary>删除一条文字记录（20.4）。</summary>
     StoreResult Delete(RecordId id);
@@ -154,6 +168,9 @@ public interface IHistoryStore
     /// <summary>删除全部文字、任务和文件行（20.5），不动 trusted_device、pending_cancel 和 next_history_seq。</summary>
     StoreResult ClearAll();
 }
+
+/// <summary>文字记录的摘要（RV-M3）：ByteLength 是正文的 UTF-8 字节数。</summary>
+public sealed record TextHeader(long Seq, DeviceId Peer, Direction Direction, TextStatus Status, long ByteLength);
 
 public interface ITaskStore
 {

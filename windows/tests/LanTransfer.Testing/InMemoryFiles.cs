@@ -77,6 +77,16 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
     /// <summary>CommitAs 改名成功之后调用；抛出异常可模拟改名之后、写库之前进程被结束（AU-D17）。</summary>
     public Action<TempRef, string> AfterCommit { get; set; } = (_, _) => { };
 
+    /// <summary>
+    /// 模拟 Android 的 MediaStore（RV-D1）：临时文件就是最终文件。CommitAs 之后临时引用仍可读取、长度不变，
+    /// 返回的引用与临时引用写法不同，<see cref="Rename"/> 可模拟 MediaProvider 自行改名。
+    /// </summary>
+    public bool TempIsFinal { get; set; }
+
+    public Func<string, string> Rename { get; set; } = n => n;
+
+    private readonly Dictionary<TempRef, string> _committedTemps = new();
+
     public IReadOnlyList<TempRef> TempRefs
     {
         get
@@ -353,14 +363,36 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
                 return new CommitResult.NameTaken();
             }
 
-            d.Files[finalName] = Bytes.Of(t.Bytes());
-            _temps.Remove(temp);
-            var fullPath = $"{PathOf(t.Dir)}/{finalName}";
-            r = new CommitResult.Ok(finalName, fullPath, new StoredFileRef("mem:" + fullPath));
+            var actual = TempIsFinal ? Rename(finalName) : finalName;
+            d.Files[actual] = Bytes.Of(t.Bytes());
+            if (TempIsFinal)
+            {
+                _committedTemps[temp] = actual;
+            }
+            else
+            {
+                _temps.Remove(temp);
+            }
+
+            var fullPath = $"{PathOf(t.Dir)}/{actual}";
+            r = new CommitResult.Ok(actual, fullPath, new StoredFileRef(TempIsFinal ? temp.Value + "#primary" : "mem:" + fullPath));
         }
 
         AfterCommit(temp, finalName);
         return r;
+    }
+
+    public CommittedFile? CommittedTemp(TempRef temp)
+    {
+        lock (_gate)
+        {
+            if (!_committedTemps.TryGetValue(temp, out var name) || !_temps.TryGetValue(temp, out var t))
+            {
+                return null;
+            }
+
+            return new CommittedFile(new CommitResult.Ok(name, $"{PathOf(t.Dir)}/{name}", new StoredFileRef(temp.Value)), t.Length);
+        }
     }
 
     public CommittedFile? FindCommitted(DirRef dir, string finalName)
@@ -383,6 +415,12 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
     {
         lock (_gate)
         {
+            // TempIsFinal 时删除已提交的临时引用就是删除最终文件
+            if (_committedTemps.Remove(temp, out var name) && _temps.TryGetValue(temp, out var t))
+            {
+                Dir(t.Dir).Files.Remove(name);
+            }
+
             return _temps.Remove(temp);
         }
     }
@@ -391,7 +429,7 @@ public sealed class InMemoryReceiveStorage(FsProfile profile, IClock clock) : IR
     {
         lock (_gate)
         {
-            return [.. _temps.Select(kv => new TempInfo(kv.Key, kv.Value.TransferId, kv.Value.LastWriteUtcMs))];
+            return [.. _temps.Where(kv => !_committedTemps.ContainsKey(kv.Key)).Select(kv => new TempInfo(kv.Key, kv.Value.TransferId, kv.Value.LastWriteUtcMs))];
         }
     }
 }

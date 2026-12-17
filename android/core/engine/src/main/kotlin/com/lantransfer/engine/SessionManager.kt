@@ -608,16 +608,23 @@ class SessionManager(
             if (now >= deadline) return OpenResult.Failed(OpenFailure.Timeout)
             val isLast = i == candidates.lastIndex
             val until = if (isLast) deadline else now + (deadline - now) / 2
-            last = connectTo(a.ip, a.port, id, null, qr = null, deadline = until, preset = attempt)
+            // RV-D7：认证对方之后（等 SESSION_RESULT）用总预算，不受本地址的一半预算限制
+            last = connectTo(a.ip, a.port, id, null, qr = null, deadline = until, preset = attempt, resultDeadline = deadline)
             if (isLast || attempt.aborted || attempt.authenticated || !retriesNextAddress(last)) return last
         }
         return last
     }
 
+    /**
+     * 这个地址上没有要找的设备、可以换下一个地址的失败。RV-D6：最近地址可能已分配给本机（SelfConnection），
+     * 或上面是另一个服务、另一个版本的程序（ProtocolError、VersionIncompatible），以前这几种直接返回，换了地址的设备一直连不上。
+     * 是否已认证对方由调用方另外判断。
+     */
     private fun retriesNextAddress(r: OpenResult): Boolean {
         val f = (r as? OpenResult.Failed)?.failure ?: return false
         return f == OpenFailure.Unreachable || f == OpenFailure.Refused || f == OpenFailure.Timeout ||
-            f == OpenFailure.NoVersionResponse || f == OpenFailure.NotLocal
+            f == OpenFailure.NoVersionResponse || f == OpenFailure.NotLocal || f == OpenFailure.SelfConnection ||
+            f == OpenFailure.ProtocolError || f is OpenFailure.VersionIncompatible
     }
 
     private suspend fun openQr(p: QrPayload): OpenResult {
@@ -650,6 +657,7 @@ class SessionManager(
         qr: QrPayload?,
         deadline: Long,
         preset: Attempt?,
+        resultDeadline: Long = deadline,
     ): OpenResult {
         val sock = when (val g = guard.connect(ip, port, deadline - clock.monotonicMs())) {
             is LocalNetworkGuard.Outcome.Failed -> return OpenResult.Failed(g.failure)
@@ -664,7 +672,7 @@ class SessionManager(
         val track = Tracked(preset)
         var result: OpenResult? = null
         try {
-            val r = handshakeAndResult(sock, expected, pairIntent, qr, deadline, track)
+            val r = handshakeAndResult(sock, expected, pairIntent, qr, deadline, maxOf(deadline, resultDeadline), track)
             result = r
             return r
         } finally {
@@ -691,6 +699,7 @@ class SessionManager(
         pairIntent: Intent?,
         qr: QrPayload?,
         deadline: Long,
+        resultDeadline: Long,
         track: Tracked,
     ): OpenResult {
         val conn = sock.conn
@@ -715,7 +724,7 @@ class SessionManager(
             }
             is HandshakeOutcome.Merged -> {
                 conn.close()
-                return awaitRetained(outcome.peer.deviceId, track.attempt, deadline)
+                return awaitRetained(outcome.peer.deviceId, track.attempt, resultDeadline)
             }
             is HandshakeOutcome.Done -> outcome
         }
@@ -731,7 +740,7 @@ class SessionManager(
             abandon(a)
             return a.result.await()
         }
-        val first = withDeadline(clock, deadline) { c.incoming.receiveCatching().getOrNull() }
+        val first = withDeadline(clock, resultDeadline) { c.incoming.receiveCatching().getOrNull() }
         return when {
             first == Timed.Expired -> {
                 c.close(CloseReason.Local(SessionCloseReason.NORMAL))
@@ -741,7 +750,7 @@ class SessionManager(
                 abandon(a)
                 a.result.await()
             }
-            else -> onSessionResult(c, done.peer, (first as Timed.Value).value, a, sock.via, deadline)
+            else -> onSessionResult(c, done.peer, (first as Timed.Value).value, a, sock.via, resultDeadline)
         }
     }
 

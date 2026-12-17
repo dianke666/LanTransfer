@@ -33,22 +33,13 @@ class TransferForegroundService : Service() {
     private var lastUpdateMs: Long = 0L
     private val handler = Handler(Looper.getMainLooper())
 
-    /**
-     * 传输进行中定期续期唤醒锁（AU-D12）：唤醒锁带 60 min 超时，防止异常时一直不释放；
-     * 以前到期后不会再获取，超过 1 小时的传输在灭屏后可能被系统挂起。非引用计数的锁再次 acquire 会重新开始计时。
-     */
-    private val renewWakeLock = object : Runnable {
-        override fun run() {
-            if (!(application as LanTransferApp).hasActiveTransfers()) return
-            val lock = wakeLock
-            if (lock == null) {
-                acquireLocks()
-                return
-            }
-            runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
-            handler.postDelayed(this, WAKE_LOCK_RENEW_MS)
-        }
-    }
+    /** 唤醒锁的获取与续期（AU-D12、RV-D8），见 [WakeLockRenewal]。 */
+    private val wakeRenewal = WakeLockRenewal(
+        acquire = { timeout -> wakeLock?.let { lock -> runCatching { lock.acquire(timeout) } } },
+        schedule = { r, delay -> handler.postDelayed(r, delay) },
+        cancel = { r -> handler.removeCallbacks(r) },
+        stillNeeded = { (application as LanTransferApp).hasActiveTransfers() },
+    )
 
     /** 最近一次的进度通知；有活跃传输时重新进入前台沿用它，避免用常驻通知覆盖进度（A6）。 */
     @Volatile
@@ -110,15 +101,11 @@ class TransferForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun acquireLocks() {
-        if (wakeLock?.isHeld != true) {
+        if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanTransfer:Transfer")?.apply {
-                setReferenceCounted(false)
-                runCatching { acquire(WAKE_LOCK_TIMEOUT_MS) }
-            }
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanTransfer:Transfer")?.apply { setReferenceCounted(false) }
         }
-        handler.removeCallbacks(renewWakeLock)
-        handler.postDelayed(renewWakeLock, WAKE_LOCK_RENEW_MS)
+        wakeRenewal.hold()
         if (wifiLock?.isHeld != true) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -135,7 +122,7 @@ class TransferForegroundService : Service() {
     }
 
     private fun releaseLocks() {
-        handler.removeCallbacks(renewWakeLock)
+        wakeRenewal.stop()
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
@@ -203,10 +190,6 @@ class TransferForegroundService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 42580
 
-        /** 唤醒锁的超时与续期间隔：续期早于到期，传输结束后最迟 60 min 自动释放。 */
-        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
-        private const val WAKE_LOCK_RENEW_MS = 50 * 60 * 1000L
-
         /** 请求启动（或刷新）前台服务；系统不允许从后台启动前台服务时返回 false（A11）。 */
         fun start(context: Context): Boolean {
             val intent = Intent(context, TransferForegroundService::class.java)
@@ -224,5 +207,33 @@ class TransferForegroundService : Service() {
         fun stop(context: Context) {
             runCatching { context.stopService(Intent(context, TransferForegroundService::class.java)) }
         }
+    }
+}
+
+/**
+ * 传输进行中的唤醒锁续期（AU-D12、RV-D8）。唤醒锁带 [TIMEOUT_MS] 超时，防止异常时一直不释放；每 [RENEW_MS] 再次获取一次，
+ * 非引用计数的锁再次 acquire 会重新开始计时。[hold] 每次都重新获取并重新安排续期，两者一起重新计时。
+ * RV-D8：以前锁已持有时 [hold] 不再获取、只把续期推后，每回一次前台续期推后一次，原来的 60 min 到期后会有一段时间没有唤醒锁。
+ */
+internal class WakeLockRenewal(
+    private val acquire: (Long) -> Unit,
+    private val schedule: (Runnable, Long) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+    private val stillNeeded: () -> Boolean,
+) {
+    private val renew = Runnable { if (stillNeeded()) hold() }
+
+    fun hold() {
+        acquire(TIMEOUT_MS)
+        cancel(renew)
+        schedule(renew, RENEW_MS)
+    }
+
+    fun stop() = cancel(renew)
+
+    companion object {
+        /** 唤醒锁的超时与续期间隔：续期早于到期，传输结束后最迟 60 min 自动释放。 */
+        const val TIMEOUT_MS = 60 * 60 * 1000L
+        const val RENEW_MS = 50 * 60 * 1000L
     }
 }

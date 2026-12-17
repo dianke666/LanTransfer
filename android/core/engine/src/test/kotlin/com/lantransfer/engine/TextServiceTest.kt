@@ -425,6 +425,22 @@ class TextServiceTest : FunSpec({
             }
         }
 
+        test("RV-M3：启动恢复只读取需要保留的正文，不一次读入全部正文") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val half = "a".repeat(512 * 1024 - 1)
+                repeat(40) { i ->
+                    w.a.history.appendText(TextRecord(0, w.b.d.id, "B", messageIdOf(100 + i), Direction.RECEIVE, Bytes.of(utf8(half + ('A' + i % 26))), 1_000, RecordTime(1_000, 480), TextStatus.RECEIVED))
+                }
+                w.a.service.restoreOnStartup()
+                // 8 条 512 Ki 码元的正文正好是 4 Mi 码元上限，保留最新的 8 条
+                w.a.items(w.b.d).map { it.text.last() } shouldBe (32 until 40).map { 'A' + it % 26 }
+                // 全部正文共 20 MiB；分批读取，取满上限后停止
+                (w.a.history.bodyBytesRead <= 8L * 1024 * 1024) shouldBe true
+            }
+        }
+
         test("启动恢复时已送达的记录不进入发送状态表，发送失败的仍可重试") {
             runTest {
                 val w = TextWorld(this)

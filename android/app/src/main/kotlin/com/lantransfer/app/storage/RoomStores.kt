@@ -25,6 +25,7 @@ import com.lantransfer.engine.ports.ListResult
 import com.lantransfer.engine.ports.RecordId
 import com.lantransfer.engine.ports.StoreResult
 import com.lantransfer.engine.ports.TaskStore
+import com.lantransfer.engine.ports.TextHeader
 import com.lantransfer.engine.ports.TrustStore
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
@@ -148,9 +149,17 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
      * 最新的 [limit] 条记录（按 recorded_at、seq），升序返回（20.2、D5）。
      * 文字和文件各取最新的 [limit] 条再合并，合并后保留最后 [limit] 条。
      */
-    override fun list(limit: Int): ListResult<HistoryRecord> = if (limit <= 0) ListResult.Ok(emptyList()) else try {
+    override fun list(limit: Int, textPrefixBytes: Int): ListResult<HistoryRecord> = if (limit <= 0) ListResult.Ok(emptyList()) else try {
         val d = db.dao()
-        val texts = d.listTexts(limit).map { HistoryRecord.Text(it.toDomain()) }
+        val texts = if (textPrefixBytes == Int.MAX_VALUE) {
+            d.listTexts(limit).map { HistoryRecord.Text(it.toDomain()) }
+        } else {
+            // RV-M4：传输记录页只读正文前缀，完整正文在复制或搜索时再按 seq 读取
+            d.listTextPrefixes(limit, maxOf(textPrefixBytes, 0)).map { row ->
+                val rec = row.text.toDomain()
+                HistoryRecord.Text(rec, row.fullLength.takeIf { it > rec.textUtf8.size })
+            }
+        }
         val files = d.recentFilesWithTask(limit).map { row ->
             val interrupt = row.interruptReason?.let { code ->
                 InterruptReason.fromCode(code)?.let { InterruptInfo(it, row.interruptDetail) }
@@ -171,6 +180,30 @@ class RoomHistoryStore(private val db: LanTransferDatabase) : HistoryStore {
             .sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq }))
             .takeLast(limit)
         ListResult.Ok(merged)
+    } catch (e: Throwable) {
+        ListResult.Failed(e.message ?: "读取传输记录失败")
+    }
+
+    override fun listTextHeaders(limit: Int): ListResult<TextHeader> = if (limit <= 0) ListResult.Ok(emptyList()) else try {
+        val rows = db.dao().listTextHeaders(limit).asReversed()
+        ListResult.Ok(
+            rows.map {
+                TextHeader(
+                    seq = it.seq,
+                    peer = DeviceId(Bytes16.of(it.peerId)),
+                    direction = Direction.fromCode(it.direction) ?: Direction.RECEIVE,
+                    status = TextStatus.fromCode(it.status) ?: TextStatus.RECEIVED,
+                    byteLength = it.byteLength,
+                )
+            },
+        )
+    } catch (e: Throwable) {
+        ListResult.Failed(e.message ?: "读取传输记录失败")
+    }
+
+    override fun loadTexts(seqs: List<Long>): ListResult<TextRecord> = try {
+        // 每条语句的参数个数低于 SQLite 旧版本的 999 个上限
+        ListResult.Ok(seqs.chunked(LOAD_TEXTS_CHUNK).flatMap { chunk -> db.dao().textsBySeq(chunk).map { it.toDomain() } })
     } catch (e: Throwable) {
         ListResult.Failed(e.message ?: "读取传输记录失败")
     }
@@ -364,6 +397,9 @@ private class SavedFileRows {
         fun of(db: LanTransferDatabase): SavedFileRows = synchronized(byDb) { byDb.getOrPut(db) { SavedFileRows() } }
     }
 }
+
+/** loadTexts 每条语句的参数个数（RV-M3），低于 SQLite 旧版本的 999 个上限。 */
+private const val LOAD_TEXTS_CHUNK = 500
 
 private inline fun runWrite(block: () -> Unit): StoreResult = try {
     block()

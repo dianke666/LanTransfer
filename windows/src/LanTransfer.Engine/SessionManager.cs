@@ -923,7 +923,8 @@ public sealed class SessionManager : IDisposable
 
             var isLast = i == candidates.Count - 1;
             var until = isLast ? deadline : now + ((deadline - now) / 2);
-            last = await ConnectToAsync(candidates[i].Ip, candidates[i].Port, id, null, qr: null, until, attempt).ConfigureAwait(false);
+            // RV-D7：认证对方之后（等 SESSION_RESULT）用总预算，不受本地址的一半预算限制
+            last = await ConnectToAsync(candidates[i].Ip, candidates[i].Port, id, null, qr: null, until, attempt, resultDeadline: deadline).ConfigureAwait(false);
             if (isLast || attempt.Aborted || attempt.Authenticated || !RetriesNextAddress(last))
             {
                 return last;
@@ -933,8 +934,17 @@ public sealed class SessionManager : IDisposable
         return last;
     }
 
+    /// <summary>
+    /// 这个地址上没有要找的设备、可以换下一个地址的失败。RV-D6：最近地址可能已分配给本机（SelfConnection），
+    /// 或上面是另一个服务、另一个版本的程序（ProtocolError、VersionIncompatible），以前这几种直接返回，换了地址的设备一直连不上。
+    /// 是否已认证对方由调用方另外判断。
+    /// </summary>
     private static bool RetriesNextAddress(OpenResult r) =>
-        r is OpenResult.Failed { Failure: OpenFailure.Unreachable or OpenFailure.Refused or OpenFailure.Timeout or OpenFailure.NoVersionResponse or OpenFailure.NotLocal };
+        r is OpenResult.Failed
+        {
+            Failure: OpenFailure.Unreachable or OpenFailure.Refused or OpenFailure.Timeout or OpenFailure.NoVersionResponse or OpenFailure.NotLocal
+                or OpenFailure.SelfConnection or OpenFailure.ProtocolError or OpenFailure.VersionIncompatible,
+        };
 
     private async Task<OpenResult> OpenQrAsync(QrPayload p)
     {
@@ -974,7 +984,7 @@ public sealed class SessionManager : IDisposable
     /// 一次连接尝试：LocalNetworkGuard → 前导 → NoiseXX（msg2 后做身份检查）→ SESSION_RESULT。
     /// <paramref name="preset"/> 是 Device 目标预先登记的尝试；Address 目标在 msg2 之后（知道对端设备 ID 时）才登记。
     /// </summary>
-    private async Task<OpenResult> ConnectToAsync(Ipv4 ip, int port, DeviceId? expected, Intent? pairIntent, QrPayload? qr, long deadline, Attempt? preset)
+    private async Task<OpenResult> ConnectToAsync(Ipv4 ip, int port, DeviceId? expected, Intent? pairIntent, QrPayload? qr, long deadline, Attempt? preset, long? resultDeadline = null)
     {
         var ct = _cts.Token;
         var g = await _guard.ConnectAsync(ip, port, deadline - _clock.MonotonicMs(), ct).ConfigureAwait(false);
@@ -998,7 +1008,7 @@ public sealed class SessionManager : IDisposable
         OpenResult? result = null;
         try
         {
-            result = await HandshakeAndResultAsync(connected, expected, pairIntent, qr, deadline, track, ct).ConfigureAwait(false);
+            result = await HandshakeAndResultAsync(connected, expected, pairIntent, qr, deadline, Math.Max(deadline, resultDeadline ?? deadline), track, ct).ConfigureAwait(false);
             return result;
         }
         finally
@@ -1029,6 +1039,7 @@ public sealed class SessionManager : IDisposable
         Intent? pairIntent,
         QrPayload? qr,
         long deadline,
+        long resultDeadline,
         Tracked track,
         CancellationToken ct)
     {
@@ -1075,7 +1086,7 @@ public sealed class SessionManager : IDisposable
                 return track.Attempt is { Aborted: true } aborted ? await aborted.Result.Task.ConfigureAwait(false) : new OpenResult.Failed(f.Failure);
             case HandshakeOutcome.Merged m:
                 conn.Close();
-                return await AwaitRetainedAsync(m.Peer.DeviceId, track.Attempt, deadline).ConfigureAwait(false);
+                return await AwaitRetainedAsync(m.Peer.DeviceId, track.Attempt, resultDeadline).ConfigureAwait(false);
             default:
                 done = (HandshakeOutcome.Done)outcome;
                 break;
@@ -1100,7 +1111,7 @@ public sealed class SessionManager : IDisposable
             return await at.Result.Task.ConfigureAwait(false);
         }
 
-        var first = await Deadline.RunAsync(_clock, deadline, async t => await c.Incoming.WaitToReadAsync(t).ConfigureAwait(false) && c.Incoming.TryRead(out var m) ? m : null, ct)
+        var first = await Deadline.RunAsync(_clock, resultDeadline, async t => await c.Incoming.WaitToReadAsync(t).ConfigureAwait(false) && c.Incoming.TryRead(out var m) ? m : null, ct)
             .ConfigureAwait(false);
         if (first.Expired)
         {
@@ -1114,7 +1125,7 @@ public sealed class SessionManager : IDisposable
             return await at.Result.Task.ConfigureAwait(false);
         }
 
-        return await OnSessionResultAsync(c, done.Peer, first.Value, at, connected.Via, deadline).ConfigureAwait(false);
+        return await OnSessionResultAsync(c, done.Peer, first.Value, at, connected.Via, resultDeadline).ConfigureAwait(false);
     }
 
     private async Task<OpenResult> OnSessionResultAsync(Connection c, PeerIdentity peer, ProtocolMessage? first, Attempt a, LocalInterface via, long deadline)

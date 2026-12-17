@@ -532,6 +532,12 @@ public sealed class TextService : IDisposable
     /// <summary>每个对端在内存中保留的会话正文总长度上限，单位为 UTF-16 码元（AU-M6，约 8 MiB）。</summary>
     internal const long MaxConversationChars = 4L * 1024 * 1024;
 
+    /// <summary>启动恢复每次读取的记录数上限（RV-M3），同时低于 SQLite 单条语句的参数个数上限。</summary>
+    internal const int RestoreBatchItems = 200;
+
+    /// <summary>启动恢复每次读取的正文字节数上限（RV-M3）；单条记录超过时也读这 1 条。</summary>
+    internal const long RestoreBatchBytes = 2L * 1024 * 1024;
+
     /// <summary>
     /// 只保留最新的会话条目（AU-M6），规则与 Kotlin 侧 <c>capped</c> 相同：每个对端最多 <see cref="MaxConversationItems"/> 条、
     /// 正文合计最多 <see cref="MaxConversationChars"/> 个码元，最新的一条总是保留。更早的文字仍在传输记录中。
@@ -557,61 +563,127 @@ public sealed class TextService : IDisposable
 
     private void Restore()
     {
-        switch (_history.List())
+        ValueList<TextHeader> headers;
+        switch (_history.ListTextHeaders())
         {
-            case ListResult<HistoryRecord>.Failed f:
+            case ListResult<TextHeader>.Ok ok:
+                headers = ok.Items;
+                break;
+            case ListResult<TextHeader>.Failed f:
                 _notices.OnNext(new TextNotice.StoreFailed(f.Detail));
                 return;
+            default:
+                return;
+        }
 
-            case ListResult<HistoryRecord>.Ok ok:
+        // RV-M3：先读摘要，再分批读需要的正文。以前一次读入最新 1 万条记录的全部正文，已配对的对端连发几百条 1 MiB 的文字后，
+        // 每次启动都可能内存溢出。
+        // 发出且未送达的文字（发送中、发送失败）交给归约器：重试要用正文。已送达的随即会被移出内存（S6），不必读正文
+        var pending = LoadDecodable(headers.Where(h => h.Direction == Direction.Send && h.Status != TextStatus.Delivered).Select(h => h.Seq).ToList());
+        if (pending is null)
+        {
+            return;
+        }
+
+        var byPeer = new Dictionary<DeviceId, List<TextHeader>>();
+        var order = new List<DeviceId>();
+        foreach (var h in headers)
+        {
+            if (!byPeer.TryGetValue(h.Peer, out var list))
             {
-                // 先按原顺序筛出可解码的记录；解码出的文字随即丢弃，不在内存中同时保留上万条正文（AU-M6）
-                var usable = ok.Items.OfType<HistoryRecord.Text>().Select(t => t.Record).Where(r => StrictUtf8.Decode(r.TextUtf8.Span) is not null).ToList();
-                var byPeer = new Dictionary<DeviceId, List<TextRecord>>();
-                var order = new List<DeviceId>();
-                foreach (var r in usable)
-                {
-                    if (!byPeer.TryGetValue(r.Peer, out var list))
-                    {
-                        list = [];
-                        byPeer[r.Peer] = list;
-                        order.Add(r.Peer);
-                    }
+                list = [];
+                byPeer[h.Peer] = list;
+                order.Add(h.Peer);
+            }
 
-                    list.Add(r);
+            list.Add(h);
+        }
+
+        foreach (var peer in order)
+        {
+            // 从最新的往前分批读，取满上限就停（与 Capped 的规则相同）；解码失败的记录跳过（AU-M6）
+            var hs = byPeer[peer];
+            var restored = new List<TextItem>();
+            long chars = 0;
+            var next = hs.Count - 1;
+            var full = false;
+            while (next >= 0 && !full)
+            {
+                var batch = new List<long>();
+                long bytes = 0;
+                while (next >= 0 && batch.Count < RestoreBatchItems && (batch.Count == 0 || bytes + hs[next].ByteLength <= RestoreBatchBytes))
+                {
+                    bytes += hs[next].ByteLength;
+                    batch.Add(hs[next].Seq);
+                    next--;
                 }
 
-                foreach (var peer in order)
+                Dictionary<long, TextRecord> loaded;
+                switch (_history.LoadTexts(batch))
                 {
-                    // 从最新的往前取，取满上限就停（与 Capped 的规则相同）
-                    var restored = new List<TextItem>();
-                    long chars = 0;
-                    var records = byPeer[peer];
-                    for (var i = records.Count - 1; i >= 0; i--)
-                    {
-                        var r = records[i];
-                        if (StrictUtf8.Decode(r.TextUtf8.Span) is not { } body)
-                        {
-                            continue;
-                        }
-
-                        if (restored.Count >= MaxConversationItems || (restored.Count > 0 && chars + body.Length > MaxConversationChars))
-                        {
-                            break;
-                        }
-
-                        chars += body.Length;
-                        restored.Add(new TextItem(new TextKey(r.Peer, r.MessageId), r.Direction, body, r.SentAtUtcMs, r.RecordedAt, r.Status));
-                    }
-
-                    restored.Reverse();
-                    ConversationState(peer).Update(items => Capped([.. restored, .. items]));
+                    case ListResult<TextRecord>.Ok l:
+                        loaded = l.Items.ToDictionary(r => r.Seq);
+                        break;
+                    case ListResult<TextRecord>.Failed f:
+                        _notices.OnNext(new TextNotice.StoreFailed(f.Detail));
+                        return;
+                    default:
+                        return;
                 }
 
-                Step(new TextEvent.Restored(new ValueList<TextRecord>(usable)));
-                break;
+                foreach (var seq in batch)
+                {
+                    if (!loaded.TryGetValue(seq, out var r) || StrictUtf8.Decode(r.TextUtf8.Span) is not { } body)
+                    {
+                        continue;
+                    }
+
+                    if (restored.Count >= MaxConversationItems || (restored.Count > 0 && chars + body.Length > MaxConversationChars))
+                    {
+                        full = true;
+                        break;
+                    }
+
+                    chars += body.Length;
+                    restored.Add(new TextItem(new TextKey(r.Peer, r.MessageId), r.Direction, body, r.SentAtUtcMs, r.RecordedAt, r.Status));
+                }
+            }
+
+            restored.Reverse();
+            ConversationState(peer).Update(items => Capped([.. restored, .. items]));
+        }
+
+        Step(new TextEvent.Restored(new ValueList<TextRecord>(pending)));
+    }
+
+    /// <summary>按 <paramref name="seqs"/> 的顺序分批读出正文能解码的文字记录；读取失败时提示并返回 null。</summary>
+    private List<TextRecord>? LoadDecodable(List<long> seqs)
+    {
+        var result = new List<TextRecord>();
+        foreach (var chunk in seqs.Chunk(RestoreBatchItems))
+        {
+            switch (_history.LoadTexts(chunk))
+            {
+                case ListResult<TextRecord>.Ok l:
+                    var bySeq = l.Items.ToDictionary(r => r.Seq);
+                    foreach (var seq in chunk)
+                    {
+                        if (bySeq.TryGetValue(seq, out var r) && StrictUtf8.Decode(r.TextUtf8.Span) is not null)
+                        {
+                            result.Add(r);
+                        }
+                    }
+
+                    break;
+                case ListResult<TextRecord>.Failed f:
+                    _notices.OnNext(new TextNotice.StoreFailed(f.Detail));
+                    return null;
+                default:
+                    return null;
             }
         }
+
+        return result;
     }
 
     private void ForgetKeys(IReadOnlySet<TextKey>? keys)

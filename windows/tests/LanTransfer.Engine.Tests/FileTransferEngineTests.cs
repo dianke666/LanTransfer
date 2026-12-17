@@ -125,7 +125,7 @@ public sealed class FileTransferEngineTests
     {
         using var w = new XferWorld();
         var ids = new List<TransferId>();
-        for (var i = 0; i < FileTransferEngine.MaxActiveReceivesPerPeer; i++)
+        for (var i = 0; i < FileTransferEngine.MaxUnfinishedReceivesPerPeer; i++)
         {
             ids.Add(SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File($"f{i}", 10)])));
         }
@@ -143,6 +143,54 @@ public sealed class FileTransferEngineTests
         // 处理掉一个之后又可以接收新的 Offer
         w.B.Engine.Reject(ids[0]);
         await w.B.AwaitStateAsync(ids[0], TaskState.Rejected);
+        var next = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("next", 10)]));
+        await w.B.AwaitStateAsync(next, TaskState.AwaitingUser);
+    }
+
+    [Fact]
+    public async Task RV_M2_interrupted_receive_tasks_count_toward_the_per_peer_limit()
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+        using var gate = new ReadGate();
+        await w.InterruptedTransferAsync(gate);
+        w.B.D.Trust.SetAutoAccept(w.A.D.Id, false);
+        var ids = new List<TransferId>();
+        for (var i = 1; i < FileTransferEngine.MaxUnfinishedReceivesPerPeer; i++)
+        {
+            ids.Add(SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File($"f{i}", 10)])));
+        }
+
+        foreach (var id in ids)
+        {
+            await w.B.AwaitStateAsync(id, TaskState.AwaitingUser);
+        }
+
+        var extra = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("extra", 10)]));
+        await w.A.AwaitStateAsync(extra, TaskState.Rejected);
+        Assert.Null(w.B.State(extra));
+        Assert.Null(w.B.Store.Get(extra));
+    }
+
+    [Fact]
+    public async Task RV_M2_each_peer_creates_at_most_30_receive_tasks_per_minute_even_when_cancelled_at_once()
+    {
+        using var w = new XferWorld();
+        for (var i = 0; i < FileTransferEngine.MaxNewReceivesPerWindow; i++)
+        {
+            var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File($"f{i}", 10)]));
+            await w.B.AwaitStateAsync(id, TaskState.AwaitingUser);
+            w.A.Engine.Cancel(id);
+            await w.B.AwaitStateAsync(id, TaskState.PeerCancelled);
+        }
+
+        var extra = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("extra", 10)]));
+        await w.A.AwaitStateAsync(extra, TaskState.Rejected);
+        Assert.Null(w.B.State(extra));
+        Assert.Null(w.B.Store.Get(extra));
+
+        // 一分钟之后又可以接收
+        await TextKit.StepToAsync(w.Clock, w.Clock.MonotonicMs() + FileTransferEngine.NewReceiveWindowMs);
         var next = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("next", 10)]));
         await w.B.AwaitStateAsync(next, TaskState.AwaitingUser);
     }
@@ -187,6 +235,69 @@ public sealed class FileTransferEngineTests
     }
 
     // ---- 取消、失败与中断（14.7、17.2、17.3、17.6、18.2、18.3、18.7） ----
+
+    [Fact]
+    public async Task RV_D4_a_name_taken_after_it_was_chosen_falls_back_to_the_smallest_number_and_mismatched_checks_do_not_spin()
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+
+        // 1) 选定 a.txt 之后、改名之前，另一个来源占用了 a.txt：改用 a (1).txt，不跳到 a (2).txt
+        var armed = 1;
+        w.B.Hooks.BeforeCommit = _ =>
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                w.B.Storage.PutFile(DirRef.Default.Instance, "a.txt", Bytes.Of([1]));
+            }
+        };
+        var first = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("a.txt", 100)]));
+        await w.B.AwaitStateAsync(first, TaskState.Completed);
+        Assert.Equal("a (1).txt", w.B.View(first)!.Task.Files.Single().FinalName);
+
+        // 2) Exists 总说名称可用、改名却总说被占用：逐个换序号，不在同一个名称上重试 256 次
+        w.B.Hooks.BeforeCommit = null;
+        var tried = new List<string>();
+        w.B.Hooks.ExistsOverride = _ => false;
+        w.B.Hooks.CommitAsOverride = name =>
+        {
+            lock (tried)
+            {
+                tried.Add(name);
+            }
+
+            return name == "b (3).txt" ? null : new CommitResult.NameTaken();
+        };
+        var second = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("b.txt", 100)]));
+        await w.B.AwaitStateAsync(second, TaskState.Completed);
+        Assert.Equal(["b.txt", "b (1).txt", "b (2).txt", "b (3).txt"], tried);
+        Assert.Equal("b (3).txt", w.B.View(second)!.Task.Files.Single().FinalName);
+    }
+
+    [Fact]
+    public async Task RV_D3_cancelling_during_verification_does_not_commit_the_file()
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+        TransferId? id = null;
+        var armed = 1;
+
+        // 写盘任务已校验通过、正在选定最终名称时，用户取消
+        w.B.Hooks.BeforeExists = _ =>
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                w.B.Engine.Cancel(id!.Value);
+            }
+        };
+        id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("a.txt", 1_000)]));
+        await w.B.AwaitStateAsync(id.Value, TaskState.Cancelled);
+        await w.A.AwaitStateAsync(id.Value, TaskState.PeerCancelled);
+        await Kit.WaitUntilAsync(() => w.B.Storage.TempRefs.Count == 0, "临时文件被删除");
+        await Kit.Settle(200);
+        Assert.Empty(w.B.Storage.FilesIn(DirRef.Default.Instance));
+        Assert.NotEqual(FileState.Completed, w.B.View(id.Value)!.Task.Files.Single().State);
+    }
 
     [Fact]
     public async Task SenderCancelsMidTransfer_LocalCancelled_PeerCancelled_TempDeleted()

@@ -37,6 +37,15 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
         ".theme", ".themepack", ".deskthemepack", ".appinstaller", ".msix", ".msixbundle", ".appx", ".appxbundle",
         ".msu", ".ppkg", ".rdp", ".searchconnector-ms", ".website", ".wsb", ".xll", ".xlam", ".ppam", ".xla",
         ".py", ".pyw", ".pyz", ".pyc", ".pl", ".rb", ".diagpkg", ".cer", ".crt",
+
+        // RV-L2：双击即挂载的镜像（其中的文件历史上不带 MOTW）、导入证书、加载代码或安装组件的类型。
+        // 参照 Outlook 一级阻止附件列表补齐；该列表中只会用编辑器或浏览器打开的类型（.tmp、.pst、.cab、.asp、.aspx）不列入
+        ".iso", ".img", ".vhd", ".vhdx", ".der", ".p7b", ".pfx", ".p12", ".sst", ".jnlp", ".mdb", ".mde", ".accde",
+        ".ade", ".adp", ".mad", ".maf", ".mag", ".mam", ".maq", ".mar", ".mas", ".mat", ".mau", ".mav", ".maw",
+        ".mda", ".mdt", ".mdw", ".mdz", ".psc1", ".psc2", ".ps2", ".ps2xml", ".psdm1", ".msh", ".msh1", ".msh2",
+        ".mshxml", ".msh1xml", ".msh2xml", ".appcontent-ms", ".xbap", ".pyo", ".pyzw", ".vsto", ".vsix", ".bas",
+        ".hlp", ".hpj", ".cnt", ".grp", ".ins", ".isp", ".its", ".mcf", ".ops", ".prf", ".shb", ".shs", ".vbp",
+        ".vsmacros", ".vsw", ".webpnp", ".printerexport", ".xnk", ".htc", ".plg", ".osd", ".bgi", ".app",
     };
 
     public LocateResult OpenFile(StoredFileRef f, string mime)
@@ -68,11 +77,17 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             }
         }
 
+        // RV-D12：外壳 API 不接受超过 MAX_PATH 的路径，改用 8.3 短路径；卷上没有短名称时无法打开，提示改用“在文件夹中显示”
+        if (ShellPath(path) is not { } shellPath)
+        {
+            return LocateResult.NoHandler;
+        }
+
         var info = new ShellExecuteInfo
         {
             Size = Marshal.SizeOf<ShellExecuteInfo>(),
             Mask = SeeMaskNoAsync | SeeMaskFlagNoUi,
-            FilePath = path,
+            FilePath = shellPath,
             Show = SwShowNormal,
         };
 
@@ -127,6 +142,13 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             return LocateResult.NotFound;
         }
 
+        // RV-D12：外壳 API 不接受超过 MAX_PATH 的路径。拿不到短路径时选中文件做不到，退而打开所在文件夹
+        if (ShellPath(path) is not { } shellPath)
+        {
+            return OpenFolderOf(path);
+        }
+
+        path = shellPath;
         try
         {
             var hr = SHParseDisplayName(path, IntPtr.Zero, out var pidl, 0, out _);
@@ -148,6 +170,67 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
 
             // 回退 explorer /select
             Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            return LocateResult.Ok;
+        }
+        catch
+        {
+            return LocateResult.NoAccess;
+        }
+    }
+
+    /// <summary>外壳 API 能接受的路径上限（MAX_PATH，含结尾的空字符）。</summary>
+    internal const int ShellMaxPath = 260;
+
+    /// <summary>
+    /// 交给外壳 API 的路径（RV-D12）：不超过 MAX_PATH 时原样返回；更长时返回 8.3 短路径，卷上没有短名称或短路径仍然超长时为 null。
+    /// AU-D6 之后能收下完整路径超过 260 个字符的文件，但 ShellExecuteEx、SHParseDisplayName 和 explorer /select 不接受这样的路径。
+    /// </summary>
+    internal static string? ShellPath(string path)
+    {
+        if (path.Length < ShellMaxPath)
+        {
+            return path;
+        }
+
+        var extended = FileSystemReceiveStorage.ExtendedPath(path);
+        var size = GetShortPathNameW(extended, null, 0);
+        if (size == 0)
+        {
+            return null;
+        }
+
+        var buf = new StringBuilder((int)size);
+        var n = GetShortPathNameW(extended, buf, size);
+        if (n == 0 || n >= size)
+        {
+            return null;
+        }
+
+        var shortPath = buf.ToString();
+        if (shortPath.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+        {
+            shortPath = @"\\" + shortPath[8..];
+        }
+        else if (shortPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            shortPath = shortPath[4..];
+        }
+
+        return shortPath.Length < ShellMaxPath ? shortPath : null;
+    }
+
+    /// <summary>打开 <paramref name="path"/> 所在的文件夹（不选中文件）；文件夹路径同样经 <see cref="ShellPath"/>。</summary>
+    private static LocateResult OpenFolderOf(string path)
+    {
+        var folder = Path.GetDirectoryName(path);
+        if (folder is null || ShellPath(folder) is not { } shellFolder)
+        {
+            return LocateResult.NoAccess;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(shellFolder) { UseShellExecute = true });
             return LocateResult.Ok;
         }
         catch
@@ -270,6 +353,9 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
 
     [DllImport("shell32.dll")]
     private static extern void ILFree(IntPtr pidl);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathNameW(string lpszLongPath, StringBuilder? lpszShortPath, uint cchBuffer);
 
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
     private static extern int AssocQueryStringW(uint flags, uint str, string pszAssoc, string? pszExtra, StringBuilder? pszOut, ref uint pcchOut);

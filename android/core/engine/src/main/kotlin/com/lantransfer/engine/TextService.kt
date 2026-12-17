@@ -17,7 +17,6 @@ import com.lantransfer.engine.ports.AppLifecycle
 import com.lantransfer.engine.ports.ClipWrite
 import com.lantransfer.engine.ports.Clipboard
 import com.lantransfer.engine.ports.Clock
-import com.lantransfer.engine.ports.HistoryRecord
 import com.lantransfer.engine.ports.HistoryStore
 import com.lantransfer.engine.ports.ListResult
 import com.lantransfer.engine.ports.Notifier
@@ -25,6 +24,7 @@ import com.lantransfer.engine.ports.NotifyKey
 import com.lantransfer.engine.ports.OutgoingTextCache
 import com.lantransfer.engine.ports.SettingsStore
 import com.lantransfer.engine.ports.StoreResult
+import com.lantransfer.engine.ports.TextHeader
 import com.lantransfer.engine.ports.TrustStore
 import com.lantransfer.engine.ports.WriteResult
 import com.lantransfer.protocol.Bytes
@@ -412,30 +412,72 @@ class TextService(
     }
 
     private fun restore() {
-        val records = when (val r = history.list()) {
+        val headers = when (val r = history.listTextHeaders()) {
             is ListResult.Failed -> {
                 noticeFlow.tryEmit(TextNotice.StoreFailed(r.detail))
                 return
             }
-            is ListResult.Ok -> r.items.filterIsInstance<HistoryRecord.Text>().map { it.record }
+            is ListResult.Ok -> r.items
         }
-        // 先按原顺序筛出可解码的记录；解码出的文字随即丢弃，不在内存中同时保留上万条正文（AU-M6）
-        val usable = records.filter { StrictUtf8.decode(it.textUtf8.toByteArray()) != null }
-        val byPeer = LinkedHashMap<DeviceId, MutableList<TextRecord>>()
-        for (r in usable) byPeer.getOrPut(r.peer) { ArrayList() } += r
-        for ((peer, rs) in byPeer) {
-            // 从最新的往前取，取满上限就停（与 capped 的规则相同）
+        // RV-M3：先读摘要，再分批读需要的正文。以前一次读入最新 1 万条记录的全部正文，已配对的对端连发几百条 1 MiB 的文字后，
+        // 每次启动都可能内存溢出。
+        // 发出且未送达的文字（发送中、发送失败）交给归约器：重试要用正文。已送达的随即会被移出内存（S6），不必读正文
+        val pending = loadDecodable(headers.filter { it.direction == Direction.SEND && it.status != TextStatus.DELIVERED }.map { it.seq })
+            ?: return
+        val byPeer = LinkedHashMap<DeviceId, MutableList<TextHeader>>()
+        for (h in headers) byPeer.getOrPut(h.peer) { ArrayList() } += h
+        for ((peer, hs) in byPeer) {
+            // 从最新的往前分批读，取满上限就停（与 capped 的规则相同）；解码失败的记录跳过（AU-M6）
             val items = ArrayDeque<TextItem>()
             var chars = 0L
-            for (r in rs.asReversed()) {
-                val text = StrictUtf8.decode(r.textUtf8.toByteArray()) ?: continue
-                if (items.size >= MAX_CONVERSATION_ITEMS || (items.isNotEmpty() && chars + text.length > MAX_CONVERSATION_CHARS)) break
-                chars += text.length
-                items.addFirst(TextItem(TextKey(r.peer, r.messageId), r.direction, text, r.sentAtUtcMs, r.recordedAt, r.status))
+            var next = hs.lastIndex
+            var full = false
+            while (next >= 0 && !full) {
+                val batch = ArrayList<Long>()
+                var bytes = 0L
+                while (next >= 0 && batch.size < RESTORE_BATCH_ITEMS && (batch.isEmpty() || bytes + hs[next].byteLength <= RESTORE_BATCH_BYTES)) {
+                    bytes += hs[next].byteLength
+                    batch += hs[next--].seq
+                }
+                val loaded = when (val r = history.loadTexts(batch)) {
+                    is ListResult.Failed -> {
+                        noticeFlow.tryEmit(TextNotice.StoreFailed(r.detail))
+                        return
+                    }
+                    is ListResult.Ok -> r.items.associateBy { it.seq }
+                }
+                for (seq in batch) {
+                    val r = loaded[seq] ?: continue
+                    val text = StrictUtf8.decode(r.textUtf8.toByteArray()) ?: continue
+                    if (items.size >= MAX_CONVERSATION_ITEMS || (items.isNotEmpty() && chars + text.length > MAX_CONVERSATION_CHARS)) {
+                        full = true
+                        break
+                    }
+                    chars += text.length
+                    items.addFirst(TextItem(TextKey(r.peer, r.messageId), r.direction, text, r.sentAtUtcMs, r.recordedAt, r.status))
+                }
             }
             conversationFlow(peer).update { capped(items + it) }
         }
-        step(TextEvent.Restored(usable))
+        step(TextEvent.Restored(pending))
+    }
+
+    /** 按 [seqs] 的顺序分批读出正文能解码的文字记录；读取失败时提示并返回 null。 */
+    private fun loadDecodable(seqs: List<Long>): List<TextRecord>? {
+        val out = ArrayList<TextRecord>()
+        for (chunk in seqs.chunked(RESTORE_BATCH_ITEMS)) {
+            when (val r = history.loadTexts(chunk)) {
+                is ListResult.Failed -> {
+                    noticeFlow.tryEmit(TextNotice.StoreFailed(r.detail))
+                    return null
+                }
+                is ListResult.Ok -> {
+                    val bySeq = r.items.associateBy { it.seq }
+                    for (seq in chunk) bySeq[seq]?.takeIf { StrictUtf8.decode(it.textUtf8.toByteArray()) != null }?.let { out += it }
+                }
+            }
+        }
+        return out
     }
 
     private fun forgetKeys(keys: Set<TextKey>?) {
@@ -548,6 +590,12 @@ class TextService(
 
         /** 每个对端在内存中保留的会话正文总长度上限，单位为 UTF-16 码元（AU-M6，约 8 MiB）。 */
         const val MAX_CONVERSATION_CHARS = 4L * 1024 * 1024
+
+        /** 启动恢复每次读取的记录数上限（RV-M3），同时低于 SQLite 单条语句的参数个数上限。 */
+        const val RESTORE_BATCH_ITEMS = 200
+
+        /** 启动恢复每次读取的正文字节数上限（RV-M3）；单条记录超过时也读这 1 条。 */
+        const val RESTORE_BATCH_BYTES = 2L * 1024 * 1024
 
         /** “以 .txt 文件发送”文件开头的 UTF‑8 BOM。 */
         private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())

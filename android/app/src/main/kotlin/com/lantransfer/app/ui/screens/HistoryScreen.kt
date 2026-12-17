@@ -49,6 +49,7 @@ fun HistoryScreen(
     onFilterChange: (HistoryFilter) -> Unit,
     onQueryChange: (String) -> Unit,
     onCopyText: (String) -> Unit,
+    onCopyHistoryText: (HistoryUiItem) -> Unit,
     onOpenFile: (StoredFileRef, String, String) -> Unit,
     onRevealFile: (StoredFileRef, String) -> Unit,
     onDeleteItem: (HistoryUiItem) -> Unit,
@@ -134,6 +135,7 @@ fun HistoryScreen(
                     HistoryCard(
                         item = item,
                         onCopyText = onCopyText,
+                        onCopyHistoryText = onCopyHistoryText,
                         onOpenFile = onOpenFile,
                         onRevealFile = onRevealFile,
                         onDelete = { onDeleteItem(item) },
@@ -148,6 +150,7 @@ fun HistoryScreen(
 private fun HistoryCard(
     item: HistoryUiItem,
     onCopyText: (String) -> Unit,
+    onCopyHistoryText: (HistoryUiItem) -> Unit,
     onOpenFile: (StoredFileRef, String, String) -> Unit,
     onRevealFile: (StoredFileRef, String) -> Unit,
     onDelete: () -> Unit,
@@ -232,7 +235,8 @@ private fun HistoryCard(
                 )
                 if (item.isText && item.fullText != null) {
                     TextButton(
-                        onClick = { onCopyText(item.fullText) },
+                        // 正文较长时记录页只有前缀，由 ViewModel 读出完整原文再复制（13.1、RV-M4）
+                        onClick = { onCopyHistoryText(item) },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text(UiText.btnCopy(ctx), style = MaterialTheme.typography.labelSmall)

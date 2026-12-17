@@ -278,6 +278,70 @@ public sealed class SessionManagerTests
     }
 
     [Fact]
+    public async Task RV_D7_after_the_first_address_authenticates_the_peer_waiting_for_session_result_uses_the_whole_budget()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+
+        // 最近地址上是 B（另一块网卡），回复 SESSION_RESULT 用了 6 s；公告地址无人应答
+        var nic2 = p.Net.Host("B-nic2", [Kit.Iface("e12", 192, 168, 1, 12)]);
+        var l = nic2.Listen([p.B.Port])!;
+        var authenticated = new TaskCompletionSource<RawPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(async () => authenticated.SetResult(await HandshakeAsResponderAsync((await l.AcceptAsync(Kit.Ct))!, p.B.Identity)), Kit.Ct);
+        p.A.AddressBook[p.B.Id] = new SocketAddr(Ipv4.Of(192, 168, 1, 77), p.B.Port);
+        p.A.Trust.RecordAddress(p.B.Id, Ipv4.Of(192, 168, 1, 12), p.B.Port);
+        var t0 = p.Clock.MonotonicMs();
+        var open = p.A.Manager.OpenAsync(new Target.Device(p.B.Id));
+        var raw = await Kit.Within(authenticated.Task);
+        await TextKit.StepToAsync(p.Clock, t0 + 6_000);
+        await raw.SendAsync(new SessionResult(SessionResultCode.Accepted));
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(open));
+    }
+
+    /// <summary>以 <paramref name="identity"/> 完成握手、尚未回复 SESSION_RESULT 的“接收方”（RV-D7）；返回之后连接保持打开。</summary>
+    private static async Task<RawPeer> HandshakeAsResponderAsync(ITcpConn conn, DeviceIdentity identity)
+    {
+        var reader = new ConnReader(conn);
+        var mine = PreambleCodec.Encode(ProtocolVersion.Current);
+        await conn.WriteAsync(mine, Kit.Ct);
+        var theirs = (await reader.ReadExactlyAsync(PreambleCodec.Size, Kit.Ct))!;
+        var noise = new NoiseXX(Role.Responder, identity.KeyPair, NoiseXX.Prologue(theirs, mine), EphemeralKeySource.Secure);
+        async Task<byte[]> ReadMsgAsync()
+        {
+            var len = (await reader.ReadExactlyAsync(2, Kit.Ct))!;
+            return (await reader.ReadExactlyAsync((len[0] << 8) | len[1], Kit.Ct))!;
+        }
+
+        noise.ReadMessage(await ReadMsgAsync());
+        var msg2 = noise.WriteMessage(HandshakeIdentityCodec.Encode(new HandshakeIdentity(identity.DeviceId, identity.DisplayName, DeviceType.Android)));
+        await conn.WriteAsync((byte[])[(byte)(msg2.Length >> 8), (byte)msg2.Length, .. msg2], Kit.Ct);
+        noise.ReadMessage(await ReadMsgAsync());
+        var (send, recv) = noise.Split();
+        return new RawPeer(conn, send, recv);
+    }
+
+    [Fact]
+    public async Task RV_D6_falls_back_to_the_announced_address_when_the_remembered_one_is_this_device_or_another_service()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+
+        // DHCP 重新分配后，本机拿到了对方原来的地址
+        p.A.AddressBook[p.B.Id] = p.B.Address;
+        p.A.Trust.RecordAddress(p.B.Id, IfA.Address, p.B.Port);
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+        await Kit.Within(p.A.Manager.CloseAsync(p.B.Id, SessionCloseReason.Normal).ContinueWith(_ => 0, TaskScheduler.Default));
+        await Kit.WaitUntilAsync(() => p.A.Manager.Sessions.Value.Count == 0, "closed");
+
+        // 最近地址上现在是另一个服务（不是本协议）
+        var other = p.Net.Host("other", [Kit.Iface("e11", 192, 168, 1, 11)]);
+        var l = other.Listen([p.B.Port])!;
+        _ = Task.Run(async () => await (await l.AcceptAsync(Kit.Ct))!.WriteAsync("XXXX\u0001\u0000"u8.ToArray(), Kit.Ct), Kit.Ct);
+        p.A.Trust.RecordAddress(p.B.Id, Ipv4.Of(192, 168, 1, 11), p.B.Port);
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+    }
+
+    [Fact]
     public async Task AU_D16_shutdown_closes_handshakes_in_progress_and_no_session_is_registered_afterwards()
     {
         var p = new Pair2();

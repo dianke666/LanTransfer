@@ -125,6 +125,12 @@ public interface IReceiveStorage
     /// <summary>接收目录 <paramref name="dir"/> 中名为 <paramref name="finalName"/>、已提交（不是临时文件）的文件；不存在时为 null（AU-D17）。</summary>
     CommittedFile? FindCommitted(DirRef dir, string finalName);
 
+    /// <summary>
+    /// 临时文件 <paramref name="temp"/> 本身已经提交为最终文件时（Android 的 MediaStore），返回实际的提交结果与长度；
+    /// 临时文件与最终文件是两个文件（Windows）或尚未提交时为 null（RV-D1），与 Kotlin 侧 <c>committedTemp</c> 相同。
+    /// </summary>
+    CommittedFile? CommittedTemp(TempRef temp) => null;
+
     bool Delete(TempRef temp);
 
     /// <summary>供 TempFileJanitor 使用（17.7）。</summary>

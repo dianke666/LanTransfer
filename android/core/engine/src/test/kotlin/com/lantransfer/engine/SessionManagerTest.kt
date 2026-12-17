@@ -94,6 +94,28 @@ private suspend fun respondThenClose(conn: TcpConn, identity: DeviceIdentity) {
     conn.close()
 }
 
+/** 以 [identity] 完成握手的“接收方”：收到 msg3 后等 [delayMs] 再回复 SESSION_RESULT(ACCEPTED)（RV-D7）。返回之后连接保持打开。 */
+private suspend fun respondSlowly(conn: TcpConn, identity: DeviceIdentity, delayMs: Long): RawPeer {
+    val reader = ConnReader(conn)
+    val mine = PreambleCodec.encode(ProtocolVersion.CURRENT)
+    conn.write(mine)
+    val theirs = reader.readExactly(PreambleCodec.SIZE)!!
+    val noise = NoiseXX(Role.RESPONDER, identity.keyPair, NoiseXX.prologue(theirs, mine), EphemeralKeySource.secure())
+    suspend fun readMsg(): ByteArray {
+        val len = reader.readExactly(2)!!
+        return reader.readExactly(((len[0].toInt() and 0xFF) shl 8) or (len[1].toInt() and 0xFF))!!
+    }
+    noise.readMessage(readMsg())
+    val msg2 = noise.writeMessage(HandshakeIdentityCodec.encode(HandshakeIdentity(identity.deviceId, identity.displayName, DeviceType.ANDROID)))
+    conn.write(byteArrayOf((msg2.size ushr 8).toByte(), msg2.size.toByte()) + msg2)
+    noise.readMessage(readMsg())
+    val (send, recv) = noise.split()
+    val peer = RawPeer(conn, send, recv)
+    kotlinx.coroutines.delay(delayMs)
+    peer.send(SessionResult(SessionResultCode.ACCEPTED))
+    return peer
+}
+
 class SessionManagerTest : FunSpec({
     context("建立 Session") {
         test("双方互信：两端注册同一条连接、互发应用消息；记录最近成功地址；存在 Session 时加快轮询；重复 open 得到同一 Session") {
@@ -538,6 +560,39 @@ class SessionManagerTest : FunSpec({
                 // 最近成功地址失效，公告地址正确：回退到公告地址，连接成功
                 p.a.addressBook[p.b.id] = p.b.address
                 p.a.trust.recordAddress(p.b.id, nobody.ip, nobody.port)
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
+        test("RV-D7：第一个地址已认证对方后，等 SESSION_RESULT 用总预算，不只有一半") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                // 最近地址上是 B（另一块网卡），回复 SESSION_RESULT 用了 6 s；公告地址无人应答
+                val nic2 = p.net.host("B-nic2", setOf(iface("e12", 192, 168, 1, 12)))
+                val l = nic2.listen(listOf(p.b.port))!!
+                backgroundScope.launch { respondSlowly(l.accept()!!, p.b.identity, 6_000) }
+                p.a.addressBook[p.b.id] = SocketAddr(Ipv4.of(192, 168, 1, 77), p.b.port)
+                p.a.trust.recordAddress(p.b.id, Ipv4.of(192, 168, 1, 12), p.b.port)
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+            }
+        }
+
+        test("RV-D6：最近地址已是本机地址或另一个服务时，回退到公告地址") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                // DHCP 重新分配后，本机拿到了对方原来的地址
+                p.a.addressBook[p.b.id] = p.b.address
+                p.a.trust.recordAddress(p.b.id, ifA.address, p.b.port)
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+                p.a.manager.close(p.b.id, SessionCloseReason.NORMAL)
+                runCurrent()
+                // 最近地址上现在是另一个服务（不是本协议）
+                val other = p.net.host("other", setOf(iface("e11", 192, 168, 1, 11)))
+                val l = other.listen(listOf(p.b.port))!!
+                backgroundScope.launch { l.accept()!!.write("XXXX".encodeToByteArray() + byteArrayOf(1, 0)) }
+                p.a.trust.recordAddress(p.b.id, Ipv4.of(192, 168, 1, 11), p.b.port)
                 p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
             }
         }

@@ -63,6 +63,23 @@ class HookedReceiveStorage(private val inner: ReceiveStorage) : ReceiveStorage b
     @Volatile
     var openReads = 0
 
+    /** 查询名称是否被占用之前调用（写盘协程选定最终名称时，RV-D3）。 */
+    @Volatile
+    var beforeExists: ((String) -> Unit)? = null
+
+    /** 非 null 时替代 exists 的结果（RV-D4）。 */
+    @Volatile
+    var existsOverride: ((String) -> Boolean)? = null
+
+    /** 非 null 时 commitAs 先调用它：返回非 null 时直接作为结果，返回 null 时照常提交（RV-D4）。 */
+    @Volatile
+    var commitAsOverride: ((String) -> CommitResult?)? = null
+
+    override fun exists(dir: DirRef, name: String): Boolean {
+        beforeExists?.invoke(name)
+        return existsOverride?.invoke(name) ?: inner.exists(dir, name)
+    }
+
     override fun createTemp(dir: DirRef, task: TransferId, index: Int): TempRef {
         createTempError?.invoke(index)?.let { throw it }
         return inner.createTemp(dir, task, index)
@@ -80,6 +97,7 @@ class HookedReceiveStorage(private val inner: ReceiveStorage) : ReceiveStorage b
 
     override fun commitAs(temp: TempRef, finalName: String): CommitResult {
         beforeCommit?.invoke(temp)
+        commitAsOverride?.invoke(finalName)?.let { return it }
         return inner.commitAs(temp, finalName)
     }
 }

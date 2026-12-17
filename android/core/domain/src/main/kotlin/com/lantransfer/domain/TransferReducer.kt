@@ -323,8 +323,9 @@ object TransferReducer {
                 t.withFile(pos, f.copy(state = FileState.CHECKSUM_FAILED)),
                 listOf(TransferEffect.DeleteTemp(f.index), result(t, f.index, FileResultStatus.CHECKSUM_FAILED)),
             )
+            // RV-D2：没有改名成功，计划的最终名称作废。保留时，续传可能按这个名称认领之后另存的无关同名文件
             is VerifyOutcome.CommitFailed -> Step(
-                interrupted(t.withFile(pos, f.copy(state = FileState.WRITE_FAILED)), InterruptReason.WRITE_FAILED, o.detail),
+                interrupted(t.withFile(pos, f.copy(state = FileState.WRITE_FAILED, finalName = null)), InterruptReason.WRITE_FAILED, o.detail),
                 listOf(result(t, f.index, FileResultStatus.WRITE_FAILED, o.detail)),
             )
         }
@@ -398,13 +399,25 @@ object TransferReducer {
         val files = t.files.map { f ->
             val p = byIndex[f.index] ?: return@map f
             when (p.action) {
-                ResumeAction.SKIP -> if (f.state.isTerminal) f else f.copy(state = FileState.COMPLETED, persisted = f.size)
+                ResumeAction.SKIP -> when {
+                    f.state.isTerminal -> f
+                    // RV-D5：接收方报告已完成（含按记录找回）的文件此前已记为完成；仍未结束的文件是发送方读取失败、
+                    // FILE_READ_FAILED 没有送达（规范：读取失败的文件续传时 SKIP），按读取失败处理并删除临时文件
+                    t.direction == Direction.RECEIVE -> {
+                        effects += TransferEffect.DeleteTemp(f.index)
+                        f.copy(state = FileState.READ_FAILED)
+                    }
+                    // 发送方：接收方报告已完成
+                    else -> f.copy(state = FileState.COMPLETED, persisted = f.size)
+                }
                 ResumeAction.CONTINUE -> if (f.state.isTerminal) f else f.copy(state = FileState.WAITING, persisted = minOf(p.start, f.size))
                 ResumeAction.RESTART -> {
-                    if (t.direction == Direction.RECEIVE) effects += TransferEffect.DeleteTemp(f.index)
                     if (f.state.isTerminal) {
+                        // RV-L1：已结束的文件不重传，也不删除。已完成文件的临时引用可能就是最终文件（MediaStore），
+                        // 以前在这里删除临时文件，对方对已完成的文件发 RESTART 就能删掉已收到的文件
                         f
                     } else {
+                        if (t.direction == Direction.RECEIVE) effects += TransferEffect.DeleteTemp(f.index)
                         // 重新传输：上一次改名前记下的最终名称作废（AU-D17）
                         f.copy(state = FileState.WAITING, persisted = 0, size = p.size ?: f.size, mtime = if (p.size != null) p.mtime else f.mtime, sha256 = null, finalName = null)
                     }

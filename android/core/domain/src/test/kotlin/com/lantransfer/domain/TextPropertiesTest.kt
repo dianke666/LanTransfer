@@ -207,6 +207,22 @@ class TextPropertiesTest : FunSpec({
         TextRules.notificationPreview("中".repeat(99) + cps(0x1F600, 0x1F601)) shouldBe "中".repeat(99) + cps(0x1F600) + "…"
     }
 
+    test("RV-M4：按字节截取的 UTF-8 前缀去掉末尾不完整的字符后能严格解码") {
+        val s = "a中😀é" + "x".repeat(5) + "文"
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        for (n in 0..bytes.size) {
+            val prefix = bytes.copyOf(n)
+            val k = TextRules.utf8CompletePrefix(prefix)
+            val decoded = com.lantransfer.protocol.StrictUtf8.decode(prefix.copyOf(k))
+            (decoded != null && s.startsWith(decoded)) shouldBe true
+            // 只去掉 1 个不完整的字符，最多 3 个字节
+            (n - k in 0..3) shouldBe true
+        }
+        TextRules.utf8CompletePrefix(byteArrayOf()) shouldBe 0
+        // 末尾超过 3 个连续字节不是被截断的字符，原样交给解码判断
+        TextRules.utf8CompletePrefix(byteArrayOf(0x61, 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x80.toByte())) shouldBe 5
+    }
+
     test("示例：显示映射与部分复制") {
         val d = TextDisplayMapper.map("a\r\nb\u0000\u007F\u0085\t \uD83D\uDE00\r")
         d.display shouldBe "a\nb\u2400\u2421\u25AF\t \uD83D\uDE00\n"

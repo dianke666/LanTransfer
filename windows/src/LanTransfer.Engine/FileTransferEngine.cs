@@ -27,8 +27,14 @@ public sealed class FileTransferEngine : IDisposable
     /// <summary>每个对端记下的通知键数上限（R7）。</summary>
     internal const int NotifiedKeysPerPeer = 500;
 
-    /// <summary>同一对端同时等待确认或正在接收（含续传中）的任务数上限（AU-M4）。</summary>
-    internal const int MaxActiveReceivesPerPeer = 16;
+    /// <summary>同一对端未结束（等待确认、传输中、已中断、续传中）的接收任务数上限（AU-M4、RV-M2）。</summary>
+    internal const int MaxUnfinishedReceivesPerPeer = 16;
+
+    /// <summary>同一对端在 <see cref="NewReceiveWindowMs"/> 内最多新建的接收任务数（RV-M2）。</summary>
+    internal const int MaxNewReceivesPerWindow = 30;
+
+    /// <summary>新建接收任务的计数窗口（RV-M2）。</summary>
+    internal const long NewReceiveWindowMs = 60_000;
 
     /// <summary>续传时空间不足的写入失败说明（AU-L20），显示为“写入失败：存储空间不足”。</summary>
     internal const string ResumeNoSpace = "存储空间不足";
@@ -69,6 +75,9 @@ public sealed class FileTransferEngine : IDisposable
 
     /// <summary>每个对端、每种拒绝原因最近一次记录“预检拒绝”任务的时刻（AU-M4），只在 actor 内访问。</summary>
     private readonly Dictionary<(DeviceId Peer, OfferDecision Reply), long> _lastPrecheckRecord = new();
+
+    /// <summary>每个对端最近 <see cref="NewReceiveWindowMs"/> 内新建接收任务的时刻（RV-M2），按时间先后，只在 actor 内访问。</summary>
+    private readonly Dictionary<DeviceId, Queue<long>> _recentReceiveCreations = new();
 
     /// <summary>每个对端最近发出过的任务 / 文件通知（R7）：任务移出内存时不清除，删除会话时全部撤销。</summary>
     private readonly Dictionary<DeviceId, OrderedDictionary<NotifyKey, bool>> _notifiedKeys = new();
@@ -825,9 +834,30 @@ public sealed class FileTransferEngine : IDisposable
             return;
         }
 
-        // AU-M4：同一对端同时等待确认或正在接收的任务数有上限；超出时直接拒绝，不建任务、不写库
-        var active = _entries.Values.Count(x => x.Task.Peer == peer && x.Task.Direction == Direction.Receive && (x.Task.State == TaskState.AwaitingUser || x.Task.State.IsActive()));
-        if (active >= MaxActiveReceivesPerPeer)
+        // AU-M4：同一对端未结束的接收任务数有上限；超出时直接拒绝，不建任务、不写库。
+        // RV-M2：已中断的任务同样计入（以前只算等待确认、传输中和续传中，开启自动接收时，接受后断开就能让任务无限累积）
+        var unfinished = _entries.Values.Count(x => x.Task.Peer == peer && x.Task.Direction == Direction.Receive && !x.Task.State.IsTerminal());
+        if (unfinished >= MaxUnfinishedReceivesPerPeer)
+        {
+            session.Send(new FileOfferReply(offer.TransferId, OfferDecision.Reject));
+            return;
+        }
+
+        // RV-M2：同一对端每分钟最多新建 MaxNewReceivesPerWindow 个接收任务。只限制同时存在的任务数时，
+        // 对方发完 Offer 立即取消或断开，名额马上释放，每个 Offer 仍会写库
+        var createdAt = _clock.MonotonicMs();
+        if (!_recentReceiveCreations.TryGetValue(peer, out var recent))
+        {
+            recent = new Queue<long>();
+            _recentReceiveCreations[peer] = recent;
+        }
+
+        while (recent.Count > 0 && createdAt - recent.Peek() >= NewReceiveWindowMs)
+        {
+            recent.Dequeue();
+        }
+
+        if (recent.Count >= MaxNewReceivesPerWindow)
         {
             session.Send(new FileOfferReply(offer.TransferId, OfferDecision.Reject));
             return;
@@ -855,6 +885,8 @@ public sealed class FileTransferEngine : IDisposable
 
             _lastPrecheckRecord[key] = now;
         }
+
+        recent.Enqueue(createdAt);
 
         var files = new ValueList<TransferFile>(offer.Files.Select((f, i) =>
             new TransferFile(offer.TransferId, i, 0, f.Name, (long)f.Size, f.Mime, f.Mtime, FileState.Waiting)));
@@ -1042,7 +1074,10 @@ public sealed class FileTransferEngine : IDisposable
     {
         var e = Find(cmd.Id);
         var pos = e is null ? -1 : IndexOfFile(e.Task, cmd.Index);
-        if (e is null || pos < 0 || e.Task.Files[pos].State.IsTerminal())
+
+        // RV-D3：任务已结束（取消、对方取消等）时同样不再提交。取消不改变文件状态，以前只看文件状态，
+        // 校验期间取消时文件仍会改名并留在接收目录中（18.3 要求删除未完成的文件）
+        if (e is null || pos < 0 || e.Task.State.IsTerminal() || e.Task.Files[pos].State.IsTerminal())
         {
             cmd.Ack.TrySetResult(false);
             return;
@@ -1392,11 +1427,18 @@ public sealed class FileTransferEngine : IDisposable
     /// 找回已改名、但还没记为完成的文件（AU-D17）：任务记录中有改名前写入的最终名称，接收目录里有这个名称、
     /// 长度与文件大小相同的已提交文件，且临时文件已不在（引用与找到的文件相同时也算）。
     /// 以前续传会把整个文件再收一遍，另存为 “name (1)”。查询失败时按找不到处理。
+    /// RV-D1：临时文件本身就是最终文件时（Android 的 MediaStore），先按临时引用判断它是否已提交，与 Kotlin 侧相同。
     /// </summary>
     private CommitResult.Ok? ClaimCommitted(DirRef dir, TransferFile f)
     {
         try
         {
+            // 临时文件已不是待定项本身就说明提交过，不要求记录中有最终名称
+            if (f.TempRef is { } t && _storage.CommittedTemp(t) is { } self)
+            {
+                return self.Length == f.Size ? self.Result : null;
+            }
+
             if (f.FinalName is not { } planned || _storage.FindCommitted(dir, planned) is not { } found || found.Length != f.Size)
             {
                 return null;
@@ -2119,6 +2161,8 @@ public sealed class FileTransferEngine : IDisposable
         {
             _lastPrecheckRecord.Remove(k);
         }
+
+        _recentReceiveCreations.Remove(peer);
 
         var mine = _entries.Values.Where(x => x.Peer == peer).ToList();
         foreach (var e in mine)
@@ -3141,10 +3185,12 @@ public sealed class FileTransferEngine : IDisposable
         /// </summary>
         private async Task<VerifyOutcome> CommitPlannedAsync(WriteCmd.Verify v, TempRef r)
         {
-            var startAt = 1;
+            // RV-D4：改名时被占用的名称记下来，之后按已占用处理，序号仍取最小可用的（16.11）。以前改为从下一个序号开始，
+            // 基础名被占用时会跳过 “(1)”；名称查询与改名结果不一致时，每次都选回同一个名称，重试满 256 次才失败
+            var taken = new HashSet<string>(_owner._profile == FsProfile.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             for (var attempt = 0; attempt < MaxCommitAttempts; attempt++)
             {
-                var name = NameCollisionResolver.Resolve(v.Name, _owner._profile, n => _owner._storage.Exists(_dir, n), startAt);
+                var name = NameCollisionResolver.Resolve(v.Name, _owner._profile, n => taken.Contains(n) || _owner._storage.Exists(_dir, n));
                 var ack = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _owner.Post(new Cmd.PlanCommit(Id, v.Index, name, ack));
                 if (!await ack.Task.ConfigureAwait(false))
@@ -3157,7 +3203,7 @@ public sealed class FileTransferEngine : IDisposable
                     case CommitResult.Ok c:
                         return new VerifyOutcome.Committed(c.FinalName, c.FullPath, c.StoredRef);
                     case CommitResult.NameTaken:
-                        startAt++;
+                        taken.Add(name);
                         break;
                     case CommitResult.Failed c:
                         return new VerifyOutcome.CommitFailed(c.Detail);

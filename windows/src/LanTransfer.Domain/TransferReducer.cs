@@ -401,8 +401,9 @@ public static class TransferReducer
             VerifyOutcome.Committed o => AfterReceiverFile(
                 WithFile(t, pos, f with { State = FileState.Completed, Persisted = f.Size, FinalName = o.FinalName, FullPath = o.FullPath, StoredRef = o.StoredRef }),
                 Result(t, f.Index, FileResultStatus.Completed)),
+            // RV-D2：没有改名成功，计划的最终名称作废。保留时，续传可能按这个名称认领之后另存的无关同名文件
             VerifyOutcome.CommitFailed o => Of(
-                Interrupted(WithFile(t, pos, f with { State = FileState.WriteFailed }), InterruptReason.WriteFailed, o.Detail),
+                Interrupted(WithFile(t, pos, f with { State = FileState.WriteFailed, FinalName = null }), InterruptReason.WriteFailed, o.Detail),
                 Result(t, f.Index, FileResultStatus.WriteFailed, o.Detail)),
             _ => AfterReceiverFile(
                 WithFile(t, pos, f with { State = FileState.ChecksumFailed }),
@@ -530,21 +531,43 @@ public static class TransferReducer
             switch (p.Action)
             {
                 case ResumeAction.Skip:
-                    files.Add(f.State.IsTerminal() ? f : f with { State = FileState.Completed, Persisted = f.Size });
+                    if (f.State.IsTerminal())
+                    {
+                        files.Add(f);
+                    }
+                    else if (t.Direction == Direction.Receive)
+                    {
+                        // RV-D5：接收方报告已完成（含按记录找回）的文件此前已记为完成；仍未结束的文件是发送方读取失败、
+                        // FILE_READ_FAILED 没有送达（规范：读取失败的文件续传时 SKIP），按读取失败处理并删除临时文件
+                        effects.Add(new Fx.DeleteTemp(f.Index));
+                        files.Add(f with { State = FileState.ReadFailed });
+                    }
+                    else
+                    {
+                        // 发送方：接收方报告已完成
+                        files.Add(f with { State = FileState.Completed, Persisted = f.Size });
+                    }
+
                     break;
                 case ResumeAction.Continue:
                     files.Add(f.State.IsTerminal() ? f : f with { State = FileState.Waiting, Persisted = Math.Min(p.Start, f.Size) });
                     break;
                 default:
+                    if (f.State.IsTerminal())
+                    {
+                        // RV-L1：已结束的文件不重传，也不删除。已完成文件的临时引用可能就是最终文件（MediaStore），
+                        // 以前在这里删除临时文件，对方对已完成的文件发 RESTART 就能删掉已收到的文件
+                        files.Add(f);
+                        break;
+                    }
+
                     if (t.Direction == Direction.Receive)
                     {
                         effects.Add(new Fx.DeleteTemp(f.Index));
                     }
 
                     // 重新传输：上一次改名前记下的最终名称作废（AU-D17）
-                    files.Add(f.State.IsTerminal()
-                        ? f
-                        : f with { State = FileState.Waiting, Persisted = 0, Size = p.Size ?? f.Size, Mtime = p.Size is not null ? p.Mtime : f.Mtime, Sha256 = null, FinalName = null });
+                    files.Add(f with { State = FileState.Waiting, Persisted = 0, Size = p.Size ?? f.Size, Mtime = p.Size is not null ? p.Mtime : f.Mtime, Sha256 = null, FinalName = null });
                     break;
             }
         }

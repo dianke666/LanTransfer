@@ -183,6 +183,29 @@ public sealed class FileNamesTests
         Assert.Equal(ReferenceLoop("中." + new string('e', 600), FsProfile.Android), a);
     }
 
+    // RV-M1：L1 把成批截短后的名称整个去掉时，L2 换成“回退名 + 原始扩展名”，扩展名可能很长，要再次成批截短
+    [Fact]
+    public void RV_M1_a_name_that_falls_back_with_a_huge_extension_is_handled_quickly_and_matches_the_reference()
+    {
+        static string Crafted(int n) => " ." + new string(' ', 300) + new string('b', n);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var w = W(Crafted(200_000));
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2_000, $"took {sw.ElapsedMilliseconds} ms");
+        Assert.Equal(ReferenceLoop(Crafted(2_000), FsProfile.Windows), w);
+
+        foreach (var n in new[] { 0, 1, 209, 210, 600, 3_000 })
+        {
+            foreach (var spaces in new[] { 0, 1, 254, 300, 700 })
+            {
+                var name = " ." + new string(' ', spaces) + new string('b', n);
+                Assert.Equal(ReferenceLoop(name, FsProfile.Windows), W(name));
+                Assert.Equal(ReferenceLoop(name, FsProfile.Android), A(name));
+            }
+        }
+    }
+
     [Fact]
     public void AU_L5_bidi_controls_become_underscores_display_matches_and_sanitizing_twice_is_stable()
     {

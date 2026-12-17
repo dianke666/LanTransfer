@@ -510,6 +510,7 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
   - 源文件的大小和修改时间与 Offer 时一致：CONTINUE，start = persisted；
   - 不一致：RESTART，start = 0，并附带新的 size 和 mtime；
   - 已完成、读取失败、校验失败的文件：SKIP。
+  - 接收方收到 SKIP 时，本地已结束的文件保持不变；本地仍未结束的文件（发送方读取失败、FILE_READ_FAILED 没有送达）按读取失败处理并删除临时文件。接收方收到 RESTART 时，本地已结束的文件保持不变，不删除，也不重新接收。
   续传不需要接收方再次确认。双方从本地数据重新计算 [0, start) 部分的 SHA‑256，再继续增量计算。
 - **取消**：TRANSFER_CANCEL 发出或收到后 1–2 s 内停止收发；接收方在 5 s 内删除未完成文件的临时文件，保留已完成的文件。对“已中断”的任务取消时，本机先记录待发送的取消通知，下次与该对端建立 Session 后 2 s 内发出。
 - **对端不认识该任务**：收到 RESUME_REQUEST、TRANSFER_CANCEL 等引用未知 transfer_id 的消息时，回复 TRANSFER_CANCEL(transfer_id, UNKNOWN_TRANSFER)；但收到的消息本身就是 reason = UNKNOWN_TRANSFER 的 TRANSFER_CANCEL 时不再回复，避免往复。收到 UNKNOWN_TRANSFER 的一方把任务标为“对方已取消”。

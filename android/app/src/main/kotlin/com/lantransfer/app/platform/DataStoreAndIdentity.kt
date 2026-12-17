@@ -336,15 +336,7 @@ class KeystoreIdentityStore(
         e.message ?: "无法写入身份文件"
     }
 
-    private fun writeAtomically(encoded: ByteArray) {
-        identityFile.parentFile?.mkdirs()
-        val tmp = File(identityFile.parentFile, "${identityFile.name}.tmp")
-        tmp.writeBytes(encoded)
-        if (!tmp.renameTo(identityFile)) {
-            identityFile.writeBytes(encoded)
-            tmp.delete()
-        }
-    }
+    private fun writeAtomically(encoded: ByteArray) = replaceAtomically(identityFile, encoded)
 
     /**
      * 明文格式的身份在 Keystore 恢复可用后改为加密保存（AU-L13）。
@@ -432,5 +424,33 @@ class KeystoreIdentityStore(
         /** 读取身份时 Keystore / 文件暂时不可用的重试次数与间隔。 */
         const val LOAD_RETRIES = 3
         const val LOAD_RETRY_DELAY_MS = 200L
+    }
+}
+
+/**
+ * 先写临时文件并同步到磁盘，再原子地替换 [target]（RV-D13）。替换失败时 [target] 保持原样，临时文件删除，异常交给调用方。
+ * 以前改名失败时退回直接覆写 [target]，覆写到一半进程被结束会留下残缺的文件，下次启动被判为损坏并重置身份。
+ * [move] 只供测试替换（模拟改名失败）。
+ */
+internal fun replaceAtomically(
+    target: File,
+    content: ByteArray,
+    move: (File, File) -> Unit = { from, to ->
+        java.nio.file.Files.move(
+            from.toPath(), to.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+    },
+) {
+    target.parentFile?.mkdirs()
+    val tmp = File(target.parentFile, "${target.name}.tmp")
+    try {
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(content)
+            out.fd.sync()
+        }
+        move(tmp, target)
+    } finally {
+        tmp.delete()
     }
 }

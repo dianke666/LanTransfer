@@ -31,45 +31,47 @@
 
 ## 2. 待修复与暂停（2026-12-17 审计）
 
+已修复项随 2942473 提交，installer 版本核对的后续修正见 92aa7cf。
+
 ### 中
 
 | 编号 | 平台 | 摘要 | 状态 |
 |---|---|---|---|
 | AU-M1 | iOS | 已配对对端可用越界数值让应用崩溃 | 暂停（iOS） |
-| AU-M2 | Android | 握手超时在真机上不生效，入站名额可被长期占用 | 已修复（未提交） |
-| AU-M3 | 三端 | 超长文件名使文件引擎长时间卡住 | 已修复（未提交；iOS 暂停） |
-| AU-M4 | Android、Windows（iOS 部分） | 文件邀请没有数量和频率限制 | 已修复（未提交；iOS 暂停） |
-| AU-M5 | 三端 | 出站队列没有上限，可被对端耗尽内存 | 已修复（未提交；iOS 暂停） |
-| AU-M6 | Android（Windows 部分） | 内存中的文字条目没有上限，可导致崩溃 | 已修复（未提交） |
-| AU-M7 | Android 8/9 | 同时完成的同名接收文件可能互相覆盖 | 已修复（未提交） |
-| AU-M8 | Windows 安装程序 | 安装到非默认目录时存在提权风险 | 已修复（未提交，未编译） |
+| AU-M2 | Android | 握手超时在真机上不生效，入站名额可被长期占用 | 已修复 |
+| AU-M3 | 三端 | 超长文件名使文件引擎长时间卡住 | 已修复（iOS 暂停） |
+| AU-M4 | Android、Windows（iOS 部分） | 文件邀请没有数量和频率限制 | 已修复（iOS 暂停） |
+| AU-M5 | 三端 | 出站队列没有上限，可被对端耗尽内存 | 已修复（iOS 暂停） |
+| AU-M6 | Android（Windows 部分） | 内存中的文字条目没有上限，可导致崩溃 | 已修复 |
+| AU-M7 | Android 8/9 | 同时完成的同名接收文件可能互相覆盖 | 已修复 |
+| AU-M8 | Windows 安装程序 | 安装到非默认目录时存在提权风险 | 已修复（安装脚本已在 CI 编译通过） |
 | AU-M9 | 三端 | 发起方不核对验证码，配对可被冒充 | 已接受（见第 4 节） |
 
 ### 低
 
 | 编号 | 平台 | 摘要 | 状态 |
 |---|---|---|---|
-| AU-L1 | Windows、iOS | 发现列表中未配对设备没有数量上限 | 已修复（未提交；iOS 暂停） |
-| AU-L2 | Windows、Android | 文件名含孤立代理项时发送连接失效 | 已修复（未提交） |
-| AU-L3 | Windows | 临时文件被外部截短时续传校验可能失效 | 已修复（未提交） |
-| AU-L4 | Windows | 打开前需确认的高风险类型列表不全 | 已修复（未提交） |
-| AU-L5 | 三端 | 文件名中的双向控制字符可伪装扩展名 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L6 | Windows | 部分设置写入失败时界面与实际状态不一致 | 已修复（未提交） |
-| AU-L7 | Windows | 临时目录未检查重解析点 | 已修复（未提交） |
-| AU-L8 | Windows | 全局互斥体可被其他用户抢占，影响安装和卸载 | 已修复（未提交，安装脚本未编译） |
-| AU-L9 | Windows | 已删除的文字仍残留在数据库文件中 | 已修复（未提交） |
-| AU-L10 | CI | 发布构建所用工具未固定版本 | installer 已修复（未提交，未运行）；iOS 部分暂停 |
-| AU-L11 | Android | 复制分享文件时长时间持锁且没有超时（dd98539 引入） | 已修复（未提交） |
-| AU-L12 | Android | 打开收到的文件时由对端提供的类型决定打开方式 | 已修复（未提交） |
-| AU-L13 | Android | Keystore 不可用时身份私钥未加密保存 | 已修复（未提交） |
-| AU-L14 | Android、iOS | 入站来源接口检查在部分情况下退化 | Android 已修复（未提交，Windows 同样代码一并修复）；iOS 暂停 |
-| AU-L15 | Android | 写入剪贴板时未标记敏感内容 | 已修复（未提交） |
-| AU-L16 | 三端 | 入站配对请求未检查与已信任设备的公钥是否一致 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L17 | 三端 | 发现公告的地址优先于已验证的地址 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L18 | 三端 | 离开二维码界面后配对令牌仍然有效 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L19 | 三端 | 重复的传输 ID 会覆盖已有记录 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L20 | 三端 | 续传时文件大小可被改大且不重新检查空间 | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-L21 | 三端 | 写入失败后对端可直接让任务恢复写入 | Android、Windows 已修复（未提交）；iOS 暂停 |
+| AU-L1 | Windows、iOS | 发现列表中未配对设备没有数量上限 | 已修复（iOS 暂停） |
+| AU-L2 | Windows、Android | 文件名含孤立代理项时发送连接失效 | 已修复 |
+| AU-L3 | Windows | 临时文件被外部截短时续传校验可能失效 | 已修复 |
+| AU-L4 | Windows | 打开前需确认的高风险类型列表不全 | 已修复 |
+| AU-L5 | 三端 | 文件名中的双向控制字符可伪装扩展名 | Android、Windows 已修复；iOS 暂停 |
+| AU-L6 | Windows | 部分设置写入失败时界面与实际状态不一致 | 已修复 |
+| AU-L7 | Windows | 临时目录未检查重解析点 | 已修复 |
+| AU-L8 | Windows | 全局互斥体可被其他用户抢占，影响安装和卸载 | 已修复（安装脚本已在 CI 编译通过） |
+| AU-L9 | Windows | 已删除的文字仍残留在数据库文件中 | 已修复 |
+| AU-L10 | CI | 发布构建所用工具未固定版本 | installer 已修复（CI 已运行通过）；iOS 部分暂停 |
+| AU-L11 | Android | 复制分享文件时长时间持锁且没有超时（dd98539 引入） | 已修复 |
+| AU-L12 | Android | 打开收到的文件时由对端提供的类型决定打开方式 | 已修复 |
+| AU-L13 | Android | Keystore 不可用时身份私钥未加密保存 | 已修复 |
+| AU-L14 | Android、iOS | 入站来源接口检查在部分情况下退化 | Android 已修复（Windows 同样代码一并修复）；iOS 暂停 |
+| AU-L15 | Android | 写入剪贴板时未标记敏感内容 | 已修复 |
+| AU-L16 | 三端 | 入站配对请求未检查与已信任设备的公钥是否一致 | Android、Windows 已修复；iOS 暂停 |
+| AU-L17 | 三端 | 发现公告的地址优先于已验证的地址 | Android、Windows 已修复；iOS 暂停 |
+| AU-L18 | 三端 | 离开二维码界面后配对令牌仍然有效 | Android、Windows 已修复；iOS 暂停 |
+| AU-L19 | 三端 | 重复的传输 ID 会覆盖已有记录 | Android、Windows 已修复；iOS 暂停 |
+| AU-L20 | 三端 | 续传时文件大小可被改大且不重新检查空间 | Android、Windows 已修复；iOS 暂停 |
+| AU-L21 | 三端 | 写入失败后对端可直接让任务恢复写入 | Android、Windows 已修复；iOS 暂停 |
 | AU-L22 | iOS | 文件消息未校验任务所属的对端 | 暂停（iOS） |
 | AU-L23 | iOS | 安全警告没有去抖 | 暂停（iOS） |
 | AU-L24 | iOS | 发起方遇到公钥不一致时不显示安全警告 | 暂停（iOS） |
@@ -79,29 +81,71 @@
 
 | 编号 | 平台 | 摘要 | 状态 |
 |---|---|---|---|
-| AU-D1 | Android、Windows | 接收方激活连接与回复“已接受”的顺序存在竞态 | 已修复（未提交） |
-| AU-D2 | 规范 | 显示名称的控制字符规则与实现不一致 | 已修复（未提交） |
-| AU-D3 | 规范 | Pending 阶段的限制未写入协议规范 | 已修复（未提交） |
+| AU-D1 | Android、Windows | 接收方激活连接与回复“已接受”的顺序存在竞态 | 已修复 |
+| AU-D2 | 规范 | 显示名称的控制字符规则与实现不一致 | 已修复 |
+| AU-D3 | 规范 | Pending 阶段的限制未写入协议规范 | 已修复 |
 | AU-D4 | iOS | 前导顺序、扫码校验、超长文字处理与另外两端不一致 | 暂停（iOS） |
-| AU-D5 | Windows | 删除文件记录时弹出的确认框类型错误 | 已修复（未提交） |
-| AU-D6 | Windows | 完整路径超过 260 个字符时无法保存 | 已修复（未提交） |
-| AU-D7 | Windows | 删除记录后通知按钮可能打开另一个文件 | 已修复（未提交） |
-| AU-D8 | Windows | 含控制字符的内容不弹出通知 | 已修复（未提交） |
-| AU-D9 | Windows | 程序退出后点击通知按钮，按钮动作丢失 | 已修复（未提交，未手动验证） |
-| AU-D10 | Android | 发送期间改动待发送列表会出错（dd98539 引入） | 已修复（未提交） |
-| AU-D11 | Android | SAF 接收目录的可用空间计算错误 | 已修复（未提交，未在真机验证） |
-| AU-D12 | Android | 超过 60 分钟的后台传输失去唤醒锁 | 已修复（未提交，未在真机验证） |
-| AU-D13 | Android | 后台自动复制被误报为失败 | 已修复（未提交） |
-| AU-D14 | Android 8/9 | “打开所在位置”总是失败 | 已修复（未提交，未在真机验证） |
-| AU-D15 | Android | 通知缺少按钮，跳转位置和正文不正确 | 已修复（未提交，未在真机验证）；Windows 的同类问题一并修复 |
-| AU-D16 | Android、Windows（iOS 疑似） | 停止网络后仍可能注册新的 Session | Android、Windows 已修复（未提交）；iOS 暂停 |
-| AU-D17 | 三端 | 提交与写库之间进程被结束，会重复接收文件 | Android、Windows 已修复（未提交，MediaStore / SAF 未在真机验证）；iOS 暂停 |
+| AU-D5 | Windows | 删除文件记录时弹出的确认框类型错误 | 已修复 |
+| AU-D6 | Windows | 完整路径超过 260 个字符时无法保存 | 已修复 |
+| AU-D7 | Windows | 删除记录后通知按钮可能打开另一个文件 | 已修复 |
+| AU-D8 | Windows | 含控制字符的内容不弹出通知 | 已修复 |
+| AU-D9 | Windows | 程序退出后点击通知按钮，按钮动作丢失 | 已修复（未手动验证） |
+| AU-D10 | Android | 发送期间改动待发送列表会出错（dd98539 引入） | 已修复 |
+| AU-D11 | Android | SAF 接收目录的可用空间计算错误 | 已修复（未在真机验证） |
+| AU-D12 | Android | 超过 60 分钟的后台传输失去唤醒锁 | 已修复（未在真机验证） |
+| AU-D13 | Android | 后台自动复制被误报为失败 | 已修复 |
+| AU-D14 | Android 8/9 | “打开所在位置”总是失败 | 已修复（未在真机验证） |
+| AU-D15 | Android | 通知缺少按钮，跳转位置和正文不正确 | 已修复（未在真机验证）；Windows 的同类问题一并修复 |
+| AU-D16 | Android、Windows（iOS 疑似） | 停止网络后仍可能注册新的 Session | Android、Windows 已修复；iOS 暂停 |
+| AU-D17 | 三端 | 提交与写库之间进程被结束，会重复接收文件 | Android、Windows 已修复（MediaStore / SAF 未在真机验证）；iOS 暂停 |
 | AU-D18 | iOS | actor 重入导致已取消的任务恢复为“传输中” | 暂停（iOS） |
 | AU-D19 | iOS | Session 关闭时取消任务，取消消息丢失 | 暂停（iOS） |
 | AU-D20 | iOS | 拒绝文件邀请时接收方没有记录和提示 | 暂停（iOS） |
 | AU-D21 | iOS | 发送失败时清空了待发送列表 | 暂停（iOS） |
-| AU-D22 | iOS（Android 部分） | 传输中的记录可被删除 | Android 已修复（未提交）；iOS 暂停 |
+| AU-D22 | iOS（Android 部分） | 传输中的记录可被删除 | Android 已修复；iOS 暂停 |
 | AU-D23 | iOS | 并发提交同名文件时误判为写入失败 | 暂停（iOS） |
+
+## 2a. 2942473 修复代码复查（2026-12-18，Android、Windows）
+
+复查范围是 dd98539..2942473 中 Android 与 Windows 的改动，iOS 不在范围内。编号前缀 RV。另有 1 条是已接受的 R1 余留风险（反复重连可占满未配对入站名额），不新增。
+
+统计：合计 20 = 中 4、低 3、缺陷 13（RV-M4 是修复 RV-M3 时发现的），全部已修复，未提交。标注“需真机确认”“需手动确认”的项，代码路径有测试，平台行为还要在真机或 Windows 电脑上确认。
+
+### 中
+
+| 编号 | 平台 | 摘要 | 状态 |
+|---|---|---|---|
+| RV-M1 | Windows | 构造的超长文件名仍可让文件引擎长时间卡住（AU-M3 修复不完整） | 已修复 |
+| RV-M2 | Android、Windows | 文件邀请的数量上限可绕过，记录和内存仍可被持续撑大（AU-M4 修复不完整） | 已修复 |
+| RV-M3 | Android（Windows 同样代码） | 启动恢复时仍一次读入全部文字正文，可导致内存溢出（AU-M6 修复不完整） | 已修复 |
+| RV-M4 | Android、Windows | 传输记录页仍一次读入全部文字正文，可导致内存溢出（修复 RV-M3 时发现） | 已修复 |
+
+### 低
+
+| 编号 | 平台 | 摘要 | 状态 |
+|---|---|---|---|
+| RV-L1 | Android | 对端可在续传时让接收方删除已收到的文件（改动前已有） | 已修复 |
+| RV-L2 | Windows | 打开前需确认的高风险类型仍不全（AU-L4 修复不完整） | 已修复 |
+| RV-L3 | Android | 复制分享文件时打开与读取信息没有超时（AU-L11 修复不完整） | 已修复 |
+
+### 缺陷
+
+| 编号 | 平台 | 摘要 | 状态 |
+|---|---|---|---|
+| RV-D1 | Android | Android 10+ 默认目录下找回已提交文件可能失效（AU-D17 修复不完整，需真机确认） | 已修复（MediaStore 部分需真机确认） |
+| RV-D2 | Android、Windows | 提交失败后续传可能认领无关的同名文件 | 已修复 |
+| RV-D3 | Android、Windows | 校验期间取消，文件仍会提交并保留 | 已修复 |
+| RV-D4 | Android、Windows | 重名重试跳过最小序号，且可能空转 | 已修复 |
+| RV-D5 | Android、Windows | 续传时未完成的文件可能被记为已完成（改动前已有） | 已修复 |
+| RV-D6 | Android、Windows | 最近地址失效为本机或其他服务时不回退公告地址（AU-L17 回归） | 已修复 |
+| RV-D7 | Android、Windows | 第一个地址认证后连接预算只剩一半（AU-L17） | 已修复 |
+| RV-D8 | Android | 唤醒锁续期被推迟，长时间传输中会短暂失去唤醒锁（AU-D12 回归） | 已修复 |
+| RV-D9 | Android | 复制分享文件期间，本批读授权可能被释放（AU-L11 副作用） | 已修复 |
+| RV-D10 | Android | 部分提交失败被当成成功（改动前已有） | 已修复 |
+| RV-D11 | Windows | 云同步目录中的占位符被当成链接，接收失败（AU-L7 回归，需实测确认） | 已修复（需在 OneDrive 目录实测确认） |
+| RV-D12 | Windows | 完整路径超过 260 个字符的文件无法打开或定位（AU-D6 后续，需实测确认） | 已修复（打开与选中需手动确认） |
+| RV-D13 | Android | 身份文件写入在改名失败时退回非原子覆写（改动前已有） | 已修复 |
+
 
 ## 3. 已修复
 
@@ -674,4 +718,195 @@
 - 原因：在 9b5628d 上手动运行 installer 工作流，“安装固定版本的 Inno Setup”成功，但“编译 Inno Setup 安装程序”失败：`ISCC.exe` 的文件版本信息（ProductVersion）是 0.0.0.0，与 6.7.1 比对不上。
 - 改动（`.github/workflows/installer.yml`）：改为读取 Inno Setup 安装时写入的卸载信息（注册表 `Uninstall\Inno Setup 6*_is1` 的 `DisplayVersion`），并用同一条记录的 `InstallLocation` 定位 ISCC.exe，核对的版本就是实际运行的编译器。找不到 6.7.1 时列出找到的版本和 `choco list` 结果后失败。
 - 验证：YAML 能解析；把这一步的脚本取出，换成临时注册表键模拟三种情况：有 6.7.1 的记录时定位到 ISCC.exe；只有 6.4.0 时报错并列出 6.4.0；没有记录时报错；不存在的注册表根路径被跳过。临时注册表键已删除。
-- 未验证：GitHub 运行器上 Inno Setup 的卸载信息是否就是这个键名和版本格式，要再手动运行一次工作流确认。
+- CI 验证：92aa7cf 上手动运行 installer 工作流（run 50096558613）全部步骤通过，版本核对与 `LanTransfer.iss` 编译成功，生成安装包 `LanTransfer-Setup-win-x64`。AU-M8、L8、L10 的安装脚本至此编译通过；安装、卸载与运行中检测的实际行为仍需在 Windows 电脑上手动验证。
+
+### RV-M1 构造的超长文件名仍可让文件引擎长时间卡住（2026-12-18，Windows；Kotlin 同样代码一并修）
+- 原因：AU-M3 只在 L 循环开始前成批截短一次。L1 把截短后的名称整个去掉时，L2 换成“回退名 + ext₀”，ext₀ 是未经截短的原扩展名，名称又变得很长，之后每轮只删 1 个码点。Windows 规则才有 L1，Android 规则不受影响。
+- 改动（Kotlin、C# `FileNameSanitizer`）：成批截短从循环之前移到每轮开始时。名称不超过 510 个码点时直接返回，正常名称的处理不变。
+- 测试：两端 `FileNamesTest(s)` 各新增 1 个：20 万个字符的构造名称 2 s 内处理完，结果与逐个删除码点的原算法相同；另对 30 种空格数和长度的组合逐个比对两种规则下的结果。C# 修复前该测试耗时 24.7 s 并失败。
+- 顺带修正：两端 Property 18 的“已满足输出约束”判断没有跟进 AU-L5（未排除双向控制字符），这次随机种子 -8898678157798919040 生成了含 U+202A 的名称，测试误判失败。判断已补上，设计文档 Property 17 的约束同步加上双向控制字符。
+- 验证：C# Domain.Tests 116/116、Protocol.Tests 69/69；Kotlin `:core:domain:test` 107/107（含上述种子）；`:tools:vector-gen:run` 重新生成后测试向量没有变化。
+
+### RV-M2 文件邀请的数量上限可绕过（2026-12-18，Android、Windows）
+- 原因：AU-M4 只限制同一对端同时处于等待确认、传输中、续传中的接收任务数。对方发完 Offer 立即取消或断开，名额马上释放，每个 Offer 仍会建任务、写库；开启自动接收时，接受后断开，任务停在“已中断”，不计入上限，内存中的任务数无上限。
+- 改动（按用户决定，Kotlin、C# `FileTransferEngine.onOffer`）：
+  - 上限改为统计未结束的接收任务（等待确认、传输中、已中断、续传中），仍为每个对端 16 个。常量改名为 `MAX_UNFINISHED_RECEIVES_PER_PEER` / `MaxUnfinishedReceivesPerPeer`。
+  - 新增频率限制：每个对端每 60 s 最多新建 30 个接收任务（按单调时钟的滑动窗口计数，只计实际建立的任务，包括记录的预检拒绝任务）。超出时回复 REJECT，不建任务、不写库。删除会话时清除该对端的计数。
+- 测试：两端 `FileTransferEngineTest(s)` 各新增 2 个：
+  - 1 个已中断任务加 15 个等待确认的任务之后，第 17 个 Offer 被拒绝，接收方没有任务、也没有存储记录；
+  - 连续 30 次“发 Offer 后立即取消”之后，第 31 个被拒绝；60 s 之后又可以接收。
+  - 两端分别去掉“计入已中断”和“频率限制”后，对应的测试失败。
+- 验证：C# Engine.Tests 206/206，`dotnet build` 0 警告；Kotlin `:core:engine:test` 203/203。
+- 影响：同一对端有 16 个未结束的接收任务（含已中断）时，新的文件邀请被直接拒绝，发送方显示“对方已拒绝”，接收方没有提示；需要在接收方继续或取消已中断的任务。
+- 余留：频率限制只是放慢记录增长（每个对端每分钟最多 30 个任务，每个任务最多 1000 个文件行），记录没有自动清理。已配对的对端长期持续发送时，数据库仍会增长。
+
+### RV-M3 启动恢复时仍一次读入全部文字正文（2026-12-18，Android、Windows）
+- 原因：AU-M6 只限制了解码后在内存中保留的会话条目，启动恢复仍调用 `history.list()`，一次读入最新 1 万条记录的全部正文。已配对的对端连发几百条 1 MiB 的文字后，每次启动都要分配几百 MiB；Android 上读库失败或内存溢出，会话恢复失败，“发送中”也不会改为“发送失败”。
+- 改动：
+  - 存储端口（Kotlin `HistoryStore`、C# `IHistoryStore`）新增 `listTextHeaders`：最新的 1 万条文字记录的摘要（seq、对端、方向、状态、正文字节数），不读正文；新增 `loadTexts`：按 seq 读取文字记录。Room（新增 2 个 DAO 查询，库结构不变）、SQLite 和两端的内存测试存储都已实现；按 seq 读取时每条语句最多 500 个参数。
+  - 启动恢复（Kotlin、C# `TextService.restore`）：先读摘要；发出且未送达（发送中、发送失败）的记录读出正文交给归约器，重试要用；已送达的随即会被移出内存（S6），不再读正文。每个对端从最新往前分批读正文（每批最多 200 条、2 MiB，单条超过时也读这 1 条），保留规则与原来相同，取满 500 条或 4 Mi 个码元后停止。
+  - 顺带变化：以前恢复只看文字与文件合并后最新的 1 万条，现在看最新的 1 万条文字，文件记录多时能恢复更多会话。
+- 测试：
+  - 两端 `TextServiceTest(s)` 各新增 1 个：同一对端 40 条 512 KiB 的文字（共 20 MiB），恢复后只保留最新的 8 条，读取的正文不超过 8 MiB。两端换回原来的恢复代码后测试失败（C# 读取了 20 971 520 字节）。
+  - 存储层：Windows `RV_M3_text_headers_carry_byte_lengths_and_load_texts_reads_bodies_by_seq`、Android `roomHistoryStore_textHeadersCarryByteLengths_andLoadTextsReadsBodiesBySeq`：摘要按时间升序、字节数正确、limit 取最新的若干条；600 多个 seq 分批读取，不存在的跳过。
+- 验证：C# 解决方案构建 0 警告，Engine.Tests 207/207，Platform.Windows.Tests 41/41；Kotlin `:core:engine:test` 204/204，`:app:testDebugUnitTest` 35 项（1 项原有跳过）。
+- 余留：传输记录页同样一次读入全部正文，另记为 RV-M4。
+
+### RV-M4 传输记录页仍一次读入全部文字正文（2026-12-18，Android、Windows；修复 RV-M3 时发现，用户决定一起修）
+- 原因：传输记录页调用 `history.list()`，读入最新 1 万条记录的全部正文并逐条解码，Android 另为搜索保存一份小写副本。与 RV-M3 相同，已配对的对端连发大量 1 MiB 文字后，打开这个页面会内存溢出，Android 上可能崩溃。
+- 改动：
+  - 存储端口 `list` 新增参数 `textPrefixBytes`（默认不截断，其他调用方行为不变）：文字正文最多返回这么多字节，更长时只返回前缀，并在新增的 `HistoryRecord.Text.truncatedFrom` 给出完整字节数。Room（新增 1 个 DAO 查询，`substr` 按字节截取 BLOB）、SQLite（原 UNION 查询改为 `substr` 并另取 `length`）和两端的内存测试存储都已实现。
+  - 领域层（Kotlin、C# `TextRules`）新增 `utf8CompletePrefix`：前缀截断在多字节字符中间时，去掉末尾不完整的字符再解码。
+  - 传输记录页（Android `MainViewModel`、Windows `HistoryViewModel`）每条文字只读前 1024 个字节，标题（前 100 个码点）不变。
+    - 复制：正文被截断时先按 seq 读出完整原文再复制（13.1）。读取失败时显示复制失败，并标记存储异常。
+    - 搜索：前缀里没有搜索词的长文字，再分批读完整正文查找（每批最多 200 条、2 MiB，逐条查完即丢弃），搜索结果与原来相同。有新的搜索时提前结束。
+- 测试：
+  - 领域层：两端各新增 1 个：一段含 1 至 4 字节字符的文字，逐个字节长度截取后，去掉不完整字符的前缀都能严格解码，且只去掉不超过 3 个字节。
+  - 存储层：Windows `RV_M4_history_list_with_a_text_prefix_returns_only_the_prefix_and_the_full_length`、Android `roomHistoryStore_listWithTextPrefix_returnsOnlyThePrefixAndTheFullLength`：约 300 KB 的正文只返回前 1024 个字节并给出完整长度，短正文不截断，默认仍返回完整正文。
+  - 两端分别把查询改回读取完整正文、把截取规则改错后，对应测试失败。
+- 验证：C# 解决方案构建 0 警告，Domain.Tests 117、Engine.Tests 207、Platform.Windows.Tests 42 全部通过；Kotlin `:core:domain:test` 108、`:core:engine:test` 204、`:app:testDebugUnitTest` 36 项（1 项原有跳过）全部通过，`assembleDebug` 成功，lint 与 2942473 相同。
+- 未自动测试：两端记录页的“复制完整原文”和“搜索长文字的完整正文”在 ViewModel 中，没有界面层测试，需要手动确认：发一段超过 1 KB 的文字，在记录页复制和搜索它后半部分的内容。
+
+### RV-L1 对端可在续传时让接收方删除已收到的文件（2026-12-18，Android；Windows 同样代码一并修）
+- 原因：归约器处理 RESUME_PLAN 时，不论文件是否已结束，只要计划是 RESTART 就产生“删除临时文件”。已完成文件的记录仍保留临时引用，在 MediaStore（以及 renameDocument 返回原 URI 的 SAF）上它就是最终文件。恶意发送方在续传时对已完成的文件发 RESTART，接收方就会删除已收到的文件，记录仍显示“已完成”。改动前已有。
+- 改动（Kotlin、C# `TransferReducer.onResumePlanned`）：已结束的文件收到 RESTART 时既不重传也不删除，保持原样。正常的发送方对接收方已完成的文件只发 SKIP，行为不变。
+- 测试：两端 `TransitionTable(Test|Tests)` 各新增 1 个：两个文件的任务，第 1 个已提交后中断；续传计划对它给出 RESTART，文件记录不变，没有删除临时文件的效果。两端换回原来的归约器后测试失败。
+- 验证：C# Domain.Tests 118/118、Engine.Tests 207/207，`dotnet build` 0 警告；Kotlin `:core:domain:test` 109/109。
+
+### RV-L2 打开前需确认的高风险类型仍不全（2026-12-18，Windows）
+- 原因：AU-L4 补充的列表仍缺少双击即挂载的磁盘镜像（.iso、.img、.vhd、.vhdx，镜像中的文件历史上不带 MOTW）、导入证书的类型（.der、.p7b、.pfx、.p12、.sst）以及加载代码或安装组件的类型（.jnlp、Access 数据库与宏、.psc1、.appcontent-ms、.xbap、.vsto、.vsix 等）。已配对的对端发来这些文件，用户点“打开文件”时不先确认。
+- 改动（`ShellFileLocator.HighRiskExtensions`）：参照 Outlook 一级阻止附件列表补齐。该列表中只会用编辑器或浏览器打开的类型（.tmp、.pst、.cab、.asp、.aspx）不列入，避免对普通文件也弹确认。
+- 测试：`PlatformWindowsTests.RV_L2_disk_images_certificates_and_code_loading_types_need_confirmation`：34 种类型都需要确认，扩展名不区分大小写，.pdf、.txt 不需要。修复前测试失败。
+- 验证：`dotnet build` 0 警告，Platform.Windows.Tests 43/43。
+- 以后维护：新增类型时按 Outlook 一级阻止附件列表核对。
+
+### RV-L3 复制分享文件时打开与读取信息没有超时（2026-12-18，Android）
+- 原因：AU-L11 的看门狗只在读取阶段生效。打开分享的文件（`openInputStream`）和读取它的名称、大小（`describe` 中的 getType、query）都直接调用分享方的内容提供方，没有时限；分享方每隔不到 30 s 给 1 个字节时，看门狗也不会触发。这批文件一直不出现在待发送列表，线程被占住，副本目录的登记也不撤销。
+- 改动：
+  - 新增 `providerCall`：在独立的守护线程中调用分享方的提供方，限时等待结果，超时返回 null。超时后提供方才返回的输入流随即关闭，不泄漏。
+  - `AndroidSharedFileCopies.copy`：打开限时 30 s；整次复制另设总时限，为 60 s 加上按每秒 256 KiB 计算的时间（512 MiB 约 35 分钟），到期后与“没有进度”一样关闭输入流、放弃复制、删除已写入的部分。
+  - `LanTransferApp.addPendingSources`：读取名称和大小限时 30 s。
+  - 放弃之后照旧改为直接引用原 URI，计入“临时授权”提示。
+- 测试（`AndroidAppFixesTest` 新增 3 个）：
+  - 提供方 3 s 后才返回输入流：复制在 2 s 内放弃，之后返回的流被关闭；
+  - 提供方每 50 ms 给 1 个字节、共 80 个字节：总时限 1 s 时复制在 3.5 s 内放弃，没有读完；
+  - `providerCall` 返回结果、异常和超时时返回 null，以及总时限的计算。
+  - 分别去掉打开时限和总时限后，对应测试失败。
+- 验证：Kotlin `:app:testDebugUnitTest` 39 项（1 项原有跳过）全部通过。
+- 余留：阻塞在分享方提供方中的线程无法中断，放弃后它会一直留到提供方返回；每次放弃最多留下 1 个这样的守护线程。
+
+### RV-D1 Android 10+ 默认目录下找回已提交文件可能失效（2026-12-18，Android；引擎改动两端一致）
+- 原因：AU-D17 的找回逻辑按记录的最终名称查文件，再要求查到的引用与临时引用字面相同（或临时文件已不在）。MediaStore 的临时文件就是最终文件，有两种情况会失效：
+  - insert 返回的 URI 可能是 external_primary 卷，按名称查到的 URI 用 external 卷拼出，字面不同，而临时引用仍可读，于是不认领；
+  - 应用看不到其他来源的同名文件时，MediaProvider 会自行改名为 “x (1)”，按计划的名称查不到。
+  两种情况下续传都会当作部分接收重来，重复文件问题在默认配置下仍在。测试替身没有模拟“临时文件就是最终文件”，测试发现不了。
+- 改动：
+  - 存储端口新增 `committedTemp`（Kotlin 为接口默认方法、C# 为默认接口实现，均返回 null）：临时文件本身已提交为最终文件时，返回实际名称与长度。
+  - Android `AndroidReceiveStorage.committedTemp`：临时引用是下载集合中的项（按 authority、downloads 段与 id 识别，不比较 URI 写法）且已不是待定项时，返回实际的 DISPLAY_NAME 与大小。其他目录返回 null。
+  - 引擎（Kotlin、C# `claimCommitted`）：先按临时引用调用 `committedTemp`，长度与文件大小相同即认领，名称以实际的为准；否则照原来按记录的最终名称查找。（修 RV-D2 时去掉了“记录中须有最终名称”这个前提：临时文件已不是待定项本身就说明提交过。）
+  - 两端内存测试存储新增“临时文件就是最终文件”模式（提交后临时引用仍可读、返回的引用写法不同、可模拟自行改名）。
+- 测试：两端 `FileTransferRecoveryTest(s)` 各新增 2 个（MediaProvider 改名与不改名）：改名之后进程被结束，续传后任务完成，只有 1 个文件，记录的是实际名称，引用就是临时引用。两端去掉按临时引用认领后，4 个测试都失败。
+- 验证：C# 解决方案构建 0 警告，Engine.Tests 209/209；Kotlin `:core:engine:test` 206/206，`:app:compileDebugKotlin` 通过。
+- 未验证：`AndroidReceiveStorage.committedTemp` 的 MediaStore 查询在 Robolectric 中无法模拟，需要在 Android 10 以上的真机上确认：接收大文件，在改名之后、完成之前结束进程，续传后不出现 “name (1)”。
+
+### RV-D2 提交失败后续传可能认领无关的同名文件（2026-12-18，Android、Windows）
+- 原因：提交失败（文件被占用、拒绝访问等）后，任务以“写入失败”中断，可以续传，但记录中仍留着计划的最终名称。之后另一个任务以同名、同大小保存了别的文件，旧的临时文件又被 24 h 清理删除时，续传按名称和长度认领了这个无关的文件，记为已完成。2942473 引入。
+- 改动（Kotlin、C# `TransferReducer`）：提交失败时清除文件记录中的最终名称，续传不再按它认领，照常重新接收。
+- 测试：两端 `FileTransferRecoveryTest(s)` 各新增 1 个：第一次提交失败；接收目录中放入同名、同大小、内容不同的文件，并删除临时文件；续传后原文件不变，收到的内容另存为 “report (1).pdf”，记录的名称也是它。两端改回保留最终名称后测试失败。
+- 验证：C# Domain.Tests 118/118、Engine.Tests 210/210，`dotnet build` 0 警告；Kotlin `:core:domain:test` 109/109、`:core:engine:test` 207/207。
+
+### RV-D3 校验期间取消，文件仍会提交并保留（2026-12-18，Android、Windows）
+- 原因：写盘协程校验通过后，经 actor 选定最终名称（AU-D17 的 PlanCommit），actor 只检查文件是否已结束。取消只改任务状态、不改文件状态，所以校验期间取消（本机或对方）时 actor 仍同意提交，文件改名后留在接收目录中；之后的删除命令因文件已提交而跳过。不符合 18.3（取消时删除未完成的文件）。提交前就是这个行为，PlanCommit 本可以拦住。
+- 改动（Kotlin、C# `FileTransferEngine.onPlanCommit`）：任务已结束时同样拒绝，写盘协程不再改名，临时文件随取消一并删除。
+- 测试：两端 `FileTransferEngineTest(s)` 各新增 1 个：在写盘协程选定最终名称时（测试存储的 exists 钩子）取消任务；接收方任务为已取消、发送方为对方已取消，接收目录中没有文件，临时文件已删除，文件不是已完成。两端去掉新增的检查后测试失败。测试存储（两端 `HookedReceiveStorage`）为此新增 exists 钩子。
+- 验证：C# Engine.Tests 211/211，`dotnet build` 0 警告；Kotlin `:core:engine:test` 208/208。
+
+### RV-D4 重名重试跳过最小序号，且可能空转（2026-12-18，Android、Windows）
+- 原因：写盘协程选定名称、改名时发现被占用（NameTaken）后，下一次从更大的序号开始选：
+  - 基础名在选定之后、改名之前被占用时，下一个名称直接是 “(2)”，跳过 “(1)”，不符合 16.11 的“最小序号”；
+  - 名称查询（exists）与改名结果不一致时（例如 MediaStore 看不到其他来源的同名文件），每次都选回同一个名称，并强制写一次库，重试满 256 次才失败。
+  2942473 引入。
+- 改动（Kotlin、C# 写盘协程 `commitPlanned`）：改名时被占用的名称记下来，之后选名时按已占用处理，序号仍从 1 开始取最小可用的。比较规则与名称查询相同（Windows 不区分大小写）。
+- 测试：两端 `FileTransferEngineTest(s)` 各新增 1 个：
+  - 选定 a.txt 之后、改名之前放入同名文件：最终名称为 “a (1).txt”（修复前为 “a (2).txt”）；
+  - 名称查询总说可用、改名对前 3 个名称都说被占用：依次尝试 b.txt、b (1).txt、b (2).txt、b (3).txt，第 4 个成功。
+  - 两端去掉“记下被占用的名称”后测试失败。测试存储（两端 `HookedReceiveStorage`）为此新增 exists、commitAs 的替代钩子。
+- 验证：C# Engine.Tests 212/212，`dotnet build` 0 警告；Kotlin `:core:engine:test` 209/209。
+
+### RV-D5 续传时未完成的文件可能被记为已完成（2026-12-18，Android、Windows）
+- 原因：归约器处理 RESUME_PLAN 的 SKIP 时，把未结束的文件一律记为已完成。规范规定发送方对已完成、读取失败、校验失败的文件都发 SKIP。发送方读取失败时发的 FILE_READ_FAILED 因断开没有送达，续传时接收方就把一个并不存在的文件记为“已完成”，临时文件也不删除。改动前已有。
+- 改动（Kotlin、C# `TransferReducer.onResumePlanned`）：
+  - 接收方：未结束的文件收到 SKIP 时按读取失败处理，删除临时文件。接收方报告已完成的文件（包括 AU-D17 按记录找回的）在发出 RESUME_STATE 之前已记为完成，不受影响。
+  - 发送方：照旧，SKIP 表示接收方已完成，记为已完成。
+- 测试：两端 `TransitionTable(Test|Tests)` 各新增 1 个：接收方第 1 个文件收到一部分后中断，续传计划对它给出 SKIP；文件记为读取失败，产生删除临时文件的效果，任务继续传输。两端去掉新分支后测试失败。
+- 验证：C# Domain.Tests 119/119、Engine.Tests 212/212，`dotnet build` 0 警告；Kotlin `:core:domain:test` 110/110、`:core:engine:test` 209/209。
+
+### RV-D6 最近地址失效为本机或其他服务时不回退公告地址（2026-12-18，Android、Windows）
+- 原因：AU-L17 让可信设备先试最近一次成功的地址，只有连接层失败才换公告地址。另外几种情况直接返回：
+  - 最近地址已分配给本机（例如 DHCP 重新分配后本机拿到了对方原来的地址），得到“不能连接本机”；
+  - 最近地址上是另一个服务或另一个版本的程序，得到协议错误或版本不兼容。
+  最近地址只在主动连接成功后才更新，所以这台设备一直连不上。2942473 引入。
+- 改动（Kotlin、C# `SessionManager.retriesNextAddress`）：尚未认证对方时，SelfConnection、ProtocolError、VersionIncompatible 也换下一个地址。最后一个地址的结果照常返回，公钥不一致等已认证之后的结果不变。
+- 测试：两端 `SessionManagerTest(s)` 各新增 1 个：最近地址是本机地址、公告地址正确时连接成功；最近地址上是发送其他数据的服务时，回退到公告地址，连接成功。两端去掉新增的 3 种失败后测试失败。
+- 验证：C# Engine.Tests 213/213，`dotnet build` 0 警告；Kotlin `:core:engine:test` 210/210。
+
+### RV-D7 第一个地址认证后连接预算只剩一半（2026-12-18，Android、Windows）
+- 原因：AU-L17 让非最后一个候选地址最多用剩余预算的一半，这个截止时间覆盖 TCP、握手和等待 SESSION_RESULT 全过程。第一个地址已经认证了对方，但对方超过约 5 s 才回复 SESSION_RESULT 时（例如对方读信任时被长事务挡住），连接以超时失败；已认证之后也不再换地址，剩下的预算浪费了。设计 C4.1 规定 Device 目标共用 10 s。2942473 引入。
+- 改动（Kotlin、C# `SessionManager`）：`connectTo` 新增“认证之后的截止时间”参数，多候选连接传入总截止时间。TCP 连接和握手仍按本地址的一半预算；握手完成、认证对方之后，等待 SESSION_RESULT（以及合并到已有连接时的等待）用总截止时间。其他调用方不传，行为不变。
+- 测试：两端 `SessionManagerTest(s)` 各新增 1 个：最近地址上是以 B 身份完成握手、6 s 后才回复 ACCEPTED 的接收方，公告地址无人应答；连接成功。两端去掉新参数后测试失败（5 s 时超时）。
+- 验证：C# Engine.Tests 214/214，`dotnet build` 0 警告；Kotlin `:core:engine:test` 211/211。
+
+### RV-D8 唤醒锁续期被推迟，长时间传输中会短暂失去唤醒锁（2026-12-18，Android）
+- 原因：AU-D12 的唤醒锁带 60 min 超时、每 50 min 续期。锁已持有时，`acquireLocks` 不再获取，却把续期推后 50 min，而锁的到期时间不变。传输中回到前台时，应用会重新同步前台服务、再次调用 `acquireLocks`，续期被推到原来的到期时间之后，约有 20 min 没有唤醒锁；每回一次前台推迟一次。灭屏后设备可能挂起，传输被判为对方无响应。2942473 引入。
+- 改动（`TransferForegroundService`）：续期逻辑提取为 `WakeLockRenewal`。每次 `hold()` 都重新获取（非引用计数的锁再次 acquire 会重新开始计时），并重新安排续期，到期时间与续期一起重新计时。服务只在第一次时创建唤醒锁。
+- 测试：`AndroidAppFixesTest.wakeLockRenewal_holdAgainWhileHeld_restartsTheTimeout_soThereIsNoGap`：用假时钟，开始时获取、30 min 时再次 hold，之后到 300 min 每分钟检查，锁一直有效。把 `WakeLockRenewal` 改回原来的做法（已持有时不再获取）后，测试在 60 min 时失败。
+- 验证：Kotlin `:app:testDebugUnitTest` 40 项（1 项原有跳过）全部通过。
+- 未验证：真机上的唤醒锁行为仍需确认（超过 1 小时的后台传输、期间回到前台一次）。
+
+### RV-D9 复制分享文件期间，本批读授权可能被释放（2026-12-18，Android）
+- 原因：AU-L11 把复制移到锁外以后，同一批中已持久化读权限的原 URI，在复制结束、放进待发送列表之前，既不在待发送列表里，也不在发送中的列表里。这期间其他线程释放未使用的授权（另一次添加、任务结束、服务就绪），会把它们释放掉。列表仍引用原 URI，应用被结束后发送或续传会读取失败。2942473 引入。
+- 改动（`LanTransferApp.addPendingSources`）：第一段锁内把本批已持久化的 URI 登记为“添加中”，`referencedSources` 把它们算作仍在使用；结束时（无论是否加入列表）撤销登记。
+- 测试：`AndroidAppFixesTest.addPendingSources_grantsTakenForTheBatch_surviveAReleaseWhileAnotherFileIsBeingCopied`：先占满授权预算只留 1 个，一批 2 个文件中第 1 个持久化、第 2 个复制；复制停在分享方时，另一次添加触发释放；第 1 个文件的授权仍在，复制结束后它在待发送列表的第一项。去掉“算作仍在使用”后测试失败。测试用的分享方为此新增“打开时等待放行”的开关。
+- 验证：Kotlin `:app:testDebugUnitTest` 41 项（1 项原有跳过）全部通过。
+
+### RV-D10 部分提交失败被当成成功（2026-12-18，Android）
+- 原因：`AndroidReceiveStorage` 的两个提交方法（`commit`、`commitAs`）中：
+  - MediaStore 的 update 没有更新任何行（例如该项已被删除）时，仍返回成功；
+  - SAF 的 renameDocument 在提供方出错时返回 null，被当作“名称未变”按成功处理（名称未变时它返回原 URI，不是 null）。
+  后果是任务记为完成，文件却不存在，或者仍是 “.lt-…part” 临时名；SAF 的临时文件不在清理列表中，永远不会被删除。改动前已有。
+- 改动：两个提交方法中，update 返回 0 或 renameDocument 返回 null 时返回“提交接收文件失败”。任务按写入失败中断，可以续传。
+- 测试：`AndroidAppFixesTest.commitAs_mediaStoreUpdateThatChangesNoRow_isAFailure_notASuccess`：替身 MediaStore 的 update 返回 0 时 `commitAs` 和 `commit` 都返回失败，返回 1 时成功。去掉 update 结果检查后测试失败。
+- 验证：Kotlin `:app:testDebugUnitTest` 42 项（1 项原有跳过）全部通过。
+- 未自动测试：SAF 分支（Robolectric 中 renameDocument 的出错路径难以模拟），按代码审查确认。
+
+### RV-D11 云同步目录中的占位符被当成链接，接收失败（2026-12-18，Windows）
+- 原因：AU-L7 只看“重解析点”属性就把临时目录或临时文件当作链接。OneDrive 等云文件占位符（IO_REPARSE_TAG_CLOUD_*）也带这个属性，但不是链接。接收目录设在 OneDrive 同步的“桌面”“文档”下，同步客户端把 `.lantransfer-tmp` 或 .part 转成占位符之后，写入、提交全部失败，续传一直失败，清理也跳过；找回已提交文件（AU-D17）同样失效。2942473 引入。
+- 改动（`FileSystemReceiveStorage`）：带重解析点属性时，用 FindFirstFile 读出重解析标记，只有带“名称代理”位（0x20000000，IsReparseTagNameSurrogate，即目录联接、符号链接等把访问转到别处的类型）时才按链接处理；读不到标记时仍按链接处理。写入、读取、提交、删除、清理列表和找回已提交文件都用这个判断。
+- 测试：`PlatformWindowsTests.RV_D11_only_name_surrogate_reparse_points_count_as_links_cloud_placeholders_do_not`：
+  - 目录联接、符号链接、WSL 符号链接的标记按链接处理；云文件占位符（CLOUD、CLOUD_1、CLOUD_F）、重复数据删除、应用执行别名不按链接处理；
+  - 对 `mklink /J` 建立的目录联接读出 IO_REPARSE_TAG_MOUNT_POINT，联接里的临时文件仍被拒绝，普通目录里的不受影响。
+  - 把判断改回“有标记就算”后测试失败。原有的 AU-L7 目录联接测试照常通过。
+- 验证：`dotnet build` 0 警告，Platform.Windows.Tests 44/44。
+- 未验证：没有在开启“文件随选”的 OneDrive 目录中实测，需要在 Windows 电脑上确认：把接收目录设到 OneDrive 同步的文件夹，接收一个大文件并中途断开再续传。
+
+### RV-D12 完整路径超过 260 个字符的文件无法打开或定位（2026-12-18，Windows）
+- 原因：AU-D6 之后能收下完整路径超过 260 个字符的文件，但“打开文件”和“在文件夹中显示”仍把原路径交给外壳 API（ShellExecuteEx、SHParseDisplayName、explorer /select），它们不接受超过 MAX_PATH 的路径。结果可能提示“文件已被移动或删除”或“没有可打开此文件的应用”，与实际情况不符；回退到 explorer 时可能打开别的文件夹，却返回成功。
+- 改动（`ShellFileLocator`）：
+  - 新增 `ShellPath`：路径不超过 MAX_PATH 时原样返回；更长时用 GetShortPathNameW 取 8.3 短路径（去掉 `\\?\` 前缀），短路径仍然超长或卷上没有短名称时返回 null。
+  - 打开文件：用 `ShellPath` 的结果；为 null 时返回“没有可打开的应用”，界面照常提供“在文件夹中显示”。
+  - 在文件夹中显示：用 `ShellPath` 的结果选中文件；为 null 时退而打开所在文件夹（不选中）。
+- 测试：`PlatformWindowsTests.RV_D12_paths_over_max_path_are_given_to_the_shell_as_short_paths`：短路径原样返回；在临时目录中建一个完整路径超过 260 个字符的文件，得到的路径短于 260、没有 `\\?\` 前缀、能读出文件内容（本机得到 60 个字符的短路径）。卷上关闭 8.3 短名称时测试只检查返回 null。去掉长路径转换后测试失败。
+- 验证：`dotnet build` 0 警告，Platform.Windows.Tests 45/45。
+- 未验证：外壳实际打开和选中长路径文件需要手动确认：收一个文件名约 230 个字符的文件，在记录页点“打开文件”和“在文件夹中显示”。
+
+### RV-D13 身份文件写入在改名失败时退回非原子覆写（2026-12-18，Android）
+- 原因：`KeystoreIdentityStore` 写身份文件时先写临时文件再改名，改名失败时退回直接覆写 identity.bin。覆写到一半进程被结束，会留下残缺的文件，下次启动被判为损坏、备份后重置身份（需要重新配对）。AU-L13 的明文转加密让每个明文身份都会走一次这条路径。改动前已有。
+- 改动（`DataStoreAndIdentity.kt`）：新增 `replaceAtomically`：临时文件写完后同步到磁盘，再用 `Files.move(ATOMIC_MOVE, REPLACE_EXISTING)` 替换；替换失败时原文件不变，临时文件删除，异常交给调用方（保存身份时报告“无法写入身份文件”，明文转加密时保持明文、下次再试）。
+- 测试：`AndroidAppFixesTest.replaceAtomically_replacesTheFile_andOnRenameFailureLeavesTheOldFileIntact`：两次写入都替换成功；改名失败时报告失败、原文件内容不变、目录中没有留下临时文件。加回“改名失败时直接覆写”后测试失败。原有的身份明文转加密测试照常通过。
+- 验证：Kotlin `:app:testDebugUnitTest` 43 项（1 项原有跳过）全部通过。
+
+### 复查问题修复后的全量验证（2026-12-18，RV-M1–M4、RV-L1–L3、RV-D1–D13 之后）
+- Windows：`dotnet build LanTransfer.sln -c Release` 0 警告 0 错误；`dotnet test --solution LanTransfer.sln -c Release` 447/447 通过。
+- Android：`:core:protocol:test` 64、`:core:domain:test` 110、`:core:engine:test` 211、`:app:testDebugUnitTest` 43（1 项原有跳过）全部通过；`:app:assembleDebug` 成功；`:app:lintDebug` 无错误。UseKtx 警告由 34 条变为 35 条，新增 1 条是 RV-D1 在 `AndroidFiles.kt` 中沿用原写法的 `Uri.parse`，其余不变。
+- iOS 未构建（iOS 暂停）。
+- 需要真机或手动确认：RV-M4（记录页复制与搜索超过 1 KB 的文字）、RV-D1（Android 10 以上 MediaStore 找回）、RV-D8（超过 1 小时的后台传输、期间回到前台）、RV-D11（OneDrive 同步目录接收与续传）、RV-D12（长路径文件打开与选中）。

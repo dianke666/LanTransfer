@@ -106,6 +106,13 @@ interface ReceiveStorage {
     /** 接收目录 [dir] 中名为 [finalName]、已提交（不是临时文件）的文件；不存在时为 null（AU-D17）。 */
     fun findCommitted(dir: DirRef, finalName: String): CommittedFile?
 
+    /**
+     * 临时文件 [temp] 本身已经提交为最终文件时（MediaStore：该项已不是待定项），返回实际的提交结果与长度；
+     * 临时文件与最终文件是两个文件（直接路径、SAF、Windows）或尚未提交时为 null（RV-D1）。
+     * MediaProvider 遇到重名时可能自行改名，结果中的名称以实际的为准。
+     */
+    fun committedTemp(temp: TempRef): CommittedFile? = null
+
     fun delete(temp: TempRef): Boolean
 
     /** 供 TempFileJanitor 使用（17.7）。 */

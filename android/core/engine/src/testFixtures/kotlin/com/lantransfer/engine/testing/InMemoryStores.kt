@@ -21,7 +21,9 @@ import com.lantransfer.engine.ports.RecordId
 import com.lantransfer.engine.ports.SettingsStore
 import com.lantransfer.engine.ports.StoreResult
 import com.lantransfer.engine.ports.TaskStore
+import com.lantransfer.engine.ports.TextHeader
 import com.lantransfer.engine.ports.TrustStore
+import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.MessageId
@@ -148,6 +150,11 @@ class InMemoryDatabase(private val wallMs: () -> Long = { 0L }) {
 }
 
 class InMemoryHistoryStore(private val db: InMemoryDatabase) : HistoryStore {
+    /** list 与 loadTexts 返回的文字正文字节数合计，供测试检查启动恢复读了多少正文（RV-M3）。 */
+    @Volatile
+    var bodyBytesRead = 0L
+        private set
+
     private inline fun write(op: String, block: InMemoryDatabase.() -> StoreResult): StoreResult =
         if (db.failWrites(op)) INJECTED else db.tx(block)
 
@@ -175,16 +182,43 @@ class InMemoryHistoryStore(private val db: InMemoryDatabase) : HistoryStore {
         StoreResult.Ok
     }
 
-    override fun list(limit: Int): ListResult<HistoryRecord> {
+    override fun list(limit: Int, textPrefixBytes: Int): ListResult<HistoryRecord> {
         if (db.failReads) return ListResult.Failed("injected failure")
         return db.tx {
             val all = ArrayList<HistoryRecord>()
-            texts.values.mapTo(all) { HistoryRecord.Text(it) }
+            texts.values.mapTo(all) {
+                val size = it.textUtf8.size
+                if (size <= textPrefixBytes) {
+                    HistoryRecord.Text(it)
+                } else {
+                    HistoryRecord.Text(it.copy(textUtf8 = Bytes.of(it.textUtf8.toByteArray().copyOf(maxOf(textPrefixBytes, 0)))), size.toLong())
+                }
+            }
             for (t in tasks.values) {
                 t.files.mapTo(all) { f -> HistoryRecord.File(FileRecord(f, t.peer, t.peerName, t.direction, t.recordedAt, t.state, t.interrupt)) }
             }
             // 与正式存储一致（D5）：取最新的 limit 条，按记录时间、再按插入顺序升序返回
-            ListResult.Ok(all.sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq })).takeLast(limit))
+            val items = all.sortedWith(compareBy<HistoryRecord>({ it.recordedAt.utcMs }, { it.seq })).takeLast(limit)
+            bodyBytesRead += items.sumOf { (it as? HistoryRecord.Text)?.record?.textUtf8?.size?.toLong() ?: 0L }
+            ListResult.Ok(items)
+        }
+    }
+
+    override fun listTextHeaders(limit: Int): ListResult<TextHeader> {
+        if (db.failReads) return ListResult.Failed("injected failure")
+        return db.tx {
+            val newest = texts.values.sortedWith(compareBy<TextRecord>({ it.recordedAt.utcMs }, { it.seq })).takeLast(limit)
+            ListResult.Ok(newest.map { TextHeader(it.seq, it.peer, it.direction, it.status, it.textUtf8.size.toLong()) })
+        }
+    }
+
+    override fun loadTexts(seqs: List<Long>): ListResult<TextRecord> {
+        if (db.failReads) return ListResult.Failed("injected failure")
+        return db.tx {
+            val wanted = seqs.toHashSet()
+            val found = texts.values.filter { it.seq in wanted }
+            bodyBytesRead += found.sumOf { it.textUtf8.size.toLong() }
+            ListResult.Ok(found)
         }
     }
 

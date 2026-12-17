@@ -285,3 +285,20 @@
 - 未配对入站连接名额（全局 16、每 IP 4）可被 4 个 IP 占满，期间可信设备的入站 Session 也会被拒。
 - iOS：写库失败的文字在前台不显示；界面有少量硬编码中文。iOS 相关问题暂停处理。
 - Android：Keystore 永久不可用时停在“重试”；超过 512 MiB 的分享文件不复制，离开应用后可能无法续传。
+
+## 2026-12-17 至 12-18 阶段汇总（审计修复与修复代码复查）
+
+### 提交
+- `2942473`：2026-12-17 全工程审计中 Android、Windows 的 45 项修复（AU-M2–M8、AU-L1–L21 中的非 iOS 项、AU-D1–D22 中的非 iOS 项）。
+- `9b5628d`：Windows 传输测试的等待上限从 20 s 调到 60 s，避免 CI 负载下偶发超时。
+- `92aa7cf`：installer 工作流改为按卸载信息核对 Inno Setup 版本；手动运行通过，安装脚本首次编译成功。
+- 本次提交：复查 2942473 时发现的 20 项问题（RV-M1–M4、RV-L1–L3、RV-D1–D13）全部修复，详见 [audit-tracker.md](audit-tracker.md) 第 2a 节与第 5 节。
+
+### 验证（本次提交）
+- Windows：Release 构建 0 警告 0 错误；测试 447 项（Protocol、Domain、Engine、Platform.Windows）全部通过。
+- Android：protocol 64、domain 110、engine 211、app 43（1 项原有跳过）通过；assembleDebug 成功；lint 0 错误。
+- 需要真机或手动确认：传输记录页复制与搜索长文字、Android 10 以上 MediaStore 找回已提交文件、长时间后台传输的唤醒锁、OneDrive 同步目录中接收、长路径文件的打开与选中。
+
+### 已知未处理
+- iOS 暂停：审计中 iOS 的 11 项，以及三端共有问题的 iOS 部分；iOS 的文件名向量测试在 AU-L5 新增的 2 条向量上失败。
+- 已接受：配对时发起方不核对验证码（AU-M9）；未配对入站名额可被反复重连占满（R1 余留）。

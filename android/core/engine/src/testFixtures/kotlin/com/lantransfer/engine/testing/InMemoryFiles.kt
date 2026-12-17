@@ -59,6 +59,16 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
     /** commitAs 改名成功之后调用；抛出异常可模拟改名之后、写库之前进程被结束（AU-D17）。 */
     var afterCommit: (TempRef, String) -> Unit = { _, _ -> }
 
+    /**
+     * 模拟 MediaStore（RV-D1）：临时文件就是最终文件。commitAs 之后临时引用仍可读取、长度不变，
+     * 返回的引用与临时引用写法不同（如 external 与 external_primary 卷），[rename] 可模拟 MediaProvider 自行改名。
+     */
+    var tempIsFinal = false
+    var rename: (String) -> String = { it }
+
+    /** tempIsFinal 时已提交的临时引用 → 实际名称。 */
+    private val committedTemps = HashMap<TempRef, String>()
+
     /** 返回非 null 时 createTemp 抛出该异常（模拟 SAF 授权被收回、MediaStore 插入返回 null）。 */
     var createTempFailure: (DirRef, TransferId, Int) -> Exception? = { _, _, _ -> null }
 
@@ -179,13 +189,20 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
             val d = dir(t.dir)
             if (!d.exists || !d.writable) return CommitResult.Failed("接收目录不可写入")
             if (d.files.keys.any { sameName(it, finalName) }) return CommitResult.NameTaken
-            d.files[finalName] = Bytes.of(t.bytes())
-            temps.remove(temp)
-            val fullPath = "${pathOf(t.dir)}/$finalName"
-            CommitResult.Ok(finalName, fullPath, StoredFileRef("mem:$fullPath"))
+            val actual = if (tempIsFinal) rename(finalName) else finalName
+            d.files[actual] = Bytes.of(t.bytes())
+            if (tempIsFinal) committedTemps[temp] = actual else temps.remove(temp)
+            val fullPath = "${pathOf(t.dir)}/$actual"
+            CommitResult.Ok(actual, fullPath, StoredFileRef(if (tempIsFinal) "${temp.value}#primary" else "mem:$fullPath"))
         }
         afterCommit(temp, finalName)
         return r
+    }
+
+    override fun committedTemp(temp: TempRef): CommittedFile? = synchronized(this) {
+        val name = committedTemps[temp] ?: return null
+        val t = temps[temp] ?: return null
+        CommittedFile(CommitResult.Ok(name, "${pathOf(t.dir)}/$name", StoredFileRef(temp.value)), t.length)
     }
 
     override fun findCommitted(dir: DirRef, finalName: String): CommittedFile? = synchronized(this) {
@@ -195,10 +212,14 @@ class InMemoryReceiveStorage(private val profile: FsProfile, private val clock: 
         CommittedFile(CommitResult.Ok(name, fullPath, StoredFileRef("mem:$fullPath")), d.files.getValue(name).size.toLong())
     }
 
-    override fun delete(temp: TempRef): Boolean = synchronized(this) { temps.remove(temp) != null }
+    override fun delete(temp: TempRef): Boolean = synchronized(this) {
+        // tempIsFinal 时删除已提交的临时引用就是删除最终文件
+        committedTemps.remove(temp)?.let { name -> temps[temp]?.let { dir(it.dir).files.remove(name) } }
+        temps.remove(temp) != null
+    }
 
     override fun listTemps(): List<TempInfo> = synchronized(this) {
-        temps.map { (ref, t) -> TempInfo(ref, t.transferId, t.lastWriteUtcMs) }
+        temps.filterKeys { it !in committedTemps }.map { (ref, t) -> TempInfo(ref, t.transferId, t.lastWriteUtcMs) }
     }
 }
 

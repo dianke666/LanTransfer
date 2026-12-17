@@ -105,7 +105,20 @@ internal sealed class HookedReceiveStorage(IReceiveStorage inner) : IReceiveStor
 
     public long? FreeSpace(DirRef dir) => inner.FreeSpace(dir);
 
-    public bool Exists(DirRef dir, string name) => inner.Exists(dir, name);
+    /// <summary>查询名称是否被占用之前调用（写盘任务选定最终名称时，RV-D3）。</summary>
+    public Action<string>? BeforeExists { get; set; }
+
+    /// <summary>非 null 时替代 Exists 的结果（RV-D4）。</summary>
+    public Func<string, bool>? ExistsOverride { get; set; }
+
+    /// <summary>非 null 时 CommitAs 先调用它：返回非 null 时直接作为结果，返回 null 时照常提交（RV-D4）。</summary>
+    public Func<string, CommitResult?>? CommitAsOverride { get; set; }
+
+    public bool Exists(DirRef dir, string name)
+    {
+        BeforeExists?.Invoke(name);
+        return ExistsOverride is { } o ? o(name) : inner.Exists(dir, name);
+    }
 
     public TempRef CreateTemp(DirRef dir, TransferId task, int index)
     {
@@ -141,10 +154,17 @@ internal sealed class HookedReceiveStorage(IReceiveStorage inner) : IReceiveStor
     public CommitResult CommitAs(TempRef temp, string finalName)
     {
         BeforeCommit?.Invoke(temp);
+        if (CommitAsOverride?.Invoke(finalName) is { } overridden)
+        {
+            return overridden;
+        }
+
         return inner.CommitAs(temp, finalName);
     }
 
     public CommittedFile? FindCommitted(DirRef dir, string finalName) => inner.FindCommitted(dir, finalName);
+
+    public CommittedFile? CommittedTemp(TempRef temp) => inner.CommittedTemp(temp);
 
     public bool Delete(TempRef temp) => inner.Delete(temp);
 

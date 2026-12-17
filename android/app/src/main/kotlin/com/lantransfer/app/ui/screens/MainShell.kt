@@ -182,6 +182,7 @@ fun MainShell(
                         onFilterChange = viewModel::setHistoryFilter,
                         onQueryChange = viewModel::setHistoryQuery,
                         onCopyText = viewModel::copyText,
+                        onCopyHistoryText = viewModel::copyHistoryText,
                         onOpenFile = viewModel::openStoredFile,
                         onRevealFile = viewModel::revealStoredFile,
                         onDeleteItem = viewModel::requestDeleteHistoryItem,

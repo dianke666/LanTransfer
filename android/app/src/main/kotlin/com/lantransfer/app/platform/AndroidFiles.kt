@@ -282,7 +282,8 @@ class AndroidReceiveStorage(
                         put(MediaStore.Downloads.DISPLAY_NAME, finalName)
                         put(MediaStore.Downloads.IS_PENDING, 0)
                     }
-                    resolver.update(uri, values, null, null)
+                    // RV-D10：没有更新任何行（该项已被删除等）时提交失败。以前照样返回成功，任务记为完成，文件却不存在
+                    if (resolver.update(uri, values, null, null) <= 0) return@synchronized CommitResult.Failed(COMMIT_NOT_APPLIED)
                     // MediaProvider 遇到重名时可能自行改名：以实际的名称为准
                     val actual = displayNameOf(uri) ?: finalName
                     CommitResult.Ok(actual, "Download/$DEFAULT_SUBDIR/$actual", StoredFileRef(uri.toString()))
@@ -290,7 +291,9 @@ class AndroidReceiveStorage(
                 dir is DirRef.Tree && temp.value.startsWith("content://") -> {
                     if (findSafChild(Uri.parse(dir.uri), finalName) != null) return@synchronized CommitResult.NameTaken
                     val srcUri = Uri.parse(temp.value)
-                    val renamed = DocumentsContract.renameDocument(resolver, srcUri, finalName) ?: srcUri
+                    // RV-D10：renameDocument 在提供方出错时返回 null（名称未变时返回原 URI），按提交失败处理
+                    val renamed = DocumentsContract.renameDocument(resolver, srcUri, finalName)
+                        ?: return@synchronized CommitResult.Failed(COMMIT_NOT_APPLIED)
                     val actual = displayNameOf(renamed) ?: finalName
                     CommitResult.Ok(actual, "${formatTreeDisplayPath(dir.uri)}/$actual", StoredFileRef(renamed.toString()))
                 }
@@ -324,6 +327,25 @@ class AndroidReceiveStorage(
                 sizeOf(uri)?.let { CommittedFile(CommitResult.Ok(finalName, "${formatTreeDisplayPath(dir.uri)}/$finalName", StoredFileRef(uri.toString())), it) }
             }
             is DirRef.Path -> directCommitted(dir, finalName)
+        }
+    }.getOrNull()
+
+    /**
+     * MediaStore 的临时文件就是最终文件（RV-D1）：该项仍在下载集合中、已不是待定项（IS_PENDING = 0）时，
+     * 返回实际的名称（MediaProvider 遇到重名时可能自行改名）与长度。按 authority、downloads 段与 id 识别，
+     * 不比较 URI 的字面写法（insert 可能返回 external 或 external_primary 卷）。其他目录的临时文件与最终文件是两个文件，返回 null。
+     */
+    override fun committedTemp(temp: TempRef): CommittedFile? = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !temp.value.startsWith("content://")) return@runCatching null
+        val uri = Uri.parse(temp.value)
+        if (uri.authority != MediaStore.AUTHORITY || "downloads" !in uri.pathSegments) return@runCatching null
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return@runCatching null
+        val proj = arrayOf(MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.SIZE, MediaStore.Downloads.IS_PENDING)
+        queryDownloadsIncludingPending(proj, "${MediaStore.Downloads._ID} = ?", arrayOf(id.toString()))?.use { c ->
+            if (!c.moveToFirst() || c.getInt(2) != 0) return@use null
+            val name = c.getString(0) ?: return@use null
+            val size = if (c.isNull(1)) sizeOf(uri) else c.getLong(1)
+            size?.let { CommittedFile(CommitResult.Ok(name, "Download/$DEFAULT_SUBDIR/$name", StoredFileRef(temp.value)), it) }
         }
     }.getOrNull()
 
@@ -362,13 +384,14 @@ class AndroidReceiveStorage(
                         put(MediaStore.Downloads.DISPLAY_NAME, finalName)
                         put(MediaStore.Downloads.IS_PENDING, 0)
                     }
-                    resolver.update(uri, values, null, null)
+                    if (resolver.update(uri, values, null, null) <= 0) return CommitResult.Failed(COMMIT_NOT_APPLIED) // RV-D10
                     val fullPath = "Download/$DEFAULT_SUBDIR/$finalName"
                     CommitResult.Ok(finalName, fullPath, StoredFileRef(uri.toString()))
                 }
                 dir is DirRef.Tree && temp.value.startsWith("content://") -> {
                     val srcUri = Uri.parse(temp.value)
-                    val renamed = DocumentsContract.renameDocument(resolver, srcUri, finalName) ?: srcUri
+                    val renamed = DocumentsContract.renameDocument(resolver, srcUri, finalName)
+                        ?: return CommitResult.Failed(COMMIT_NOT_APPLIED) // RV-D10
                     val displayDir = formatTreeDisplayPath(dir.uri)
                     CommitResult.Ok(finalName, "$displayDir/$finalName", StoredFileRef(renamed.toString()))
                 }
@@ -586,6 +609,9 @@ class AndroidReceiveStorage(
 
     companion object {
         const val DEFAULT_SUBDIR = "LanTransfer"
+
+        /** 提交没有生效（MediaStore 没有更新任何行、SAF 改名失败）时的写入失败说明（RV-D10）。 */
+        internal const val COMMIT_NOT_APPLIED = "提交接收文件失败"
         private const val LEGACY_TMP_DIR = ".lantransfer-tmp"
 
         /** 提交时目标被占用后换序号重试的次数上限（AU-M7，与 Windows 一致）。 */
@@ -813,6 +839,39 @@ class AndroidOutgoingTextCache(context: Context) : OutgoingTextCache {
 }
 
 /**
+ * 在独立线程中调用分享方的内容提供方（RV-L3）：[timeoutMs] 内没有结果时放弃并返回 null，调用方按“无法复制”处理。
+ * 阻塞在提供方中的线程无法中断；放弃之后它返回的结果交给 [onAbandoned]（例如关闭打开的流）。[block] 抛出异常时同样返回 null。
+ */
+internal fun <T : Any> providerCall(timeoutMs: Long, onAbandoned: (T) -> Unit = {}, block: () -> T?): T? {
+    val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+    val future = PROVIDER_CALLS.submit(
+        java.util.concurrent.Callable<T?> {
+            val r = block()
+            if (r != null && abandoned.get()) runCatching { onAbandoned(r) }
+            r
+        },
+    )
+    return try {
+        future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        abandoned.set(true)
+        // 结果恰好在设置标志之前产生时，由这里处理
+        if (future.isDone) runCatching { future.get() }.getOrNull()?.let { r -> runCatching { onAbandoned(r) } }
+        null
+    } catch (_: java.util.concurrent.ExecutionException) {
+        null
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        null
+    }
+}
+
+/** 调用分享方提供方的线程（守护线程，按需创建；阻塞在提供方中的线程放弃后不再复用）。 */
+private val PROVIDER_CALLS = java.util.concurrent.Executors.newCachedThreadPool { r ->
+    Thread(r, "share-provider-call").apply { isDaemon = true }
+}
+
+/**
  * 系统分享传入、拿不到持久化读权限的文件的私有副本（A8）：filesDir/shared-copies/<随机 hex>/<原文件名>。
  * 分享方给的临时读权限在本应用界面关闭或进程结束后失效，复制一份才能在离开应用后继续发送和续传。
  * 放在 filesDir 而不是 cacheDir：系统空间紧张时会清理 cacheDir，未完成任务的源文件不能被清掉。
@@ -836,6 +895,8 @@ class AndroidSharedFileCopies(context: Context) {
         maxBytes: Long = MAX_COPY_BYTES,
         reserveBytes: Long = FREE_SPACE_RESERVE,
         stallMs: Long = STALL_TIMEOUT_MS,
+        openTimeoutMs: Long = PROVIDER_CALL_TIMEOUT_MS,
+        totalTimeoutMs: Long = totalTimeoutFor(size),
         open: (Uri) -> java.io.InputStream? = { resolver.openInputStream(it) },
     ): SourceRef? {
         if (size < 0 || size > maxBytes) return null
@@ -846,15 +907,20 @@ class AndroidSharedFileCopies(context: Context) {
             dir = File(root, dirName).apply { mkdirs() }
             val file = File(dir, safeName(name))
             var copied = 0L
-            val input = open(uri) ?: run {
+            // RV-L3：打开也限时。分享方的提供方可能在 openFile 中一直不返回，以前这次复制会一直占住线程
+            val input = providerCall(openTimeoutMs, onAbandoned = { runCatching { it.close() } }) { open(uri) } ?: run {
                 dir.deleteRecursively()
                 return null
             }
-            // 看门狗（AU-L11）：连续 [stallMs] 没有读到新数据时关闭输入流，阻塞中的 read 随之抛出异常，这次复制放弃
-            val progress = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            // 看门狗（AU-L11）：连续 [stallMs] 没有读到新数据时关闭输入流，阻塞中的 read 随之抛出异常，这次复制放弃。
+            // RV-L3：整次复制另有总时限 [totalTimeoutMs]，对方每隔不到 [stallMs] 给 1 个字节也会在到期后放弃
+            val startedAt = System.nanoTime()
+            val progress = java.util.concurrent.atomic.AtomicLong(startedAt)
             val stalled = java.util.concurrent.atomic.AtomicBoolean(false)
             val watchdog = WATCHDOG.scheduleWithFixedDelay({
-                if (System.nanoTime() - progress.get() > stallMs * 1_000_000 && stalled.compareAndSet(false, true)) {
+                val now = System.nanoTime()
+                val expired = now - progress.get() > stallMs * 1_000_000 || now - startedAt > totalTimeoutMs * 1_000_000
+                if (expired && stalled.compareAndSet(false, true)) {
                     runCatching { input.close() }
                 }
             }, WATCHDOG_TICK_MS, WATCHDOG_TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -921,6 +987,12 @@ class AndroidSharedFileCopies(context: Context) {
 
         /** 复制时连续这么久读不到新数据就放弃（AU-L11）。 */
         const val STALL_TIMEOUT_MS = 30_000L
+
+        /** 打开分享的文件、读取它的名称和大小时，等待分享方提供方的时限（RV-L3）。 */
+        const val PROVIDER_CALL_TIMEOUT_MS = 30_000L
+
+        /** 整次复制的总时限 = 60 s + 按每秒 256 KiB 计算的时间（RV-L3）；512 MiB 约 35 分钟。 */
+        internal fun totalTimeoutFor(size: Long): Long = 60_000L + maxOf(size, 0L) * 1000 / (256 * 1024)
 
         /** 看门狗检查进度的间隔。 */
         private const val WATCHDOG_TICK_MS = 1_000L

@@ -628,6 +628,74 @@ public sealed class FileTransferRecoveryTests
         Assert.NotNull(f.StoredRef);
     }
 
+    // ---- RV-D1：临时文件就是最终文件（MediaStore） ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RV_D1_when_the_temp_is_the_final_file_resume_claims_it_by_the_temp_ref_even_if_renamed(bool providerRenames)
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+        w.B.Storage.TempIsFinal = true;
+        if (providerRenames)
+        {
+            // 应用看不到其他来源的同名文件，MediaProvider 自行改名
+            w.B.Storage.Rename = n => n.Replace(".pdf", " (1).pdf", StringComparison.Ordinal);
+        }
+
+        var armed = 1;
+        w.B.Storage.AfterCommit = (_, _) =>
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                throw new IOException("进程被结束");
+            }
+        };
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("report.pdf", 5_000)]));
+        await w.B.AwaitStateAsync(id, TaskState.Interrupted);
+        var temp = w.B.View(id)!.Task.Files.Single().TempRef!.Value.Value;
+        var expected = providerRenames ? "report (1).pdf" : "report.pdf";
+        Assert.Equal([expected], w.B.Storage.FilesIn(DirRef.Default.Instance).Select(kv => kv.Key).ToArray());
+
+        Assert.Equal(new ResumeResult.Started(), await Kit.Within(w.B.Engine.ResumeAsync(id)));
+        await w.B.AwaitStateAsync(id, TaskState.Completed);
+        await w.A.AwaitStateAsync(id, TaskState.Completed);
+
+        // 只有一个文件，记录的是实际名称，引用就是临时引用（没有再提交一次）
+        Assert.Equal([expected], w.B.Storage.FilesIn(DirRef.Default.Instance).Select(kv => kv.Key).ToArray());
+        var f = w.B.View(id)!.Task.Files.Single();
+        Assert.Equal(expected, f.FinalName);
+        Assert.Equal(temp, f.StoredRef!.Value.Value);
+    }
+
+    // ---- RV-D2：提交失败后，续传不认领无关的同名文件 ----
+
+    [Fact]
+    public async Task RV_D2_after_a_failed_commit_resume_does_not_claim_an_unrelated_file_with_the_same_name_and_size()
+    {
+        using var w = new XferWorld();
+        w.AutoAccept();
+        var fail = 1;
+        w.B.Storage.CommitFailure = _ => Interlocked.Exchange(ref fail, 0) == 1 ? "文件被占用" : null;
+        var src = w.A.File("report.pdf", 5_000);
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [src]));
+        await w.B.AwaitStateAsync(id, TaskState.Interrupted);
+        var temp = w.B.View(id)!.Task.Files.Single().TempRef!.Value;
+
+        // 之后另一个任务以同名、同大小保存了别的内容；旧的临时文件被 24 h 清理删除
+        var other = Bytes.Of(Enumerable.Repeat((byte)0x55, 5_000).ToArray());
+        w.B.Storage.PutFile(DirRef.Default.Instance, "report.pdf", other);
+        w.B.Storage.RemoveTemp(temp);
+
+        Assert.Equal(new ResumeResult.Started(), await Kit.Within(w.B.Engine.ResumeAsync(id)));
+        await w.B.AwaitStateAsync(id, TaskState.Completed);
+        var files = w.B.Storage.FilesIn(DirRef.Default.Instance).ToDictionary(kv => kv.Key, kv => kv.Value);
+        Assert.Equal(other, files["report.pdf"]);
+        Assert.Equal(w.A.Content(src), files["report (1).pdf"]);
+        Assert.Equal("report (1).pdf", w.B.View(id)!.Task.Files.Single().FinalName);
+    }
+
     // ---- AU-L19：重用已移出内存的任务的 transfer_id ----
 
     [Fact]

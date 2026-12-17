@@ -261,6 +261,29 @@ public sealed partial class TextPropertyTests
     }
 
     [Fact]
+    public void RV_M4_a_utf8_byte_prefix_trimmed_to_complete_characters_decodes_strictly()
+    {
+        var s = "a中😀é" + new string('x', 5) + "文";
+        var bytes = Encoding.UTF8.GetBytes(s);
+        for (var n = 0; n <= bytes.Length; n++)
+        {
+            var prefix = bytes.AsSpan(0, n);
+            var k = TextRules.Utf8CompletePrefix(prefix);
+            var decoded = StrictUtf8.Decode(prefix[..k]);
+            Assert.NotNull(decoded);
+            Assert.StartsWith(decoded, s, StringComparison.Ordinal);
+
+            // 只去掉 1 个不完整的字符，最多 3 个字节
+            Assert.InRange(n - k, 0, 3);
+        }
+
+        Assert.Equal(0, TextRules.Utf8CompletePrefix([]));
+
+        // 末尾超过 3 个连续字节不是被截断的字符，原样交给解码判断
+        Assert.Equal(5, TextRules.Utf8CompletePrefix([0x61, 0x80, 0x80, 0x80, 0x80]));
+    }
+
+    [Fact]
     public void Examples_DisplayMappingAndPartialCopy()
     {
         var d = TextDisplayMapper.Map("a\r\nb\0\u007F\u0085\t \uD83D\uDE00\r");

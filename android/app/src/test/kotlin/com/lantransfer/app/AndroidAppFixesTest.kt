@@ -11,8 +11,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
-import android.provider.OpenableColumns
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import com.lantransfer.app.platform.AndroidClipboard
 import com.lantransfer.app.platform.AndroidFileLocator
@@ -314,6 +314,26 @@ class AndroidAppFixesTest {
         identityFile.delete()
     }
 
+    // ---- RV-D13：身份文件原子替换 ----
+
+    @Test
+    fun replaceAtomically_replacesTheFile_andOnRenameFailureLeavesTheOldFileIntact() {
+        val dir = File(ctx.cacheDir, "atomic-${System.nanoTime()}").apply { mkdirs() }
+        val target = File(dir, "identity.bin")
+        com.lantransfer.app.platform.replaceAtomically(target, byteArrayOf(1, 2, 3))
+        assertArrayEquals(byteArrayOf(1, 2, 3), target.readBytes())
+        com.lantransfer.app.platform.replaceAtomically(target, byteArrayOf(4, 5))
+        assertArrayEquals(byteArrayOf(4, 5), target.readBytes())
+        // 改名失败：报告失败，原文件不变（不退回直接覆写），临时文件不留下
+        val failed = runCatching {
+            com.lantransfer.app.platform.replaceAtomically(target, byteArrayOf(9, 9, 9, 9)) { _, _ -> throw java.io.IOException("rename failed") }
+        }
+        assertTrue(failed.isFailure)
+        assertArrayEquals(byteArrayOf(4, 5), target.readBytes())
+        assertEquals(listOf("identity.bin"), dir.list()!!.toList())
+        dir.deleteRecursively()
+    }
+
     // ---- A4：file:// 只接受本应用的文字缓存文件 ----
 
     @Test
@@ -421,6 +441,19 @@ class AndroidAppFixesTest {
         assertEquals(3L, found!!.length)
         assertEquals(ok.storedRef, found.result.storedRef)
         assertNull(storage.findCommitted(ref, "missing.txt"))
+    }
+
+    @Test
+    fun commitAs_mediaStoreUpdateThatChangesNoRow_isAFailure_notASuccess() {
+        // RV-D10：MediaStore 的 update 没有更新任何行（该项已被删除等）时，不能当作提交成功
+        val media = Robolectric.buildContentProvider(CommitMediaProvider::class.java).create(MediaStore.AUTHORITY).get()
+        val storage = AndroidReceiveStorage(ctx, { listOf(DirRef.Default) })
+        val temp = TempRef("content://${MediaStore.AUTHORITY}/external/downloads/4242")
+        media.updateResult = 0
+        assertTrue(storage.commitAs(temp, "a.txt") is CommitResult.Failed)
+        assertTrue(storage.commit(temp, "a.txt") is CommitResult.Failed)
+        media.updateResult = 1
+        assertEquals("a.txt", (storage.commitAs(temp, "a.txt") as CommitResult.Ok).finalName)
     }
 
     @Test
@@ -568,6 +601,110 @@ class AndroidAppFixesTest {
         assertTrue(File(copiesDir, "shared-copies").listFiles().orEmpty().none { it.name == "stall" })
     }
 
+    // ---- RV-D8：唤醒锁续期 ----
+
+    @Test
+    fun wakeLockRenewal_holdAgainWhileHeld_restartsTheTimeout_soThereIsNoGap() {
+        var now = 0L
+        var expiresAt = Long.MIN_VALUE
+        val pending = ArrayList<Pair<Long, Runnable>>()
+        val renewal = WakeLockRenewal(
+            acquire = { timeout -> expiresAt = now + timeout },
+            schedule = { r, delay -> pending += (now + delay) to r },
+            cancel = { r -> pending.removeAll { it.second === r } },
+            stillNeeded = { true },
+        )
+        fun advanceTo(t: Long) {
+            while (true) {
+                val next = pending.minByOrNull { it.first }?.takeIf { it.first <= t } ?: break
+                pending.remove(next)
+                now = next.first
+                assertTrue("锁在 ${now / 60_000} min 已到期", expiresAt > now)
+                next.second.run()
+            }
+            now = t
+        }
+        renewal.hold()
+        // 传输进行中回到前台：服务重新同步，再次 hold
+        advanceTo(30 * 60_000L)
+        renewal.hold()
+        // 之后每一分钟检查一次，锁一直有效
+        for (m in 31..300) {
+            advanceTo(m * 60_000L)
+            assertTrue("锁在 $m min 已到期", expiresAt > now)
+        }
+        renewal.stop()
+        assertTrue(pending.isEmpty())
+    }
+
+    // ---- RV-L3：打开、读取信息和整次复制都有时限 ----
+
+    @Test
+    fun sharedCopy_openThatNeverReturns_isAbandonedAndTheStreamIsClosedLater() {
+        shareProvider(ByteArray(1))
+        val copies = AndroidSharedFileCopies(copiesCtx)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val late = object : java.io.InputStream() {
+            override fun read(): Int = -1
+            override fun close() = closed.countDown()
+        }
+        // 提供方 3 s 后才返回：没有打开时限时，这次复制要等满 3 s
+        Thread {
+            Thread.sleep(3_000)
+            release.countDown()
+        }.apply { isDaemon = true }.start()
+        val started = System.nanoTime()
+        val r = copies.copy(Uri.parse("content://${FakeShareProvider.AUTHORITY}/doc/1"), "a.bin", 10, "open", reserveBytes = 0, openTimeoutMs = 300) {
+            release.await()
+            late
+        }
+        assertNull(r)
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000)
+        assertTrue(File(copiesDir, "shared-copies").listFiles().orEmpty().none { it.name == "open" })
+        // 放弃之后提供方才返回的流被关闭，不泄漏
+        assertTrue(closed.await(10, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun sharedCopy_sourceThatTricklesBytes_isAbandonedAtTheTotalDeadline() {
+        shareProvider(ByteArray(1))
+        val copies = AndroidSharedFileCopies(copiesCtx)
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 每 50 ms 给 1 个字节，共 80 个字节（约 4 s）：不会触发“没有进度”的时限，只有总时限能让它提前放弃
+        val total = 80
+        var sent = 0
+        val trickle = object : java.io.InputStream() {
+            override fun read(): Int = read(ByteArray(1), 0, 1)
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (closed.get()) throw java.io.IOException("closed")
+                if (sent >= total) return -1
+                Thread.sleep(50)
+                b[off] = 1
+                sent++
+                return 1
+            }
+            override fun close() = closed.set(true)
+        }
+        val started = System.nanoTime()
+        val r = copies.copy(Uri.parse("content://${FakeShareProvider.AUTHORITY}/doc/1"), "a.bin", total.toLong(), "trickle", reserveBytes = 0, stallMs = 2_000, totalTimeoutMs = 1_000) { trickle }
+        assertNull(r)
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 3_500)
+        assertTrue(sent < total)
+        assertTrue(File(copiesDir, "shared-copies").listFiles().orEmpty().none { it.name == "trickle" })
+    }
+
+    @Test
+    fun providerCall_returnsTheResult_orNullOnTimeoutOrError() {
+        assertEquals("ok", com.lantransfer.app.platform.providerCall(1_000) { "ok" })
+        assertNull(com.lantransfer.app.platform.providerCall<String>(1_000) { throw IllegalStateException("x") })
+        val started = System.nanoTime()
+        assertNull(com.lantransfer.app.platform.providerCall(200) { Thread.sleep(3_000); "late" })
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000)
+        assertEquals(60_000L, AndroidSharedFileCopies.totalTimeoutFor(0))
+        assertEquals(60_000L + 2_048_000L, AndroidSharedFileCopies.totalTimeoutFor(512L * 1024 * 1024))
+    }
+
     @Test
     fun sharedCopy_deleteUnused_skipsDirectoriesStillBeingCopied() {
         val uri = shareProvider(ByteArray(10) { 1 })
@@ -610,6 +747,47 @@ class AndroidAppFixesTest {
         // 发送结束、副本不再被引用（测试中没有引擎任务）：删除
         assertFalse(File(Uri.parse(copy.value).path!!).exists())
         app.setPendingFiles(peer, emptyList())
+    }
+
+    @Test
+    fun addPendingSources_grantsTakenForTheBatch_surviveAReleaseWhileAnotherFileIsBeingCopied() {
+        val app = ctx.applicationContext as LanTransferApp
+        val resolver = ctx.contentResolver
+        val peer = DeviceId(id16(0x72))
+        val slow = shareProvider(ByteArray(10) { 3 })
+        // 应用路径的复制要求复制后至少保留 1 GiB：登记 4 GB 可用
+        ShadowStatFs.registerStats(File(ctx.filesDir, "shared-copies").absolutePath, 1_000_000, 1_000_000, 1_000_000)
+        // 先占满持久化授权预算，只留 1 个：本批第 1 个文件持久化，第 2 个只能复制（带写权限的授权不会被释放）
+        val budget = 512 - 32 // LanTransferApp 的 GRANT_HEADROOM（API 30 起上限 512）
+        val rw = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val fillers = (0 until budget - 1).map { Uri.parse("content://com.example.fill/doc/$it") }
+        fillers.forEach { resolver.takePersistableUriPermission(it, rw) }
+        val persisted = Uri.parse("content://com.example.docs/document/persist")
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val gate = java.util.concurrent.CountDownLatch(1)
+        FakeShareProvider.openEntered = entered
+        FakeShareProvider.openGate = gate
+        try {
+            var result: LanTransferApp.AddSourcesResult? = null
+            val adding = Thread { result = app.addPendingSources(peer, listOf(persisted, slow)) }.apply { start() }
+            val ok = entered.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(ok)
+            assertTrue(resolver.persistedUriPermissions.any { it.uri == persisted })
+            // 复制期间，另一次添加先释放未使用的授权
+            offMain { app.addPendingSources(DeviceId(id16(0x73)), listOf(Uri.parse("content://com.example.none/doc/1"))) }
+            assertTrue("本批已持久化的授权被释放", resolver.persistedUriPermissions.any { it.uri == persisted })
+            gate.countDown()
+            adding.join(10_000)
+            assertEquals(false, result?.tooMany)
+            assertEquals(SourceRef(persisted.toString()), app.getPendingFiles(peer).first())
+        } finally {
+            FakeShareProvider.openEntered = null
+            FakeShareProvider.openGate = null
+            gate.countDown()
+            app.setPendingFiles(peer, emptyList())
+            app.setPendingFiles(DeviceId(id16(0x73)), emptyList())
+            fillers.forEach { runCatching { resolver.releasePersistableUriPermission(it, rw) } }
+        }
     }
 
     @Test
@@ -781,6 +959,25 @@ class FakeMediaProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 }
 
+/** 只够测试提交的 MediaStore 提供方（RV-D10）：查询总是空的，update 返回 [updateResult]。 */
+class CommitMediaProvider : ContentProvider() {
+    @Volatile
+    var updateResult = 1
+
+    override fun onCreate(): Boolean = true
+
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor =
+        MatrixCursor(projection ?: arrayOf(MediaStore.Downloads._ID))
+
+    override fun getType(uri: Uri): String? = null
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = updateResult
+}
+
 /** 系统分享方的替身：提供一个文件的名称、大小与内容。 */
 class FakeShareProvider : ContentProvider() {
     var file: File? = null
@@ -805,8 +1002,11 @@ class FakeShareProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String = "application/pdf"
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
-        ParcelFileDescriptor.open(requireNotNull(file), ParcelFileDescriptor.MODE_READ_ONLY)
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        openEntered?.countDown()
+        openGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+        return ParcelFileDescriptor.open(requireNotNull(file), ParcelFileDescriptor.MODE_READ_ONLY)
+    }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? = null
 
@@ -816,5 +1016,12 @@ class FakeShareProvider : ContentProvider() {
 
     companion object {
         const val AUTHORITY = "com.example.share"
+
+        /** 非 null 时 openFile 先通知 [openEntered]，再等 [openGate] 放行（模拟复制很慢的分享方，RV-D9）。 */
+        @Volatile
+        var openEntered: java.util.concurrent.CountDownLatch? = null
+
+        @Volatile
+        var openGate: java.util.concurrent.CountDownLatch? = null
     }
 }

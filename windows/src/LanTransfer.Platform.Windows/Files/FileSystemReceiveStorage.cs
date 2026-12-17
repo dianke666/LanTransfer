@@ -323,7 +323,7 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
         {
             var full = Path.Combine(ResolvePath(dir), finalName);
             var fi = new FileInfo(full);
-            if (!fi.Exists || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
+            if (!fi.Exists || IsReparsePoint(fi.FullName))
             {
                 return null;
             }
@@ -378,7 +378,7 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                     try
                     {
                         var fi = new FileInfo(file);
-                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                        if (IsReparsePoint(fi.FullName))
                         {
                             continue;
                         }
@@ -455,12 +455,21 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
         return (!string.IsNullOrEmpty(dir) && IsReparsePoint(dir)) || IsReparsePoint(tempPath);
     }
 
-    /// <summary>路径不存在时返回 false；读不到属性时按重解析点处理，宁可不写不删。</summary>
+    /// <summary>
+    /// 路径是把访问转到别处的重解析点（目录联接、符号链接等“名称代理”类型）时返回 true。路径不存在时返回 false；
+    /// 读不到属性或重解析标记时按重解析点处理，宁可不写不删。
+    /// RV-D11：OneDrive 等云文件占位符同样带重解析点属性，但不是链接；以前一律拒绝，接收目录在同步文件夹中时无法接收。
+    /// </summary>
     private static bool IsReparsePoint(string path)
     {
         try
         {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+            {
+                return false;
+            }
+
+            return ReparseTagOf(path) is not { } tag || IsNameSurrogate(tag);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -509,6 +518,46 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+    /// <summary>重解析标记是否带“名称代理”位（0x20000000，即 IsReparseTagNameSurrogate）：目录联接、符号链接等把访问转到别处的类型（RV-D11）。</summary>
+    internal static bool IsNameSurrogate(uint reparseTag) => (reparseTag & 0x20000000) != 0;
+
+    /// <summary>路径的重解析标记（FindFirstFile 的 dwReserved0）；读不到时为 null。</summary>
+    internal static uint? ReparseTagOf(string path)
+    {
+        var h = FindFirstFileW(ExtendedPath(Path.TrimEndingDirectorySeparator(path)), out var data);
+        if (h == new IntPtr(-1))
+        {
+            return null;
+        }
+
+        FindClose(h);
+        return data.Reserved0;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct Win32FindData
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint Reserved0;
+        public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string FileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string AlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out Win32FindData lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(IntPtr hFindFile);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

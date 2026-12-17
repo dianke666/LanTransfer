@@ -138,6 +138,35 @@ public static class TextRules
         return new Domain.Collapse.Collapsed(best);
     }
 
+    /// <summary>
+    /// 按字节截取的 UTF-8 前缀 <paramref name="bytes"/> 中，去掉末尾不完整的多字节序列之后的长度（RV-M4），与 Kotlin 侧 <c>utf8CompletePrefix</c> 相同。
+    /// 只看最后 1 个序列：首字节声明的长度超出末尾时去掉这个序列；其余内容是否合法由解码时判断。
+    /// </summary>
+    public static int Utf8CompletePrefix(ReadOnlySpan<byte> bytes)
+    {
+        var lead = bytes.Length - 1;
+        while (lead >= 0 && bytes.Length - lead <= 4 && (bytes[lead] & 0xC0) == 0x80)
+        {
+            lead--;
+        }
+
+        if (lead < 0 || bytes.Length - lead > 4)
+        {
+            return bytes.Length;
+        }
+
+        var b = bytes[lead];
+        var need = b switch
+        {
+            < 0x80 => 1,
+            >= 0xC2 and <= 0xDF => 2,
+            >= 0xE0 and <= 0xEF => 3,
+            >= 0xF0 and <= 0xF4 => 4,
+            _ => 1,
+        };
+        return lead + need > bytes.Length ? lead : bytes.Length;
+    }
+
     /// <summary>前 100 个码点，超出时以 "…" 结尾（21.6）。</summary>
     public static string NotificationPreview(string text)
     {

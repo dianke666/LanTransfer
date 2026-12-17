@@ -15,7 +15,7 @@ public sealed class FileNamePropertyTests
     /// <summary>Property 17 的输出约束。</summary>
     private static bool SatisfiesConstraints(string r, FsProfile profile) =>
         r.Length > 0 && r is not "." and not ".." && !Gens.HasUnpairedSurrogate(r) &&
-        !r.Any(c => Illegal.Contains(c, StringComparison.Ordinal) || c <= 0x1F || c == 0x7F) && NameText.Fits(r, profile) &&
+        !r.Any(c => Illegal.Contains(c, StringComparison.Ordinal) || c <= 0x1F || c == 0x7F || FileNameSanitizer.IsBidiControl(c)) && NameText.Fits(r, profile) &&
         (profile != FsProfile.Windows || (!r.EndsWith(' ') && !r.EndsWith('.') && !NameText.IsReserved(r)));
 
     private static readonly Gen<string> Alnum =

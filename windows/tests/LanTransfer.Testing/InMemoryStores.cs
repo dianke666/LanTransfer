@@ -198,6 +198,11 @@ public sealed class InMemoryDatabase(Func<long>? wallMs = null)
 
 public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
 {
+    private long _bodyBytesRead;
+
+    /// <summary>List 与 LoadTexts 返回的文字正文字节数合计，供测试检查启动恢复读了多少正文（RV-M3）。</summary>
+    public long BodyBytesRead => Interlocked.Read(ref _bodyBytesRead);
+
     private StoreResult Write(string op, Func<StoreResult> block)
     {
         if (db.FailWrites(op))
@@ -250,7 +255,7 @@ public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
         return new StoreResult.Ok();
     });
 
-    public ListResult<HistoryRecord> List(int limit = 10_000)
+    public ListResult<HistoryRecord> List(int limit = 10_000, int textPrefixBytes = int.MaxValue)
     {
         if (db.FailReads)
         {
@@ -260,14 +265,48 @@ public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
         lock (db.Gate)
         {
             var all = new List<HistoryRecord>();
-            all.AddRange(db.Texts.Values.Select(t => new HistoryRecord.Text(t)));
+            all.AddRange(db.Texts.Values.Select(t => t.TextUtf8.Length <= textPrefixBytes
+                ? new HistoryRecord.Text(t)
+                : new HistoryRecord.Text(t with { TextUtf8 = Bytes.Of(t.TextUtf8.Span[..Math.Max(textPrefixBytes, 0)].ToArray()) }, t.TextUtf8.Length)));
             foreach (var t in db.Tasks.Values)
             {
                 all.AddRange(t.Files.Select(f => new HistoryRecord.File(new FileRecord(f, t.Peer, t.PeerName, t.Direction, t.RecordedAt, t.State, t.Interrupt))));
             }
 
             // 与正式存储一致（D5）：取最新的 limit 条，按记录时间、再按插入顺序升序返回
-            return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(all.OrderBy(r => r.RecordedAt.UtcMs).ThenBy(r => r.Seq).TakeLast(limit)));
+            var items = all.OrderBy(r => r.RecordedAt.UtcMs).ThenBy(r => r.Seq).TakeLast(limit).ToList();
+            Interlocked.Add(ref _bodyBytesRead, items.OfType<HistoryRecord.Text>().Sum(t => (long)t.Record.TextUtf8.Length));
+            return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(items));
+        }
+    }
+
+    public ListResult<TextHeader> ListTextHeaders(int limit = 10_000)
+    {
+        if (db.FailReads)
+        {
+            return new ListResult<TextHeader>.Failed("injected failure");
+        }
+
+        lock (db.Gate)
+        {
+            var newest = db.Texts.Values.OrderBy(t => t.RecordedAt.UtcMs).ThenBy(t => t.Seq).TakeLast(limit);
+            return new ListResult<TextHeader>.Ok(new ValueList<TextHeader>(newest.Select(t => new TextHeader(t.Seq, t.Peer, t.Direction, t.Status, t.TextUtf8.Length))));
+        }
+    }
+
+    public ListResult<TextRecord> LoadTexts(IReadOnlyList<long> seqs)
+    {
+        if (db.FailReads)
+        {
+            return new ListResult<TextRecord>.Failed("injected failure");
+        }
+
+        lock (db.Gate)
+        {
+            var wanted = seqs.ToHashSet();
+            var found = db.Texts.Values.Where(t => wanted.Contains(t.Seq)).ToList();
+            Interlocked.Add(ref _bodyBytesRead, found.Sum(t => (long)t.TextUtf8.Length));
+            return new ListResult<TextRecord>.Ok(new ValueList<TextRecord>(found));
         }
     }
 

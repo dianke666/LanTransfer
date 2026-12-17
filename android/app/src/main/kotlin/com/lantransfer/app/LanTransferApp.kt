@@ -15,6 +15,7 @@ import com.lantransfer.app.platform.AndroidSharedFileCopies
 import com.lantransfer.app.platform.AndroidTransport
 import com.lantransfer.app.platform.ContentResolverSourceFiles
 import com.lantransfer.app.platform.DataStoreSettingsStore
+import com.lantransfer.app.platform.providerCall
 import com.lantransfer.app.platform.KeystoreIdentityStore
 import com.lantransfer.app.platform.ProcessLifecycleAppLifecycle
 import com.lantransfer.app.platform.SecureRandomRng
@@ -103,6 +104,12 @@ class LanTransferApp : Application() {
 
     /** 正在复制、还没放进待发送列表的分享副本的子目录名（AU-L11），只在 [sourceGrantLock] 内访问。 */
     private val copiesInFlight = HashSet<String>()
+
+    /**
+     * 正在添加的批次中已持久化读权限、但还没放进待发送列表的原 URI（RV-D9），计入 [referencedSources]，只在 [sourceGrantLock] 内访问。
+     * 同一批中另有文件在锁外复制时，其他线程释放未使用的授权，不会把它们当作没人用的授权释放掉。
+     */
+    private val grantsInFlight = ArrayList<String>()
 
     /** 每个对端进行中的那次发送所发出的文件（AU-D10），只在 [sourceGrantLock] 内修改。 */
     private val sendingSources = ConcurrentHashMap<DeviceId, List<SourceRef>>()
@@ -376,6 +383,7 @@ class LanTransferApp : Application() {
         if (uris.isEmpty()) return AddSourcesResult(tooMany = false, temporaryCount = 0)
         val refs = arrayOfNulls<SourceRef>(uris.size)
         val toCopy = ArrayList<Pair<Int, String>>()
+        val persistedHere = ArrayList<String>()
         synchronized(sourceGrantLock) {
             if (pendingFiles[peer].orEmpty().size + uris.size > PendingListRules.MAX_FILES) {
                 return AddSourcesResult(tooMany = true, temporaryCount = 0)
@@ -391,6 +399,8 @@ class LanTransferApp : Application() {
                 if (persisted) {
                     count++
                     refs[i] = SourceRef(uri.toString())
+                    grantsInFlight += uri.toString()
+                    persistedHere += uri.toString()
                 } else {
                     // 每个副本一个随机命名的子目录：保留原文件名（对端看到的名称），同名文件互不覆盖
                     val dirName = Bytes16.of(SecureRandomRng.nextBytes(16)).toHex()
@@ -403,8 +413,10 @@ class LanTransferApp : Application() {
         try {
             for ((i, dirName) in toCopy) {
                 val original = SourceRef(uris[i].toString())
-                val copy = sourceFiles.describe(original)?.takeIf { !it.isDirectory }?.let { meta ->
-                    sharedCopies.copy(uris[i], meta.name, meta.size, dirName)
+                // RV-L3：读取名称和大小同样经分享方的提供方，限时进行
+                val meta = providerCall(AndroidSharedFileCopies.PROVIDER_CALL_TIMEOUT_MS) { sourceFiles.describe(original) }
+                val copy = meta?.takeIf { !it.isDirectory }?.let { m ->
+                    sharedCopies.copy(uris[i], m.name, m.size, dirName)
                 }
                 refs[i] = copy ?: original.also { temporary++ }
             }
@@ -427,7 +439,11 @@ class LanTransferApp : Application() {
                 }
             }
         } finally {
-            synchronized(sourceGrantLock) { toCopy.forEach { copiesInFlight -= it.second } }
+            synchronized(sourceGrantLock) {
+                toCopy.forEach { copiesInFlight -= it.second }
+                // 已放进列表的由列表引用；没放进去时（超出数量上限）不再登记，随后的清理照常释放
+                persistedHere.forEach { grantsInFlight.remove(it) }
+            }
         }
         return AddSourcesResult(tooMany = false, temporaryCount = temporary)
     }
@@ -476,6 +492,7 @@ class LanTransferApp : Application() {
             .forEach { v -> v.task.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
         pendingFiles.values.forEach { list -> list.forEach { keep += it.value } }
         sendingSources.values.forEach { list -> list.forEach { keep += it.value } }
+        keep += grantsInFlight
         return keep
     }
 

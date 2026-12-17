@@ -7,6 +7,7 @@ import com.lantransfer.domain.FileState
 import com.lantransfer.domain.InterruptReason
 import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.TaskState
+import com.lantransfer.engine.ports.CommitResult
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
 import com.lantransfer.protocol.FileChunk
@@ -32,6 +33,7 @@ import io.kotest.matchers.maps.shouldBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -156,7 +158,7 @@ class FileTransferEngineTest : FunSpec({
             runTest {
                 val w = XferWorld(this)
                 runCurrent()
-                val limit = FileTransferEngine.MAX_ACTIVE_RECEIVES_PER_PEER
+                val limit = FileTransferEngine.MAX_UNFINISHED_RECEIVES_PER_PEER
                 val ids = (0 until limit).map { i -> sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))) }
                 for (id in ids) w.b.awaitState(id, TaskState.AWAITING_USER)
                 val extra = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("extra", 10))))
@@ -165,6 +167,47 @@ class FileTransferEngineTest : FunSpec({
                 w.b.store.get(extra) shouldBe null
                 // 处理掉一个之后又可以接收新的 Offer
                 w.b.engine.reject(ids[0])
+                runCurrent()
+                val next = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("next", 10))))
+                w.b.awaitState(next, TaskState.AWAITING_USER)
+            }
+        }
+
+        test("RV-M2：已中断的接收任务计入每个对端的上限") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                val big = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("big", 8_000_000))))
+                w.b.engine.tasks.first { l -> l.any { it.id == big && it.task.files[0].persisted > 0 } }
+                w.cut()
+                w.b.awaitState(big, TaskState.INTERRUPTED)
+                w.b.d.trust.setAutoAccept(w.a.d.id, false)
+                val ids = (1 until FileTransferEngine.MAX_UNFINISHED_RECEIVES_PER_PEER).map { i -> sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10)))) }
+                for (id in ids) w.b.awaitState(id, TaskState.AWAITING_USER)
+                val extra = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("extra", 10))))
+                w.a.awaitState(extra, TaskState.REJECTED)
+                w.b.state(extra) shouldBe null
+                w.b.store.get(extra) shouldBe null
+            }
+        }
+
+        test("RV-M2：每个对端每分钟最多新建 30 个接收任务，发完立即取消也计数") {
+            runTest {
+                val w = XferWorld(this)
+                runCurrent()
+                repeat(FileTransferEngine.MAX_NEW_RECEIVES_PER_WINDOW) { i ->
+                    val id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("f$i", 10))))
+                    w.b.awaitState(id, TaskState.AWAITING_USER)
+                    w.a.engine.cancel(id)
+                    w.b.awaitState(id, TaskState.PEER_CANCELLED)
+                }
+                val extra = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("extra", 10))))
+                w.a.awaitState(extra, TaskState.REJECTED)
+                w.b.state(extra) shouldBe null
+                w.b.store.get(extra) shouldBe null
+                // 一分钟之后又可以接收
+                testScheduler.advanceTimeBy(FileTransferEngine.NEW_RECEIVE_WINDOW_MS)
                 runCurrent()
                 val next = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("next", 10))))
                 w.b.awaitState(next, TaskState.AWAITING_USER)
@@ -218,6 +261,48 @@ class FileTransferEngineTest : FunSpec({
     }
 
     context("取消、失败与中断（14.7、17.2、17.3、17.6、18.2、18.3、18.7）") {
+        test("RV-D4：选定名称之后该名称被占用，改用最小的序号；名称查询与改名结果不一致时不空转") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                // 1) 选定 a.txt 之后、改名之前，另一个来源占用了 a.txt：改用 a (1).txt，不跳到 a (2).txt
+                var armed = true
+                w.b.hooks.beforeCommit = { if (armed) { armed = false; w.b.storage.putFile(DirRef.Default, "a.txt", Bytes.of(byteArrayOf(1))) } }
+                val first = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("a.txt", 100))))
+                w.b.awaitState(first, TaskState.COMPLETED)
+                w.b.task(first).files.single().finalName shouldBe "a (1).txt"
+                // 2) exists 总说名称可用、改名却总说被占用：逐个换序号，不在同一个名称上重试 256 次
+                w.b.hooks.beforeCommit = null
+                val tried = mutableListOf<String>()
+                w.b.hooks.existsOverride = { false }
+                w.b.hooks.commitAsOverride = { name -> tried += name; if (name == "b (3).txt") null else CommitResult.NameTaken }
+                val second = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("b.txt", 100))))
+                w.b.awaitState(second, TaskState.COMPLETED)
+                tried shouldBe listOf("b.txt", "b (1).txt", "b (2).txt", "b (3).txt")
+                w.b.task(second).files.single().finalName shouldBe "b (3).txt"
+            }
+        }
+
+        test("RV-D3：校验期间本机取消，文件不再提交，接收目录中没有这个文件") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                var id: TransferId? = null
+                var armed = true
+                // 写盘协程已校验通过、正在选定最终名称时，用户取消
+                w.b.hooks.beforeExists = { if (armed) { armed = false; w.b.engine.cancel(id!!) } }
+                id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("a.txt", 1_000))))
+                w.b.awaitState(id, TaskState.CANCELLED)
+                w.a.awaitState(id, TaskState.PEER_CANCELLED)
+                runCurrent()
+                w.b.storage.filesIn(DirRef.Default).keys shouldBe emptySet()
+                w.b.storage.tempRefs shouldBe emptyList()
+                w.b.task(id).files.single().state shouldNotBe FileState.COMPLETED
+            }
+        }
+
         test("发送方在传输中取消：本机 CANCELLED，对方 PEER_CANCELLED 并删除未完成文件的临时文件") {
             runTest {
                 val w = XferWorld(this)

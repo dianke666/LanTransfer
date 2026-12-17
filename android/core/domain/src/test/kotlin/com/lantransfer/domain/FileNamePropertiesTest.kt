@@ -22,7 +22,7 @@ private const val ILLEGAL = "\\/:*?\"<>|"
 /** Property 17 的输出约束。 */
 private fun satisfiesConstraints(r: String, profile: FsProfile): Boolean =
     r.isNotEmpty() && r != "." && r != ".." && !r.hasUnpairedSurrogate() &&
-        r.none { it in ILLEGAL || it.code <= 0x1F || it.code == 0x7F } && NameText.fits(r, profile) &&
+        r.none { it in ILLEGAL || it.code <= 0x1F || it.code == 0x7F || FileNameSanitizer.isBidiControl(it) } && NameText.fits(r, profile) &&
         (profile != FsProfile.WINDOWS || (!r.endsWith(" ") && !r.endsWith(".") && !NameText.isReserved(r)))
 
 private fun alnum(range: IntRange, chars: String = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"): Arb<String> =

@@ -596,6 +596,32 @@ public sealed class TransitionTableTests
     }
 
     [Fact]
+    public void RV_D5_an_unfinished_receive_file_that_gets_skip_is_treated_as_read_failed_and_its_temp_deleted()
+    {
+        var t = Tr(Receiving(), Chunk(0, 40)).State;
+        t = Tr(t, new Te.Disconnected(InterruptReason.PeerClosed)).State;
+        t = Tr(t, new Te.ResumeRequested()).State;
+
+        // 发送方读取失败的 FILE_READ_FAILED 因断开没有送达，续传计划对它给出 SKIP
+        var st = Tr(t, new Te.ResumePlanned(new ValueList<ResumePlanEntry>([new ResumePlanEntry(0, ResumeAction.Skip, 0), new ResumePlanEntry(1, ResumeAction.Continue, 0)])));
+        Assert.Equal(FileState.ReadFailed, st.State.Files[0].State);
+        Assert.Contains(new Tf.DeleteTemp(0), st.Effects);
+        Assert.Equal(TaskState.Running, st.State.State);
+    }
+
+    [Fact]
+    public void RV_L1_a_completed_file_is_neither_deleted_nor_changed_by_restart()
+    {
+        var t = Tr(Tr(Receiving(), Chunk(0, 100)).State, End(0)).State;
+        t = Tr(t, new Te.VerifyDone(0, CommittedAs("a.txt"))).State;
+        t = Tr(t, new Te.Disconnected(InterruptReason.PeerClosed)).State;
+        t = Tr(t, new Te.ResumeRequested()).State;
+        var st = Tr(t, new Te.ResumePlanned(new ValueList<ResumePlanEntry>([new ResumePlanEntry(0, ResumeAction.Restart, 0, 200, 9), new ResumePlanEntry(1, ResumeAction.Continue, 0)])));
+        Assert.Equal(t.Files[0], st.State.Files[0]);
+        Assert.DoesNotContain(new Tf.DeleteTemp(0), st.Effects);
+    }
+
+    [Fact]
     public void File_Restart_WhenSourceChanged()
     {
         var t = Tr(Receiving(), Chunk(0, 40)).State;

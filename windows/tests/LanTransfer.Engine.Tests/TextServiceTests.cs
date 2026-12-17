@@ -490,6 +490,25 @@ public sealed class TextServiceTests
     }
 
     [Fact]
+    public async Task RV_M3_restore_reads_only_the_bodies_it_keeps_not_all_of_them()
+    {
+        var w = new TextWorld();
+        var half = new string('a', (512 * 1024) - 1);
+        for (var i = 0; i < 40; i++)
+        {
+            w.A.History.AppendText(new TextRecord(0, w.B.D.Id, "B", TextKit.MessageIdOf(100 + i), Direction.Receive, Bytes.Of(Utf8(half + (char)('A' + (i % 26)))), 1_000, new RecordTime(1_000, 480), TextStatus.Received));
+        }
+
+        await w.A.Service.RestoreOnStartupAsync();
+
+        // 8 条 512 Ki 码元的正文正好是 4 Mi 码元上限，保留最新的 8 条
+        Assert.Equal(Enumerable.Range(32, 8).Select(i => (char)('A' + (i % 26))), w.A.Items(w.B.D).Select(i => i.Body[^1]));
+
+        // 全部正文共 20 MiB；分批读取，取满上限后停止
+        Assert.True(w.A.History.BodyBytesRead <= 8L * 1024 * 1024, $"read {w.A.History.BodyBytesRead} bytes");
+    }
+
+    [Fact]
     public async Task Restore_DeliveredRecordsAreNotKeptInOutgoing_FailedStillRetriable()
     {
         var w = new TextWorld();

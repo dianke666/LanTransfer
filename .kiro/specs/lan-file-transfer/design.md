@@ -824,7 +824,7 @@ class EngineHost(/* 组装下列服务 */) {               // Android 前台服�
     suspend fun shutdownNetworking(reason: CloseReason)   // 关闭全部 Session、停止发现和监听（21.4, 21.9）
 }
 sealed interface Target {
-    data class Device(val id: DeviceId) : Target              // 地址取设备列表；不在列表中时取 TrustStore 记录的最近成功地址
+    data class Device(val id: DeviceId) : Target              // 可信设备先试 TrustStore 记录的最近成功地址，再试发现公告的地址（AU-L17）
     data class Address(val ip: Ipv4, val port: Int) : Target  // 手动连接
     data class Qr(val payload: QrPayload) : Target            // 候选地址逐个尝试，每个 5 s（8.5）
 }
@@ -846,6 +846,7 @@ sealed interface OpenFailure {
 ```
 
 - 时间预算：Device/Address 目标从调用起共用一个 10 s 截止时间，覆盖 TCP、前导、握手和 SESSION_RESULT（6.5、7.11、9.8、14.10、17.10）；Qr 目标每个候选地址 5 s。前导阶段超时报 `NoVersionResponse`（24.9）。
+- 可信设备有两个候选地址时（AU-L17）：非最后一个地址的 TCP、前导和握手最多用剩余预算的一半；认证对方之后，等待 SESSION_RESULT 用总截止时间（RV-D7）。尚未认证对方、失败为不可达、拒绝、超时、不是本协议（`NoVersionResponse`、`ProtocolError`）、版本不兼容、不在本地网络或连到本机（`SelfConnection`）时换下一个地址（RV-D6）；认证之后的结果（如公钥不一致）直接返回。
 - 同一对端的并发 open 合并为同一个 `Deferred` / `Task`；双方同时发起时按 C1.11 去重，结果只注册 1 个 Session。
 - 握手中对方出示的设备 ID 等于本机时报 `SelfConnection`（6.9）。可信设备名称与保存的不同时，在认证完成后更新 TrustStore（9.6）。
 - 注册前再次确认信任：接收方处理 intent = SESSION、发起方收到 `SESSION_RESULT(ACCEPTED)` 时，注册 Session 之前再读一次 TrustStore。信任已删除或公钥不一致时不注册；发起方此时以 `SESSION_CLOSE(UNPAIRED)` 关闭并报 `Unreachable`。
@@ -924,6 +925,8 @@ class FileTransferEngine(sessions: SessionManager, storage: ReceiveStorage, sour
 - **FileSender**：每个任务一个协程。按 64 KiB 读源文件，放入容量为 2 的 `ChunkSource`，由写循环拉取；保证未确认数据 ≤ 4 MiB；增量计算 SHA‑256；每个文件发完 FILE_END 后，等到 FILE_RESULT 再开始下一个文件（14.6）。读取失败时发送 FILE_READ_FAILED 并继续下一个文件（14.7）。每个任务的内存约为 2 × 64 KiB 加上哈希状态。
 - **FileReceiver**：接受时把当前 Receive_Directory 固定到该任务上（16.3），写第一个字节之前创建目录（16.14），创建失败时回复 `CANNOT_SAVE`（16.15）。读循环把 FILE_CHUNK 放进该任务的写盘通道，通道容量就是 4 MiB 窗口；超出窗口视为协议错误。所以读循环从不阻塞，每个任务的缓冲不超过 4 MiB（25.3、25.5）。写盘协程负责写入、增量哈希和回复 FILE_ACK。收到 FILE_END 后依次执行：`flushSync` → 校验长度和哈希 → `FileNameSanitizer`（时间取该文件开始接收的时刻）→ `ReceiveStorage.commit` → 回复 COMPLETED。校验失败时删除临时文件并回复 CHECKSUM_FAILED（17.2）；写入失败时回复 WRITE_FAILED，任务标为“已中断”（17.6）。
 - **Offer 计时**：接收方 60 s，发送方保底 65 s（15.4）。等待响应期间 Session 断开时，任务结束为“连接已断开”（15.8）。
+- **Offer 上限（AU-M4、RV-M2）**：同一对端未结束（等待确认、传输中、已中断、续传中）的接收任务最多 16 个；同一对端每 60 s 最多新建 30 个接收任务。超出时回复 `FILE_OFFER_REPLY(REJECT)`，不建任务、不写库。预检拒绝（NO_SPACE、CANNOT_SAVE）按“对端 + 原因”每 60 s 只记录 1 个任务。
+- **提交（AU-D17、RV-D3、RV-D4）**：校验通过后，写盘协程先选定最终名称，经 actor 写进任务记录并保存，再调用 `commitAs`；任务已结束时 actor 拒绝，文件不再提交。名称被占用时记下它，按 16.11 重新取最小可用的序号，最多 256 次。提交失败时清除记录的最终名称（RV-D2）。
 - **ResumeCoordinator**：按 C1.13 交换 RESUME_STATE 和 RESUME_PLAN（由 `ResumePlanner` 生成）。继续之前，两端各自从磁盘重新计算 `[0, start)` 的哈希，界面显示“正在校验已传输部分”。10 s 连接预算（17.10）只约束重新建立 Session；Session 建立之后，等待对方下一条续传消息（RESUME_STATE / RESUME_PLAN）的时限为 30 s，发送方等待 RESUME_STATE 时按接收方待重算的字节数（按 16 MiB/s 估算）延长；本机重算哈希期间不计时，续传被中止时取消重算。接收方在上一次写盘协程结束（其迟到的提交结果已记录）之后才读取文件列表；临时文件长度与写盘协程结束时一致时直接复用当时的哈希状态，不再从头重算。超时后任务回到 INTERRUPTED 并保留临时文件。
 - **TempFileJanitor**：启动时运行一次，之后每小时一次，用 `TempFileSelector` 选出要删除的临时文件（17.7）；同时清理已结束任务留下的“以 .txt 文件发送”缓存文件。
 - **PendingCancelDelivery**：与某对端的 Session 进入 Active 后 2 s 内，发出 `pending_cancel` 表中属于该对端的取消通知，发出后删除对应行（18.9）。
@@ -996,6 +999,9 @@ interface ReceiveStorage {
     fun openRead(temp: TempRef): ReadResult<ChunkReader>           // 续传时重新计算哈希
     fun length(temp: TempRef): Long?                               // null = 不存在 → RESUME_STATE 报 NONE
     fun commit(temp: TempRef, sanitizedName: String): CommitResult  // Ok(finalName, fullPath) | Failed；内部做重名处理和不覆盖重命名
+    fun commitAs(temp: TempRef, finalName: String): CommitResult   // 按引擎选定的名称不覆盖地改名；名称已被占用 → NameTaken（AU-D17）
+    fun findCommitted(dir: DirRef, finalName: String): CommittedFile?   // 续传时按记录的最终名称找回已提交的文件（AU-D17）
+    fun committedTemp(temp: TempRef): CommittedFile?               // 临时文件本身已提交为最终文件时（MediaStore）的实际名称与长度，其他为 null（RV-D1）
     fun delete(temp: TempRef): Boolean
     fun listTemps(): List<TempInfo>                                // 供 TempFileJanitor 使用
 }
@@ -1032,7 +1038,9 @@ interface HistoryStore {                               // 所有方法返回 Sto
     fun appendText(r: TextRecord): StoreResult
     fun updateTextStatus(id: MessageId, peer: DeviceId, s: TextStatus): StoreResult   // 每条消息只保留 1 条记录（20.7）
     fun upsertFile(r: FileRecord): StoreResult
-    fun list(limit: Int = 10_000): ListResult<HistoryRecord>       // 按记录时间、再按插入顺序排序（20.2）
+    fun list(limit: Int = 10_000, textPrefixBytes: Int = Int.MAX_VALUE): ListResult<HistoryRecord>   // 按记录时间、再按插入顺序排序（20.2）；传输记录页只取正文前缀（RV-M4）
+    fun listTextHeaders(limit: Int = 10_000): ListResult<TextHeader>   // 文字记录的摘要与正文字节数，不读正文（RV-M3，启动恢复用）
+    fun loadTexts(seqs: List<Long>): ListResult<TextRecord>        // 按 seq 读取文字记录（RV-M3、RV-M4）
     fun delete(id: RecordId): StoreResult                          // 删除一条文字记录
     fun deleteFileRecord(id: TransferId, index: Int): StoreResult  // 删除一条文件记录；任务没有剩余文件行时一并删除任务行（20.4, 20.10）
     fun clearAll(): StoreResult                                    // 删除全部文字、任务和文件行（20.5）；调用前由引擎放弃全部未结束任务
@@ -1870,7 +1878,7 @@ stateDiagram-v2
 
 ### Property 17: 文件名处理的输出约束与幂等
 
-对任意字符串 n（含空串、纯路径成分、控制字符、Unpaired_Surrogate、保留名和超长名）、任意 profile 和 now，`r = sanitize(n)` 非空、不为 "." 或 ".."、不含 `\ / : * ? " < > |`、U+0000–U+001F 和 U+007F、不超过该 profile 的长度上限；WINDOWS 下 r 还不以空格或 "." 结尾、不满足保留名条件；且对任意 now′，`sanitize(r) == r`。
+对任意字符串 n（含空串、纯路径成分、控制字符、Unpaired_Surrogate、保留名和超长名）、任意 profile 和 now，`r = sanitize(n)` 非空、不为 "." 或 ".."、不含 `\ / : * ? " < > |`、U+0000–U+001F、U+007F 和双向控制字符（16.5）、不超过该 profile 的长度上限；WINDOWS 下 r 还不以空格或 "." 结尾、不满足保留名条件；且对任意 now′，`sanitize(r) == r`。
 
 **Validates: Requirements 16.4, 16.5, 16.6, 16.7, 16.8, 16.9, 16.10**
 

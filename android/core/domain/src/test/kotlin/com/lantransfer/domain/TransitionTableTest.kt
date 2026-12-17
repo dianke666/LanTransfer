@@ -512,6 +512,27 @@ class TransitionTableTest : FunSpec({
             st.effects shouldContain TransferEffect.StartFile(0, 100)
         }
 
+        test("RV-D5：接收方未完成的文件收到 SKIP 时按读取失败处理，删除临时文件，不记为已完成") {
+            var t = tr(receiving, chunk(0, 40)).state
+            t = tr(t, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED)).state
+            t = tr(t, TransferEvent.ResumeRequested).state
+            // 发送方读取失败的 FILE_READ_FAILED 因断开没有送达，续传计划对它给出 SKIP
+            val st = tr(t, TransferEvent.ResumePlanned(listOf(ResumePlanEntry(0, ResumeAction.SKIP, 0), ResumePlanEntry(1, ResumeAction.CONTINUE, 0))))
+            st.state.files[0].state shouldBe FileState.READ_FAILED
+            st.effects.contains(TransferEffect.DeleteTemp(0)) shouldBe true
+            st.state.state shouldBe TaskState.RUNNING
+        }
+
+        test("RV-L1：已完成的文件收到 RESTART 时不删除文件、记录不变") {
+            var t = tr(tr(receiving, chunk(0, 100)).state, end(0)).state
+            t = tr(t, TransferEvent.VerifyDone(0, committed("a.txt"))).state
+            t = tr(t, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED)).state
+            t = tr(t, TransferEvent.ResumeRequested).state
+            val st = tr(t, TransferEvent.ResumePlanned(listOf(ResumePlanEntry(0, ResumeAction.RESTART, 0, 200, 9), ResumePlanEntry(1, ResumeAction.CONTINUE, 0))))
+            st.state.files[0] shouldBe t.files[0]
+            st.effects.contains(TransferEffect.DeleteTemp(0)) shouldBe false
+        }
+
         test("续传 RESTART：源文件变化时丢弃临时文件、从第 0 字节重新传输（17.5）") {
             var t = tr(receiving, chunk(0, 40)).state
             t = tr(t, TransferEvent.Disconnected(InterruptReason.PEER_CLOSED)).state

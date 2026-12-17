@@ -71,6 +71,71 @@ class AndroidAppStorageAndUiTest {
     }
 
     @Test
+    fun roomHistoryStore_textHeadersCarryByteLengths_andLoadTextsReadsBodiesBySeq() {
+        // RV-M3：启动恢复先读摘要（不含正文），再按 seq 分批读正文
+        val peer = DeviceId(Bytes16.of(ByteArray(16) { 3 }))
+        val bodies = listOf("a", "中文", "\uD83D\uDE00x")
+        bodies.forEachIndexed { i, body ->
+            val send = i % 2 == 1
+            val rec = TextRecord(
+                seq = 0L,
+                peer = peer,
+                peerName = "P",
+                messageId = MessageId(Bytes16.of(ByteArray(16) { (50 + i).toByte() })),
+                direction = if (send) Direction.SEND else Direction.RECEIVE,
+                textUtf8 = Bytes.of(body.toByteArray(Charsets.UTF_8)),
+                sentAtUtcMs = 1_000L + i,
+                recordedAt = RecordTime(1_000L + i, 480),
+                status = if (send) TextStatus.FAILED else TextStatus.RECEIVED,
+            )
+            assertEquals(StoreResult.Ok, historyStore.appendText(rec))
+        }
+        val all = (historyStore.listTextHeaders(10) as ListResult.Ok).items
+        assertEquals(listOf(1L, 6L, 5L), all.map { it.byteLength })
+        assertEquals(listOf(Direction.RECEIVE, Direction.SEND, Direction.RECEIVE), all.map { it.direction })
+        assertEquals(TextStatus.FAILED, all[1].status)
+        assertEquals(peer, all[0].peer)
+        // limit 取最新的若干条，仍按时间升序
+        assertEquals(all.drop(1).map { it.seq }, (historyStore.listTextHeaders(2) as ListResult.Ok).items.map { it.seq })
+        // 超过 500 个 seq 时分批查询；不存在的 seq 跳过
+        val seqs = all.map { it.seq } + (1_000_000L until 1_000_600L)
+        val loaded = (historyStore.loadTexts(seqs) as ListResult.Ok).items
+        assertEquals(bodies.toSet(), loaded.map { it.textUtf8.toByteArray().decodeToString() }.toSet())
+    }
+
+    @Test
+    fun roomHistoryStore_listWithTextPrefix_returnsOnlyThePrefixAndTheFullLength() {
+        // RV-M4：传输记录页只读正文前缀
+        val peer = DeviceId(Bytes16.of(ByteArray(16) { 4 }))
+        val big = "中".repeat(100_000).toByteArray(Charsets.UTF_8)
+        val small = "短".toByteArray(Charsets.UTF_8)
+        listOf(big, small).forEachIndexed { i, body ->
+            val rec = TextRecord(
+                seq = 0L,
+                peer = peer,
+                peerName = "P",
+                messageId = MessageId(Bytes16.of(ByteArray(16) { (60 + i).toByte() })),
+                direction = Direction.RECEIVE,
+                textUtf8 = Bytes.of(body),
+                sentAtUtcMs = 1_000L + i,
+                recordedAt = RecordTime(1_000L + i, 480),
+                status = TextStatus.RECEIVED,
+            )
+            assertEquals(StoreResult.Ok, historyStore.appendText(rec))
+        }
+        val texts = (historyStore.list(10_000, 1024) as ListResult.Ok).items.filterIsInstance<HistoryRecord.Text>()
+        assertEquals(1024, texts[0].record.textUtf8.size)
+        assertEquals(big.size.toLong(), texts[0].truncatedFrom)
+        assertTrue(texts[0].record.textUtf8.toByteArray().contentEquals(big.copyOf(1024)))
+        assertNull(texts[1].truncatedFrom)
+        assertTrue(texts[1].record.textUtf8.toByteArray().contentEquals(small))
+        // 默认仍返回完整正文
+        val full = (historyStore.list() as ListResult.Ok).items.filterIsInstance<HistoryRecord.Text>()
+        assertEquals(big.size, full[0].record.textUtf8.size)
+        assertNull(full[0].truncatedFrom)
+    }
+
+    @Test
     fun roomTrustAndHistoryStore_roundTripAndClearAllRules() {
         val peer = DeviceId(Bytes16.of(ByteArray(16) { (it + 1).toByte() }))
         val pub = Bytes.of(ByteArray(32) { (it + 2).toByte() })

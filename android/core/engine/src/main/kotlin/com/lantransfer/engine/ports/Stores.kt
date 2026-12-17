@@ -76,7 +76,8 @@ sealed interface HistoryRecord {
     val recordedAt: RecordTime
     val seq: Long
 
-    data class Text(val record: TextRecord) : HistoryRecord {
+    /** [truncatedFrom]：正文只返回了前缀时（list 的 textPrefixBytes，RV-M4）为完整正文的字节数，否则为 null。 */
+    data class Text(val record: TextRecord, val truncatedFrom: Long? = null) : HistoryRecord {
         override val recordedAt: RecordTime get() = record.recordedAt
         override val seq: Long get() = record.seq
     }
@@ -131,8 +132,21 @@ interface HistoryStore {
     /** 插入或更新一个文件行；已存在的行保留原来的 seq。所属任务行不存在时一并创建。 */
     fun upsertFile(r: FileRecord): StoreResult
 
-    /** 按记录时间、再按插入顺序排序，最多 [limit] 条（20.2）。 */
-    fun list(limit: Int = 10_000): ListResult<HistoryRecord>
+    /**
+     * 按记录时间、再按插入顺序排序，最多 [limit] 条（20.2）。
+     * 文字正文最多返回 [textPrefixBytes] 个字节（RV-M4，传输记录页用）：更长时只返回前缀，可能截断在多字节字符中间，
+     * 并在 [HistoryRecord.Text.truncatedFrom] 给出完整的字节数。
+     */
+    fun list(limit: Int = 10_000, textPrefixBytes: Int = Int.MAX_VALUE): ListResult<HistoryRecord>
+
+    /**
+     * 最新的 [limit] 条文字记录的摘要（不含正文），按记录时间、再按插入顺序升序（RV-M3）。
+     * 启动恢复只需要其中一部分正文：先读摘要，再用 [loadTexts] 分批读需要的正文，不一次读入全部正文。
+     */
+    fun listTextHeaders(limit: Int = 10_000): ListResult<TextHeader>
+
+    /** 按 seq 读取文字记录（含正文）；不存在的跳过，返回顺序不限（RV-M3）。 */
+    fun loadTexts(seqs: List<Long>): ListResult<TextRecord>
 
     /** 删除一条文字记录（20.4）。 */
     fun delete(id: RecordId): StoreResult
@@ -143,6 +157,9 @@ interface HistoryStore {
     /** 删除全部文字、任务和文件行（20.5），不动 trusted_device、pending_cancel 和 next_history_seq。 */
     fun clearAll(): StoreResult
 }
+
+/** 文字记录的摘要（RV-M3）：[byteLength] 是正文的 UTF-8 字节数。 */
+data class TextHeader(val seq: Long, val peer: DeviceId, val direction: Direction, val status: TextStatus, val byteLength: Long)
 
 interface TaskStore {
     /** 插入或更新任务行和它的全部文件行；新文件行按 index 顺序分配 seq，已存在的行保留原 seq。 */

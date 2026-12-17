@@ -520,7 +520,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
             err => new StoreResult.Failed(err));
 
     /// <summary>最新的 <paramref name="limit"/> 条记录（按 recorded_at、seq），以从早到晚的顺序返回（20.2）。</summary>
-    public ListResult<HistoryRecord> List(int limit = 10_000) =>
+    public ListResult<HistoryRecord> List(int limit = 10_000, int textPrefixBytes = int.MaxValue) =>
         db.WithRead<ListResult<HistoryRecord>>(
             conn =>
             {
@@ -531,7 +531,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                       0 AS kind,
                       t.seq AS seq, t.recorded_at AS rec_at, t.recorded_tz AS rec_tz,
                       t.peer_id AS peer_id, t.peer_name AS peer_name, t.direction AS direction,
-                      t.message_id AS msg_id, t.text_utf8 AS text_utf8, t.sent_at AS sent_at, t.status AS text_status,
+                      t.message_id AS msg_id, substr(t.text_utf8, 1, $pre) AS text_utf8, length(t.text_utf8) AS text_len, t.sent_at AS sent_at, t.status AS text_status,
                       NULL AS transfer_id, NULL AS file_index, NULL AS original_name, NULL AS size, NULL AS mime, NULL AS mtime,
                       NULL AS file_state, NULL AS persisted, NULL AS sha256, NULL AS source_ref, NULL AS temp_ref,
                       NULL AS started_at, NULL AS last_write_at, NULL AS final_name, NULL AS full_path, NULL AS stored_ref,
@@ -542,7 +542,7 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                       1 AS kind,
                       f.seq AS seq, k.recorded_at AS rec_at, k.recorded_tz AS rec_tz,
                       k.peer_id AS peer_id, k.peer_name AS peer_name, k.direction AS direction,
-                      NULL AS msg_id, NULL AS text_utf8, NULL AS sent_at, NULL AS text_status,
+                      NULL AS msg_id, NULL AS text_utf8, NULL AS text_len, NULL AS sent_at, NULL AS text_status,
                       f.transfer_id AS transfer_id, f.file_index AS file_index, f.original_name AS original_name, f.size AS size, f.mime AS mime, f.mtime AS mtime,
                       f.state AS file_state, f.persisted AS persisted, f.sha256 AS sha256, f.source_ref AS source_ref, f.temp_ref AS temp_ref,
                       f.started_at AS started_at, f.last_write_at AS last_write_at, f.final_name AS final_name, f.full_path AS full_path, f.stored_ref AS stored_ref,
@@ -553,6 +553,9 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                     LIMIT $lim;
                     """;
                 cmd.Parameters.AddWithValue("$lim", limit);
+
+                // RV-M4：传输记录页只读正文前缀，完整正文在复制或搜索时再按 seq 读取
+                cmd.Parameters.AddWithValue("$pre", Math.Max(textPrefixBytes, 0));
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -568,7 +571,8 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                         var utf8 = Bytes.Of((byte[])r["text_utf8"]);
                         var sentAt = Convert.ToInt64(r["sent_at"], CultureInfo.InvariantCulture);
                         var st = (TextStatus)Convert.ToInt32(r["text_status"], CultureInfo.InvariantCulture);
-                        items.Add(new HistoryRecord.Text(new TextRecord(seq, peer, peerName, mid, dir, utf8, sentAt, recAt, st)));
+                        var fullLength = Convert.ToInt64(r["text_len"], CultureInfo.InvariantCulture);
+                        items.Add(new HistoryRecord.Text(new TextRecord(seq, peer, peerName, mid, dir, utf8, sentAt, recAt, st), fullLength > utf8.Length ? fullLength : null));
                     }
                     else
                     {
@@ -586,6 +590,66 @@ public sealed class SqliteHistoryStore(SqliteDatabase db) : IHistoryStore
                 return new ListResult<HistoryRecord>.Ok(new ValueList<HistoryRecord>(items));
             },
             err => new ListResult<HistoryRecord>.Failed(err));
+
+    public ListResult<TextHeader> ListTextHeaders(int limit = 10_000) =>
+        db.WithRead<ListResult<TextHeader>>(
+            conn =>
+            {
+                // 只读摘要与正文长度，不读正文（RV-M3）
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT seq, peer_id, direction, status, length(text_utf8) AS byte_length
+                    FROM text_message
+                    ORDER BY recorded_at DESC, seq DESC
+                    LIMIT $lim;
+                    """;
+                cmd.Parameters.AddWithValue("$lim", Math.Max(limit, 0));
+                var items = new List<TextHeader>();
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    items.Add(new TextHeader(
+                        r.GetInt64(0),
+                        new DeviceId(Bytes16.Of((byte[])r["peer_id"])),
+                        (Direction)r.GetInt32(2),
+                        (TextStatus)r.GetInt32(3),
+                        r.GetInt64(4)));
+                }
+
+                items.Reverse();
+                return new ListResult<TextHeader>.Ok(new ValueList<TextHeader>(items));
+            },
+            err => new ListResult<TextHeader>.Failed(err));
+
+    public ListResult<TextRecord> LoadTexts(IReadOnlyList<long> seqs) =>
+        db.WithRead<ListResult<TextRecord>>(
+            conn =>
+            {
+                var items = new List<TextRecord>();
+                foreach (var chunk in seqs.Chunk(LoadTextsChunk))
+                {
+                    using var cmd = conn.CreateCommand();
+                    var names = new List<string>(chunk.Length);
+                    for (var i = 0; i < chunk.Length; i++)
+                    {
+                        names.Add("$s" + i.ToString(CultureInfo.InvariantCulture));
+                        cmd.Parameters.AddWithValue(names[i], chunk[i]);
+                    }
+
+                    cmd.CommandText = $"SELECT seq, peer_id, message_id, direction, peer_name, text_utf8, sent_at, recorded_at, recorded_tz, status FROM text_message WHERE seq IN ({string.Join(", ", names)});";
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
+                    {
+                        items.Add(ReadText(r));
+                    }
+                }
+
+                return new ListResult<TextRecord>.Ok(new ValueList<TextRecord>(items));
+            },
+            err => new ListResult<TextRecord>.Failed(err));
+
+    /// <summary>LoadTexts 每条语句的参数个数（低于 SQLite 默认的 999 个上限）。</summary>
+    private const int LoadTextsChunk = 500;
 
     public StoreResult Delete(RecordId id) =>
         db.WithWrite<StoreResult>(

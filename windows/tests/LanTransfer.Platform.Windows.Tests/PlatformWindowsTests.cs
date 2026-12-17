@@ -524,6 +524,25 @@ public sealed class PlatformWindowsTests : IDisposable
     }
 
     [Fact]
+    public void RV_L2_disk_images_certificates_and_code_loading_types_need_confirmation()
+    {
+        // 双击即挂载的镜像、导入证书、加载代码或安装组件的类型（Outlook 一级阻止附件列表及同类）
+        foreach (var ext in new[]
+                 {
+                     ".iso", ".img", ".vhd", ".vhdx", ".der", ".p7b", ".pfx", ".p12", ".sst", ".jnlp", ".mdb", ".mde", ".accde",
+                     ".psc1", ".appcontent-ms", ".xbap", ".pyo", ".pyzw", ".vsto", ".vsix", ".ade", ".adp", ".bas", ".hlp", ".ins",
+                     ".isp", ".msh", ".ps2", ".shb", ".shs", ".vbp", ".vsmacros", ".webpnp", ".printerexport",
+                 })
+        {
+            Assert.True(ShellFileLocator.IsHighRiskExtension(ext), ext);
+        }
+
+        Assert.True(ShellFileLocator.IsHighRiskExtension(".VHDX"));
+        Assert.False(ShellFileLocator.IsHighRiskExtension(".pdf"));
+        Assert.False(ShellFileLocator.IsHighRiskExtension(".txt"));
+    }
+
+    [Fact]
     public void AU_D8_notification_text_drops_characters_xml_does_not_allow()
     {
         Assert.Equal("abc", AppNotificationNotifier.XmlSafe("a\u0001b\u0000c"));
@@ -589,6 +608,71 @@ public sealed class PlatformWindowsTests : IDisposable
     }
 
     [Fact]
+    public void RV_M3_text_headers_carry_byte_lengths_and_load_texts_reads_bodies_by_seq()
+    {
+        using var db = new SqliteDatabase(Path.Combine(_tempDir, "headers.db"), new FakeClock());
+        var history = new SqliteHistoryStore(db);
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x03, 16).ToArray()));
+        string[] bodies = ["a", "中文", "\uD83D\uDE00x"];
+        for (var i = 0; i < bodies.Length; i++)
+        {
+            var send = i % 2 == 1;
+            var rec = new TextRecord(
+                0,
+                peer,
+                "P",
+                new MessageId(Bytes16.Of(Enumerable.Repeat((byte)(50 + i), 16).ToArray())),
+                send ? Direction.Send : Direction.Receive,
+                Bytes.Of(System.Text.Encoding.UTF8.GetBytes(bodies[i])),
+                1_000 + i,
+                new RecordTime(1_000 + i, 480),
+                send ? TextStatus.Failed : TextStatus.Received);
+            Assert.IsType<StoreResult.Ok>(history.AppendText(rec));
+        }
+
+        var all = Assert.IsType<ListResult<TextHeader>.Ok>(history.ListTextHeaders(10)).Items;
+        Assert.Equal([1L, 6L, 5L], all.Select(h => h.ByteLength));
+        Assert.Equal([Direction.Receive, Direction.Send, Direction.Receive], all.Select(h => h.Direction));
+        Assert.Equal(TextStatus.Failed, all[1].Status);
+        Assert.Equal(peer, all[0].Peer);
+
+        // limit 取最新的若干条，仍按时间升序
+        Assert.Equal(all.Skip(1).Select(h => h.Seq), Assert.IsType<ListResult<TextHeader>.Ok>(history.ListTextHeaders(2)).Items.Select(h => h.Seq));
+
+        // 超过 500 个 seq 时分批查询；不存在的 seq 跳过
+        var seqs = all.Select(h => h.Seq).Concat(Enumerable.Range(1_000_000, 600).Select(i => (long)i)).ToList();
+        var loaded = Assert.IsType<ListResult<TextRecord>.Ok>(history.LoadTexts(seqs)).Items;
+        Assert.Equal(bodies.Order(StringComparer.Ordinal), loaded.Select(r => System.Text.Encoding.UTF8.GetString(r.TextUtf8.Span)).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void RV_M4_history_list_with_a_text_prefix_returns_only_the_prefix_and_the_full_length()
+    {
+        using var db = new SqliteDatabase(Path.Combine(_tempDir, "prefix.db"), new FakeClock());
+        var history = new SqliteHistoryStore(db);
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x04, 16).ToArray()));
+        var big = System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("中", 100_000)));
+        var small = System.Text.Encoding.UTF8.GetBytes("短");
+        TextRecord Rec(int i, byte[] body) =>
+            new(0, peer, "P", new MessageId(Bytes16.Of(Enumerable.Repeat((byte)(60 + i), 16).ToArray())), Direction.Receive, Bytes.Of(body), 1_000 + i, new RecordTime(1_000 + i, 480), TextStatus.Received);
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Rec(0, big)));
+        Assert.IsType<StoreResult.Ok>(history.AppendText(Rec(1, small)));
+
+        // 传输记录页：正文只返回前 1024 个字节，另给出完整长度
+        var texts = Assert.IsType<ListResult<HistoryRecord>.Ok>(history.List(10_000, 1024)).Items.OfType<HistoryRecord.Text>().ToList();
+        Assert.Equal(1024, texts[0].Record.TextUtf8.Length);
+        Assert.Equal(big.Length, texts[0].TruncatedFrom);
+        Assert.True(texts[0].Record.TextUtf8.Span.SequenceEqual(big.AsSpan(0, 1024)));
+        Assert.Null(texts[1].TruncatedFrom);
+        Assert.True(texts[1].Record.TextUtf8.Span.SequenceEqual(small));
+
+        // 默认仍返回完整正文
+        var full = Assert.IsType<ListResult<HistoryRecord>.Ok>(history.List()).Items.OfType<HistoryRecord.Text>().ToList();
+        Assert.Equal(big.Length, full[0].Record.TextUtf8.Length);
+        Assert.Null(full[0].TruncatedFrom);
+    }
+
+    [Fact]
     public void AU_L7_temp_folder_that_is_a_junction_is_neither_written_listed_nor_cleaned()
     {
         var recvDir = Path.Combine(_tempDir, "recv-junction");
@@ -624,6 +708,66 @@ public sealed class PlatformWindowsTests : IDisposable
         Assert.False(File.Exists(Path.Combine(recvDir, "a.txt")));
 
         Directory.Delete(link);
+    }
+
+    [Fact]
+    public void RV_D11_only_name_surrogate_reparse_points_count_as_links_cloud_placeholders_do_not()
+    {
+        // 目录联接、符号链接、WSL 符号链接：名称代理，按链接处理
+        Assert.True(FileSystemReceiveStorage.IsNameSurrogate(0xA0000003));
+        Assert.True(FileSystemReceiveStorage.IsNameSurrogate(0xA000000C));
+        Assert.True(FileSystemReceiveStorage.IsNameSurrogate(0xA000001D));
+
+        // OneDrive 等云文件占位符（IO_REPARSE_TAG_CLOUD、CLOUD_1–F）、重复数据删除、应用执行别名：不是链接
+        foreach (var tag in new uint[] { 0x9000001A, 0x9000101A, 0x9000F01A, 0x80000013, 0x8000001B })
+        {
+            Assert.False(FileSystemReceiveStorage.IsNameSurrogate(tag), tag.ToString("X8", System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // 从文件系统读到的标记：目录联接为 IO_REPARSE_TAG_MOUNT_POINT
+        var target = Path.Combine(_tempDir, "tag-target");
+        var link = Path.Combine(_tempDir, "tag-link");
+        Directory.CreateDirectory(target);
+        using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+               {
+                   UseShellExecute = false,
+                   CreateNoWindow = true,
+                   RedirectStandardOutput = true,
+               })!)
+        {
+            p.WaitForExit(10_000);
+        }
+
+        Assert.Equal(0xA0000003u, FileSystemReceiveStorage.ReparseTagOf(link));
+        Assert.True(FileSystemReceiveStorage.IsRedirectedTemp(Path.Combine(link, "x.part")));
+        Assert.False(FileSystemReceiveStorage.IsRedirectedTemp(Path.Combine(target, "x.part")));
+        Directory.Delete(link);
+    }
+
+    [Fact]
+    public void RV_D12_paths_over_max_path_are_given_to_the_shell_as_short_paths()
+    {
+        Assert.Equal(@"C:\a\b.txt", ShellFileLocator.ShellPath(@"C:\a\b.txt"));
+
+        // AU-D6 之后能收下这样的文件：完整路径超过 260 个字符
+        var dir = Path.Combine(_tempDir, "recv-shell-long");
+        Directory.CreateDirectory(dir);
+        var name = new string('长', 246) + ".txt";
+        var full = Path.Combine(dir, name);
+        File.WriteAllText(FileSystemReceiveStorage.ExtendedPath(full), "x");
+        Assert.True(full.Length >= ShellFileLocator.ShellMaxPath);
+
+        var shell = ShellFileLocator.ShellPath(full);
+        if (shell is null)
+        {
+            // 卷上关闭了 8.3 短名称：没有可用的短路径，调用方按“没有可打开的应用 / 打开所在文件夹”处理
+            Assert.Null(shell);
+            return;
+        }
+
+        Assert.True(shell.Length < ShellFileLocator.ShellMaxPath, shell);
+        Assert.False(shell.StartsWith(@"\\?\", StringComparison.Ordinal), shell);
+        Assert.Equal("x", File.ReadAllText(shell));
     }
 
     [Fact]

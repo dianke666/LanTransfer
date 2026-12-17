@@ -130,11 +130,13 @@ public static class FileNameSanitizer
         var s2 = sb.ToString();
         var ext0 = s2[NameText.ExtensionStart(s2)..];
 
-        // L：循环执行 L1–L4 直到一整轮没有变化
-        var name = PreShorten(s2, profile);
+        // L：循环执行 L1–L4 直到一整轮没有变化。每轮开始时，超长的名称先成批截短（AU-M3）。
+        // L2 换成“回退名 + ext₀”后名称可能再次超长（ext₀ 未经截短），下一轮开始时同样截短（RV-M1）
+        var name = s2;
         while (true)
         {
             var before = name;
+            name = PreShorten(name, profile);
             if (profile == FsProfile.Windows)
             {
                 name = name.TrimEnd(' ', '.'); // L1
@@ -166,7 +168,7 @@ public static class FileNameSanitizer
     internal const int PreshortenCodePoints = 2 * NameText.MaxLength;
 
     /// <summary>
-    /// 超长名称先成批截短，再进入 L 循环（AU-M3），结果与直接运行 L 循环相同，论证见 Kotlin 侧 <c>FileNameSanitizer.preShorten</c>。
+    /// 每轮 L 循环开始时把超长名称成批截短（AU-M3、RV-M1），结果与直接运行 L 循环相同，论证见 Kotlin 侧 <c>FileNameSanitizer.preShorten</c>。
     /// L 循环每轮的代价与名称长度成正比、每轮只删 1 个码点，对方发来上百万个字符的名称时要运行数小时。
     /// </summary>
     private static string PreShorten(string s, FsProfile profile)

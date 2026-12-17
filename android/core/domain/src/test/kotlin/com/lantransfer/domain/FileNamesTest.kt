@@ -134,6 +134,23 @@ class FileNamesTest : FunSpec({
         a shouldBe referenceLoop("中" + "." + "e".repeat(600), FsProfile.ANDROID)
     }
 
+    // RV-M1：L1 把成批截短后的名称整个去掉时，L2 换成“回退名 + 原始扩展名”，扩展名可能很长，要再次成批截短
+    test("RV-M1：回退名带超长扩展名时同样很快处理完，结果与原算法相同") {
+        fun crafted(n: Int) = " ." + " ".repeat(300) + "b".repeat(n)
+        val started = System.nanoTime()
+        val w = FileNameSanitizer.sanitize(crafted(200_000), FsProfile.WINDOWS, now)
+        val ms = (System.nanoTime() - started) / 1_000_000
+        (ms < 2_000) shouldBe true
+        w shouldBe referenceLoop(crafted(2_000), FsProfile.WINDOWS)
+        for (n in listOf(0, 1, 209, 210, 600, 3_000)) {
+            for (spaces in listOf(0, 1, 254, 300, 700)) {
+                val name = " ." + " ".repeat(spaces) + "b".repeat(n)
+                FileNameSanitizer.sanitize(name, FsProfile.WINDOWS, now) shouldBe referenceLoop(name, FsProfile.WINDOWS)
+                FileNameSanitizer.sanitize(name, FsProfile.ANDROID, now) shouldBe referenceLoop(name, FsProfile.ANDROID)
+            }
+        }
+    }
+
     test("AU-L5：双向控制字符保存时替换为下划线，显示名称与保存结果一致，处理两次结果不变") {
         val bidi = listOf('\u061C', '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u2066', '\u2067', '\u2068', '\u2069')
         for (c in bidi) {

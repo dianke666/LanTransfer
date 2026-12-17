@@ -121,7 +121,11 @@ data class HistoryUiItem(
     val isUnfinished: Boolean,
     /** 任务处于等待接收方响应、传输中或正在续传时不显示删除（20.9，AU-D22）；文字记录总可删除。 */
     val canDelete: Boolean = true,
-)
+    /** 文字较长、[fullText] 只是正文前缀时为完整正文的字节数（RV-M4）：复制时再读出完整原文，搜索时再查完整正文。 */
+    val textTruncatedFrom: Long? = null,
+) {
+    val textTruncated: Boolean get() = textTruncatedFrom != null
+}
 
 /**
  * 文件记录能否删除（20.9，AU-D22）：所属任务等待接收方响应、传输中或正在续传时不能删除，用户须先取消或拒绝；
@@ -463,6 +467,26 @@ class MainViewModel(
     fun retryText(peerId: DeviceId, item: TextItem) {
         if (peerId == item.key.peer) {
             app.services?.text?.retry(item.key.messageId)
+        }
+    }
+
+    /** 复制传输记录中的文字（13.1）：记录页只读了正文前缀时（RV-M4），先从存储读出完整原文。 */
+    fun copyHistoryText(item: HistoryUiItem) {
+        val text = item.fullText ?: return
+        if (!item.textTruncated) {
+            copyText(text)
+            return
+        }
+        viewModelScope.launch {
+            val full = withContext(Dispatchers.IO) {
+                (app.historyStore.loadTexts(listOf(item.seq)) as? ListResult.Ok)?.items?.firstOrNull()?.textUtf8?.toByteArray()?.decodeToString()
+            }
+            if (full == null) {
+                _state.update { it.copy(historyStoreFailed = true) }
+                showToast(UiText.toastClipboardFailed(ctx))
+            } else {
+                copyText(full)
+            }
         }
     }
 
@@ -862,7 +886,8 @@ class MainViewModel(
     private suspend fun loadHistory() {
         val loadContext = currentCoroutineContext()
         val liveStates = app.services?.files?.tasks?.value?.associate { it.id to it.task.state }.orEmpty()
-        val res = when (val r = app.historyStore.list()) {
+        // RV-M4：只读每条文字的正文前缀（标题与搜索用），以前一次读入并解码全部正文，大量长文字时会内存溢出
+        val res = when (val r = app.historyStore.list(textPrefixBytes = HISTORY_TEXT_PREFIX_BYTES)) {
             is ListResult.Failed -> {
                 _state.update { it.copy(historyStoreFailed = true) }
                 return
@@ -875,7 +900,9 @@ class MainViewModel(
             val item = when (rec) {
                 is HistoryRecord.Text -> {
                     val r = rec.record
-                    val full = r.textUtf8.toByteArray().decodeToString()
+                    val bytes = r.textUtf8.toByteArray()
+                    // 前缀可能截断在多字节字符中间：去掉末尾不完整的字符再解码
+                    val full = (if (rec.truncatedFrom != null) bytes.copyOf(TextRules.utf8CompletePrefix(bytes)) else bytes).decodeToString()
                     HistoryUiItem(
                         isText = true,
                         seq = r.seq,
@@ -895,6 +922,7 @@ class MainViewModel(
                         isCompletedReceived = false,
                         isInterrupted = false,
                         isUnfinished = false,
+                        textTruncatedFrom = rec.truncatedFrom,
                     )
                 }
                 is HistoryRecord.File -> {
@@ -1149,7 +1177,10 @@ class MainViewModel(
     private suspend fun filterHistory(entries: List<HistoryEntry>, filter: HistoryFilter, query: String): List<HistoryUiItem> {
         val filterContext = currentCoroutineContext()
         val q = query.trim().lowercase()
-        return entries.mapNotNull { entry ->
+        val kept = ArrayList<HistoryUiItem>()
+        // 正文前缀里没有搜索词的长文字：再查完整正文（RV-M4），保持“搜索文字内容”覆盖全文
+        val unresolved = ArrayList<HistoryUiItem>()
+        for (entry in entries) {
             filterContext.ensureActive()
             val item = entry.item
             val kindOk = when (filter) {
@@ -1158,12 +1189,45 @@ class MainViewModel(
                 HistoryFilter.FILE -> !item.isText
             }
             when {
-                !kindOk -> null
-                q.isEmpty() -> item
-                entry.searchKeys.any { it.contains(q) } -> item
-                else -> null
+                !kindOk -> Unit
+                q.isEmpty() || entry.searchKeys.any { it.contains(q) } -> kept += item
+                item.isText && item.textTruncated -> {
+                    kept += item
+                    unresolved += item
+                }
             }
         }
+        if (unresolved.isEmpty()) return kept
+        val pending = unresolved.mapTo(HashSet()) { it.seq }
+        val found = searchFullTexts(unresolved, q)
+        return kept.filter { !(it.isText && it.seq in pending) || it.seq in found }
+    }
+
+    /**
+     * 在完整正文中查找搜索词（RV-M4）：按记录分批读取，逐条解码、查找后即丢弃，不在内存中同时保留全部长文字。
+     * 读取失败的批次按不匹配处理。
+     */
+    private suspend fun searchFullTexts(items: List<HistoryUiItem>, q: String): Set<Long> {
+        val job = currentCoroutineContext()
+        val found = HashSet<Long>()
+        var next = 0
+        while (next < items.size) {
+            val batch = ArrayList<Long>()
+            var bytes = 0L
+            while (next < items.size && batch.size < HISTORY_SEARCH_BATCH_ITEMS &&
+                (batch.isEmpty() || bytes + (items[next].textTruncatedFrom ?: 0L) <= HISTORY_SEARCH_BATCH_BYTES)
+            ) {
+                bytes += items[next].textTruncatedFrom ?: 0L
+                batch += items[next++].seq
+            }
+            job.ensureActive()
+            val loaded = withContext(Dispatchers.IO) { app.historyStore.loadTexts(batch) } as? ListResult.Ok ?: continue
+            for (r in loaded.items) {
+                job.ensureActive()
+                if (r.textUtf8.toByteArray().decodeToString().lowercase().contains(q)) found += r.seq
+            }
+        }
+        return found
     }
 
     private fun rebuildDevices() {
@@ -1360,5 +1424,12 @@ class MainViewModel(
 
         /** 传输记录搜索词的输入防抖时间。 */
         const val HISTORY_QUERY_DEBOUNCE_MS = 250L
+
+        /** 传输记录页读取的文字正文前缀字节数（RV-M4）；标题只用前 100 个码点，这里足够。 */
+        const val HISTORY_TEXT_PREFIX_BYTES = 1024
+
+        /** 搜索完整正文时每次读取的记录数与字节数上限（RV-M4）。 */
+        const val HISTORY_SEARCH_BATCH_ITEMS = 200
+        const val HISTORY_SEARCH_BATCH_BYTES = 2L * 1024 * 1024
     }
 }

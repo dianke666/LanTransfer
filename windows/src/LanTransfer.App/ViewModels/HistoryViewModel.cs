@@ -40,6 +40,14 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     /// <summary>引擎任务列表变化后延迟重新读取记录的时间，合并短时间内的多次变化。</summary>
     private static readonly TimeSpan LiveReloadDelay = TimeSpan.FromMilliseconds(300);
 
+    /// <summary>传输记录页读取的文字正文前缀字节数（RV-M4）；标题只用前 100 个码点，这里足够。</summary>
+    internal const int TextPrefixBytes = 1024;
+
+    /// <summary>搜索完整正文时每次读取的记录数与字节数上限（RV-M4）。</summary>
+    private const int SearchBatchItems = 200;
+
+    private const long SearchBatchBytes = 2L * 1024 * 1024;
+
     private readonly List<IDisposable> _subs = [];
     private readonly DispatcherTimer _liveReloadTimer;
     private readonly DispatcherTimer _searchDebounce;
@@ -216,7 +224,8 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     /// <summary>在后台线程调用；读取失败返回 null。</summary>
     private List<HistoryItemVm>? LoadItems(Dictionary<TransferId, TaskState> liveStates)
     {
-        if (_app.HistoryStore.List(10_000) is not ListResult<HistoryRecord>.Ok ok)
+        // RV-M4：只读每条文字的正文前缀（标题与搜索用），以前一次读入并解码全部正文，大量长文字时会耗尽内存
+        if (_app.HistoryStore.List(10_000, TextPrefixBytes) is not ListResult<HistoryRecord>.Ok ok)
         {
             return null;
         }
@@ -228,7 +237,9 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         {
             if (rec is HistoryRecord.Text tr)
             {
-                var body = StrictUtf8.Decode(tr.Record.TextUtf8.Span) ?? string.Empty;
+                // 前缀可能截断在多字节字符中间：去掉末尾不完整的字符再解码
+                var utf8 = tr.Record.TextUtf8.Span;
+                var body = StrictUtf8.Decode(tr.TruncatedFrom is null ? utf8 : utf8[..TextRules.Utf8CompletePrefix(utf8)]) ?? string.Empty;
                 items.Add(new HistoryItemVm
                 {
                     IsText = true,
@@ -240,6 +251,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
                     StatusText = UiTextMapper.TextStatusLabel(tr.Record.Status),
                     TitleText = TextRules.NotificationPreview(body),
                     FullText = body,
+                    TextTruncatedFrom = tr.TruncatedFrom,
                     CanOpenFile = false,
                     CanDelete = true,
                     IsInterruptedTask = false,
@@ -286,7 +298,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         var all = _all;
         var filter = Filter;
         var q = SearchQuery.Trim();
-        var matched = await Task.Run(() => Match(all, filter, q));
+        var matched = await Task.Run(() => Match(all, filter, q, () => version != _filterVersion));
 
         // 期间又发起了新的筛选（或重新加载），丢弃本次结果
         if (version != _filterVersion)
@@ -297,9 +309,12 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         Items = new ObservableCollection<HistoryItemVm>(matched);
     }
 
-    private static List<HistoryItemVm> Match(IReadOnlyList<HistoryItemVm> all, HistoryFilter filter, string q)
+    private List<HistoryItemVm> Match(IReadOnlyList<HistoryItemVm> all, HistoryFilter filter, string q, Func<bool> stale)
     {
         var result = new List<HistoryItemVm>();
+
+        // 正文前缀里没有搜索词的长文字：再查完整正文（RV-M4），保持“搜索文字内容”覆盖全文
+        var unresolved = new List<HistoryItemVm>();
         foreach (var item in all)
         {
             if (filter == HistoryFilter.Text && !item.IsText)
@@ -317,13 +332,62 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
                 !item.PeerName.Contains(q, StringComparison.OrdinalIgnoreCase) &&
                 !(item.FullText?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false))
             {
+                if (item.IsText && item.TextTruncatedFrom is not null && item.TextRecordId is not null)
+                {
+                    result.Add(item);
+                    unresolved.Add(item);
+                }
+
                 continue;
             }
 
             result.Add(item);
         }
 
-        return result;
+        if (unresolved.Count == 0)
+        {
+            return result;
+        }
+
+        var found = SearchFullTexts(unresolved, q, stale);
+        var pending = unresolved.ToHashSet();
+        return result.Where(i => !pending.Contains(i) || found.Contains(i.TextRecordId!.Value.Seq)).ToList();
+    }
+
+    /// <summary>
+    /// 在完整正文中查找搜索词（RV-M4）：按记录分批读取，逐条解码、查找后即丢弃，不在内存中同时保留全部长文字。
+    /// 读取失败的批次按不匹配处理；发起了新的筛选时提前结束（结果随即被丢弃）。
+    /// </summary>
+    private HashSet<long> SearchFullTexts(List<HistoryItemVm> items, string q, Func<bool> stale)
+    {
+        var found = new HashSet<long>();
+        var next = 0;
+        while (next < items.Count && !stale())
+        {
+            var batch = new List<long>();
+            long bytes = 0;
+            while (next < items.Count && batch.Count < SearchBatchItems && (batch.Count == 0 || bytes + items[next].TextTruncatedFrom!.Value <= SearchBatchBytes))
+            {
+                bytes += items[next].TextTruncatedFrom!.Value;
+                batch.Add(items[next].TextRecordId!.Value.Seq);
+                next++;
+            }
+
+            if (_app.HistoryStore.LoadTexts(batch) is not ListResult<TextRecord>.Ok loaded)
+            {
+                continue;
+            }
+
+            foreach (var r in loaded.Items)
+            {
+                if (StrictUtf8.Decode(r.TextUtf8.Span) is { } body && body.Contains(q, StringComparison.OrdinalIgnoreCase))
+                {
+                    found.Add(r.Seq);
+                }
+            }
+        }
+
+        return found;
     }
 
     [RelayCommand]
@@ -334,10 +398,25 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var r = await _app.Clipboard.WriteTextAsync(item.FullText);
+        // 正文较长时记录页只有前缀，先从存储读出完整原文再复制（13.1、RV-M4）
+        var text = item.FullText;
+        if (item.TextTruncatedFrom is not null && item.TextRecordId is { } rid)
+        {
+            var loaded = await Task.Run(() => _app.HistoryStore.LoadTexts([rid.Seq]));
+            if (loaded is not ListResult<TextRecord>.Ok { Items: [var rec, ..] } || StrictUtf8.Decode(rec.TextUtf8.Span) is not { } full)
+            {
+                _onStoreFailed();
+                _showToast(UiText.ToastClipboardFailed);
+                return;
+            }
+
+            text = full;
+        }
+
+        var r = await _app.Clipboard.WriteTextAsync(text);
         if (r is ClipWrite.Ok)
         {
-            _showToast(item.FullText.Contains('\0') ? UiText.ToastCopiedWithNul : UiText.ToastCopied);
+            _showToast(text.Contains('\0') ? UiText.ToastCopiedWithNul : UiText.ToastCopied);
         }
         else
         {

@@ -688,6 +688,69 @@ class FileTransferRecoveryTest : FunSpec({
         }
     }
 
+    context("RV-D1：临时文件就是最终文件（MediaStore）") {
+        for (providerRenames in listOf(false, true)) {
+            test("续传按临时引用找回已提交的文件（MediaProvider 自行改名：$providerRenames）") {
+                runTest {
+                    val w = XferWorld(this)
+                    w.autoAccept()
+                    runCurrent()
+                    w.b.storage.tempIsFinal = true
+                    // 应用看不到其他来源的同名文件，MediaProvider 自行改名
+                    if (providerRenames) w.b.storage.rename = { it.replace(".pdf", " (1).pdf") }
+                    var armed = true
+                    w.b.storage.afterCommit = { _, _ ->
+                        if (armed) {
+                            armed = false
+                            throw java.io.IOException("进程被结束")
+                        }
+                    }
+                    val id = sent(w.a.engine.send(w.b.d.id, listOf(w.a.file("report.pdf", 5_000))))
+                    w.b.awaitState(id, TaskState.INTERRUPTED)
+                    val temp = w.b.view(id).shouldNotBeNull().task.files.single().tempRef.shouldNotBeNull()
+                    val expected = if (providerRenames) "report (1).pdf" else "report.pdf"
+                    w.b.storage.filesIn(DirRef.Default).keys shouldBe setOf(expected)
+
+                    w.b.engine.resume(id) shouldBe ResumeResult.Started
+                    w.b.awaitState(id, TaskState.COMPLETED)
+                    w.a.awaitState(id, TaskState.COMPLETED)
+                    // 只有一个文件，记录的是实际名称，引用就是临时引用（没有再提交一次）
+                    w.b.storage.filesIn(DirRef.Default).keys shouldBe setOf(expected)
+                    val f = w.b.view(id).shouldNotBeNull().task.files.single()
+                    f.finalName shouldBe expected
+                    f.storedRef?.value shouldBe temp.value
+                }
+            }
+        }
+    }
+
+    context("RV-D2：提交失败后，续传不认领无关的同名文件") {
+        test("提交失败、临时文件被清理后，另一个同名同大小的文件不会被当作已接收") {
+            runTest {
+                val w = XferWorld(this)
+                w.autoAccept()
+                runCurrent()
+                var fail = true
+                w.b.storage.commitFailure = { if (fail) "文件被占用".also { fail = false } else null }
+                val src = w.a.file("report.pdf", 5_000)
+                val id = sent(w.a.engine.send(w.b.d.id, listOf(src)))
+                w.b.awaitState(id, TaskState.INTERRUPTED)
+                val temp = w.b.view(id).shouldNotBeNull().task.files.single().tempRef.shouldNotBeNull()
+                // 之后另一个任务以同名、同大小保存了别的内容；旧的临时文件被 24 h 清理删除
+                val other = Bytes.of(ByteArray(5_000) { 0x55 })
+                w.b.storage.putFile(DirRef.Default, "report.pdf", other)
+                w.b.storage.removeTemp(temp)
+
+                w.b.engine.resume(id) shouldBe ResumeResult.Started
+                w.b.awaitState(id, TaskState.COMPLETED)
+                val files = w.b.storage.filesIn(DirRef.Default)
+                files["report.pdf"] shouldBe other
+                files["report (1).pdf"] shouldBe w.a.content(src)
+                w.b.view(id).shouldNotBeNull().task.files.single().finalName shouldBe "report (1).pdf"
+            }
+        }
+    }
+
     context("AU-L19：重用已移出内存的任务的 transfer_id") {
         test("对方用已结束任务的 transfer_id 发来新的 Offer：忽略，数据库中的旧记录不变") {
             runTest {
