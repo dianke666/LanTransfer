@@ -40,14 +40,25 @@ jobs:
         env:
           INNO_SETUP_VERSION: "6.7.1"
         run: |
-          $iscc = @(
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) { throw "ISCC.exe not found" }
-          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
-          Write-Host "ISCC $iscc version $ver"
-          if (-not ($ver -like "$env:INNO_SETUP_VERSION*")) { throw "expected Inno Setup $env:INNO_SETUP_VERSION, got $ver" }
+          # ISCC.exe 的文件版本信息是 0.0.0.0，不能用来核对版本。改为读取 Inno Setup 安装时写入的卸载信息
+          # （DisplayVersion），并用同一条记录的安装目录定位 ISCC.exe，核对的版本与实际运行的编译器一致
+          $roots = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          )
+          $entries = @(Get-ChildItem -Path $roots -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -like "Inno Setup 6*_is1" -and $_.InstallLocation })
+          $entries | ForEach-Object { Write-Host "found $($_.DisplayName) version $($_.DisplayVersion) at $($_.InstallLocation)" }
+          $entry = $entries | Where-Object { $_.DisplayVersion -eq $env:INNO_SETUP_VERSION } | Select-Object -First 1
+          if (-not $entry) {
+            choco list innosetup --exact
+            throw "expected Inno Setup $env:INNO_SETUP_VERSION, found: $(($entries | ForEach-Object { $_.DisplayVersion }) -join ', ')"
+          }
+          $iscc = Join-Path $entry.InstallLocation "ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found in $($entry.InstallLocation)" }
+          Write-Host "ISCC $iscc version $($entry.DisplayVersion)"
           & $iscc installer/LanTransfer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
       - name: 上传安装包与发布目录

@@ -669,3 +669,9 @@
 - 原因：`TransferTestKit.AwaitAsync`（`AwaitStateAsync` 等都经过它）按真实时间最多等 20 s。CI 的 4 核虚拟机上全量测试并行运行时，`MoreThan1000Files_Refused_Exactly1000Accepted`（1000 个文件）和 `ReceiverNoResponse_StillWaitingAt59999ms_BothNoResponseAt60000ms` 偶发在 20 s 时超时；单独运行各约 3 s。2942473 的 windows CI 第一次失败，重跑后通过。
 - 改动：默认上限改为 60 s。上限只决定失败时多久报错，不影响测试判断。`Kit.Within`、`Kit.WaitUntilAsync` 的 10 s 上限未改。
 - 验证：`dotnet build -c Release` 0 警告；限制 4 核运行 `dotnet test --solution LanTransfer.sln -c Release` 5 轮，均为 428/428。改动之前同样条件下 5 轮中有 1 轮超时。
+
+### 修正：installer 工作流的 Inno Setup 版本核对（2026-12-17，AU-L10 后续）
+- 原因：在 9b5628d 上手动运行 installer 工作流，“安装固定版本的 Inno Setup”成功，但“编译 Inno Setup 安装程序”失败：`ISCC.exe` 的文件版本信息（ProductVersion）是 0.0.0.0，与 6.7.1 比对不上。
+- 改动（`.github/workflows/installer.yml`）：改为读取 Inno Setup 安装时写入的卸载信息（注册表 `Uninstall\Inno Setup 6*_is1` 的 `DisplayVersion`），并用同一条记录的 `InstallLocation` 定位 ISCC.exe，核对的版本就是实际运行的编译器。找不到 6.7.1 时列出找到的版本和 `choco list` 结果后失败。
+- 验证：YAML 能解析；把这一步的脚本取出，换成临时注册表键模拟三种情况：有 6.7.1 的记录时定位到 ISCC.exe；只有 6.4.0 时报错并列出 6.4.0；没有记录时报错；不存在的注册表根路径被跳过。临时注册表键已删除。
+- 未验证：GitHub 运行器上 Inno Setup 的卸载信息是否就是这个键名和版本格式，要再手动运行一次工作流确认。
