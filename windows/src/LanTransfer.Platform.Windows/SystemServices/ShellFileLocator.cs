@@ -15,9 +15,15 @@ namespace LanTransfer.Platform.Windows.SystemServices;
 public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLocator
 {
     /// <summary>
-    /// 打开即会执行代码的扩展名（另加 PATHEXT 中的扩展名）。局域网内是可信设备，这类文件正常可以直接打开；
-    /// 只有文件名中含双向控制字符（如 “invoice” + U+202E + “fdp.exe” 会显示成 “invoiceexe.pdf”）时才视为伪装，
-    /// 不直接打开，按“没有可打开的应用”处理，由界面提供“在文件夹中显示”。
+    /// 打开可执行类文件之前由界面询问用户（参数为文件完整路径）。未设置时不打开，按用户取消处理。
+    /// 只在界面线程调用 <see cref="OpenFile"/>，回调可以直接弹出模态对话框。
+    /// </summary>
+    public Func<string, ExecutableOpenChoice>? ConfirmExecutable { get; set; }
+
+    /// <summary>
+    /// 打开即会执行代码的扩展名（另加 PATHEXT 中的扩展名）。这类文件打开前先经 <see cref="ConfirmExecutable"/> 确认；
+    /// 文件名中含双向控制字符（如 “invoice” + U+202E + “fdp.exe” 会显示成 “invoiceexe.pdf”）时视为伪装，
+    /// 不询问也不打开，按“没有可打开的应用”处理，由界面提供“在文件夹中显示”。
     /// </summary>
     private static readonly HashSet<string> HighRiskExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -41,6 +47,20 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
         if (!string.IsNullOrEmpty(ext) && IsDisguisedExecutable(Path.GetFileName(path), ext))
         {
             return LocateResult.NoHandler;
+        }
+
+        // 打开即运行其中的程序：先让用户确认；取消按 Ok 返回（与 SmartScreen / UAC 中取消一致，不再提示）
+        if (!string.IsNullOrEmpty(ext) && IsHighRiskExtension(ext))
+        {
+            switch (ConfirmExecutable?.Invoke(path) ?? ExecutableOpenChoice.Cancel)
+            {
+                case ExecutableOpenChoice.Open:
+                    break;
+                case ExecutableOpenChoice.RevealInFolder:
+                    return RevealInFolder(f);
+                default:
+                    return LocateResult.Ok;
+            }
         }
 
         var info = new ShellExecuteInfo
@@ -249,4 +269,12 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
 
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
     private static extern int AssocQueryStringW(uint flags, uint str, string pszAssoc, string? pszExtra, StringBuilder? pszOut, ref uint pcchOut);
+}
+
+/// <summary>用户对“打开可执行类文件”确认框的选择。</summary>
+public enum ExecutableOpenChoice
+{
+    Cancel,
+    Open,
+    RevealInFolder,
 }

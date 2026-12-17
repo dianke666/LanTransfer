@@ -140,6 +140,10 @@ public sealed class SessionManager : IDisposable
     // 已建立 Connection、仍占用名额的入站连接及其来源 IP；注册为 Session 或关闭时归还
     private readonly Dictionary<Connection, Ipv4> _preTrustConns = new(ReferenceEqualityComparer.Instance);
     private int _preTrustTotal;
+
+    // R2：每次 CloseAsync（按对端关闭，解除配对走这里）加 1，只在 _gate 内修改。注册前在锁外读信任，
+    // 读之前记下它；进入注册临界区时若已变化，说明读信任期间可能发生了解除配对，改为在锁内重读（见 TrustRead）
+    private long _closeEpoch;
     private readonly CancellationTokenSource _cts = new();
     private readonly IDisposable _interfaceWatch;
     private ITcpListener? _listener;
@@ -305,11 +309,43 @@ public sealed class SessionManager : IDisposable
     /// <summary>主动关闭与 <paramref name="peer"/> 的 Session（先发 SESSION_CLOSE）。</summary>
     public async Task CloseAsync(DeviceId peer, SessionCloseReason reason)
     {
-        if (GetSession(peer) is { } s)
+        Session? s;
+        lock (_gate)
+        {
+            Volatile.Write(ref _closeEpoch, _closeEpoch + 1);
+            s = _registered.GetValueOrDefault(peer);
+        }
+
+        if (s is not null)
         {
             await s.Connection.CloseGracefullyAsync(reason).ConfigureAwait(false);
             await s.Unregistered.ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 锁外读到的信任记录（R2）。解除配对先删除信任、再调用 <see cref="CloseAsync"/>：
+    /// 删除在读之前完成时读到 null，拒绝；删除与读重叠、CloseAsync 在注册临界区之前时 epoch 已变，<see cref="Current"/> 在锁内重读，读到 null，拒绝；
+    /// CloseAsync 在注册临界区之后时，它在表中找到刚注册的 Session 并关闭。
+    /// 因此不必在锁内读信任库（SQLite 读写共用一把锁，长写事务期间会让锁内等待）；只有 epoch 变化时才在锁内重读。
+    /// </summary>
+    private readonly struct TrustRead
+    {
+        private readonly SessionManager _owner;
+        private readonly DeviceId _peer;
+        private readonly long _epoch;
+        private readonly TrustedDevice? _value;
+
+        public TrustRead(SessionManager owner, DeviceId peer)
+        {
+            _owner = owner;
+            _peer = peer;
+            _epoch = Volatile.Read(ref owner._closeEpoch);
+            _value = owner._trust.Get(peer);
+        }
+
+        /// <summary>在 _gate 内调用。</summary>
+        public TrustedDevice? Current() => _owner._closeEpoch == _epoch ? _value : _owner._trust.Get(_peer);
     }
 
     private async Task HandleInboundAsync(ITcpConn conn, CancellationToken ct)
@@ -449,11 +485,12 @@ public sealed class SessionManager : IDisposable
         Attempt? abandoned = null;
         Session? duplicateOf = null;
         Session? accepted = null;
+        var read = new TrustRead(this, peer.DeviceId);
         lock (_gate)
         {
             var p = peer.DeviceId;
-            // R2：信任检查与注册在同一临界区内：解除配对先删除信任、再在锁内查找并关闭 Session，两者不会交错
-            var trusted = _trust.Get(p);
+            // R2：信任在锁外读取，这里核对读取期间没有并发的解除配对（见 TrustRead）
+            var trusted = read.Current();
             if (trusted is null || trusted.PublicKey != peer.PublicKey)
             {
                 refused = trusted is null ? SessionResultCode.NotTrusted : SessionResultCode.KeyMismatch;
@@ -916,6 +953,7 @@ public sealed class SessionManager : IDisposable
                 Session? old = null;
                 Session? s = null;
                 var untrusted = false;
+                var read = new TrustRead(this, peer.DeviceId);
                 lock (_gate)
                 {
                     if (!a.Aborted)
@@ -925,8 +963,8 @@ public sealed class SessionManager : IDisposable
                             _outgoing.Remove(peer.DeviceId);
                         }
 
-                        // R2：msg2 之后本机可能已解除配对（删除会话）：在注册的同一临界区内再查一次信任
-                        var t = _trust.Get(peer.DeviceId);
+                        // R2：msg2 之后本机可能已解除配对（删除会话）：注册前再查一次信任（锁外读取、锁内核对，见 TrustRead）
+                        var t = read.Current();
                         if (t is null || t.PublicKey != peer.PublicKey)
                         {
                             untrusted = true;

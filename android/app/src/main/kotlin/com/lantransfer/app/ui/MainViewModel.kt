@@ -19,8 +19,6 @@ import com.lantransfer.domain.FileState
 import com.lantransfer.domain.InterruptInfo
 import com.lantransfer.domain.NameCheck
 import com.lantransfer.domain.PairingResult
-import com.lantransfer.domain.PendingListRules
-import com.lantransfer.domain.PickedItem
 import com.lantransfer.domain.SizeFormatter
 import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.StoredFileRef
@@ -497,19 +495,17 @@ class MainViewModel(
             // getType 是跨进程调用，数百个 URI 时会卡住主线程：在 IO 线程解析
             val accepted = uris.filter { isExternalSourceUri(it) }
             if (accepted.isEmpty()) return@launch
-            val picked = accepted.map { uri ->
-                val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
-                PickedItem(SourceRef(uri.toString()), isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR)
+            val files = accepted.filter { uri ->
+                runCatching { ctx.contentResolver.getType(uri) }.getOrNull() != DocumentsContract.Document.MIME_TYPE_DIR
             }
-            val res = PendingListRules.add(app.getPendingFiles(peerId), picked)
-            if (res.foldersSkipped) showToast(UiText.errorFoldersNotSupported(ctx))
+            if (files.size != accepted.size) showToast(UiText.errorFoldersNotSupported(ctx))
+            // 能持久化授权的直接引用；系统分享传入的临时授权在限额内复制为私有副本，离开应用后仍可发送和续传（A8）
+            val res = app.addPendingSources(peerId, files)
             if (res.tooMany) {
                 showToast(UiText.errorTooManyFiles(ctx))
                 return@launch
             }
-            app.setPendingFiles(peerId, res.list)
-            // 文件选择器返回的文档持久化读权限，离开应用后仍可发送和续传（A8）
-            app.persistSourceGrants(accepted)
+            if (res.temporaryCount > 0) showToast(UiText.toastShareTemporaryAccess(ctx, res.temporaryCount))
             refreshPendingFiles(peerId)
         }
     }
@@ -527,11 +523,18 @@ class MainViewModel(
         val next = app.getPendingFiles(peerId).filterNot { it == ref }
         app.setPendingFiles(peerId, next)
         refreshPendingFiles(peerId)
+        releaseUnusedSharedCopies()
     }
 
     fun clearPendingFiles(peerId: DeviceId) {
         app.setPendingFiles(peerId, emptyList())
         refreshPendingFiles(peerId)
+        releaseUnusedSharedCopies()
+    }
+
+    /** 移出待发送列表的分享文件副本不再需要：在后台删除（可能要等正在进行的复制结束）。 */
+    private fun releaseUnusedSharedCopies() {
+        viewModelScope.launch(Dispatchers.IO) { app.releaseUnusedSharedCopies() }
     }
 
     fun sendPendingFiles(peerId: DeviceId) {
@@ -991,6 +994,7 @@ class MainViewModel(
             }
             val failed = app.historyStore.deletePeerRecords(peerId) is StoreResult.Failed
             app.setPendingFiles(peerId, emptyList())
+            releaseUnusedSharedCopies()
             app.clearSecurityWarnings(peerId)
             storedTasksGeneration.incrementAndGet() // 作废进行中的读取
             if (storedTasks?.peer == peerId) storedTasks = null

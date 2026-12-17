@@ -11,6 +11,7 @@ import com.lantransfer.app.platform.AndroidNetworkMonitor
 import com.lantransfer.app.platform.AndroidNotifier
 import com.lantransfer.app.platform.AndroidOutgoingTextCache
 import com.lantransfer.app.platform.AndroidReceiveStorage
+import com.lantransfer.app.platform.AndroidSharedFileCopies
 import com.lantransfer.app.platform.AndroidTransport
 import com.lantransfer.app.platform.ContentResolverSourceFiles
 import com.lantransfer.app.platform.DataStoreSettingsStore
@@ -23,6 +24,7 @@ import com.lantransfer.app.storage.RoomTaskStore
 import com.lantransfer.app.storage.RoomTrustStore
 import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.FsProfile
+import com.lantransfer.domain.PendingListRules
 import com.lantransfer.domain.SourceRef
 import com.lantransfer.domain.TaskState
 import com.lantransfer.engine.EngineHost
@@ -78,6 +80,8 @@ class LanTransferApp : Application() {
         private set
     lateinit var textCache: AndroidOutgoingTextCache
         private set
+    lateinit var sharedCopies: AndroidSharedFileCopies
+        private set
     lateinit var clipboard: AndroidClipboard
         private set
     lateinit var fileLocator: AndroidFileLocator
@@ -123,7 +127,8 @@ class LanTransferApp : Application() {
             storedTemp = { tid, index -> taskStore.storedTempRef(tid, index) },
         )
         textCache = AndroidOutgoingTextCache(this)
-        sourceFiles = ContentResolverSourceFiles(this, textCache)
+        sharedCopies = AndroidSharedFileCopies(this)
+        sourceFiles = ContentResolverSourceFiles(this, textCache, sharedCopies)
         clipboard = AndroidClipboard(this)
         fileLocator = AndroidFileLocator(this)
         notifier = AndroidNotifier(this)
@@ -304,7 +309,17 @@ class LanTransferApp : Application() {
         appScope.launch {
             engineHost.services.collectLatest { svc ->
                 if (svc == null) return@collectLatest
-                launch(Dispatchers.IO) { releaseUnusedSourceGrants() }
+                launch(Dispatchers.IO) {
+                    releaseUnusedSourceGrants()
+                    releaseUnusedSharedCopies()
+                }
+                // 未结束的发送任务引用的源文件变化时（任务结束、取消、删除），删除不再需要的分享文件副本
+                launch {
+                    svc.files.tasks
+                        .map { views -> views.filter { !it.task.state.isTerminal }.flatMapTo(HashSet()) { v -> v.task.files.mapNotNull { it.sourceRef } } }
+                        .distinctUntilChanged()
+                        .collect { launch(Dispatchers.IO) { releaseUnusedSharedCopies() } }
+                }
                 svc.files.tasks
                     .map { hasActiveTransfers(it) }
                     .distinctUntilChanged()
@@ -337,19 +352,86 @@ class LanTransferApp : Application() {
     }
 
     /**
-     * 为选中的发送源持久化读权限（只有文件选择器返回的文档允许持久化；系统分享传入的临时授权会失败并被忽略，
-     * 这类文件在本应用的界面关闭后可能无法再读取，续传会报告源文件不可读）。调用前须先把它们放入待发送列表。
+     * [addPendingSources] 的结果：[tooMany] 为真时什么都没有加入；[temporaryCount] 是只能凭临时授权读取、
+     * 离开本应用后可能无法继续发送或续传的文件数（界面据此提示）。
      */
-    fun persistSourceGrants(uris: List<Uri>) = synchronized(sourceGrantLock) {
+    class AddSourcesResult(val tooMany: Boolean, val temporaryCount: Int)
+
+    /**
+     * 把 [uris]（都是文件，不含目录）加入 [peer] 的待发送列表（A8）。耗时与复制量成正比，须在 IO 线程调用：
+     * - 能持久化读权限的（文件选择器返回的文档）持久化后直接引用原 URI；
+     * - 不能持久化的（系统分享传入的临时授权）在 [AndroidSharedFileCopies.MAX_COPY_BYTES] 以内、剩余空间足够时
+     *   复制为私有副本并引用副本；其余仍引用原 URI，计入 [AddSourcesResult.temporaryCount]。
+     * 复制与加入列表在同一把锁内完成，清理副本（[releaseUnusedSharedCopies]）不会删掉还没放进列表的副本。
+     */
+    fun addPendingSources(peer: DeviceId, uris: List<Uri>): AddSourcesResult = synchronized(sourceGrantLock) {
+        if (uris.isEmpty()) return AddSourcesResult(tooMany = false, temporaryCount = 0)
+        if (pendingFiles[peer].orEmpty().size + uris.size > PendingListRules.MAX_FILES) {
+            return AddSourcesResult(tooMany = true, temporaryCount = 0)
+        }
         // 系统对每个应用的持久化授权数有上限（Android 11 起 512，之前 128），超出时淘汰最早的授权，
-        // 其中可能有接收目录的授权：先释放不再需要的，再只在预算内持久化；超出预算的文件仍可凭临时授权立即发送
+        // 其中可能有接收目录的授权：先释放不再需要的，再只在预算内持久化
         releaseUnusedSourceGrants()
         var count = runCatching { contentResolver.persistedUriPermissions.size }.getOrDefault(Int.MAX_VALUE)
         val budget = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) 512 else 128) - GRANT_HEADROOM
+        val refs = ArrayList<SourceRef>(uris.size)
+        var temporary = 0
         for (uri in uris) {
-            if (count >= budget) break
-            if (runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isSuccess) count++
+            val original = SourceRef(uri.toString())
+            val persisted = count < budget &&
+                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isSuccess
+            if (persisted) {
+                count++
+                refs += original
+                continue
+            }
+            // 每个副本一个随机命名的子目录：保留原文件名（对端看到的名称），同名文件互不覆盖
+            val copy = sourceFiles.describe(original)?.takeIf { !it.isDirectory }?.let { meta ->
+                sharedCopies.copy(uri, meta.name, meta.size, Bytes16.of(SecureRandomRng.nextBytes(16)).toHex())
+            }
+            if (copy != null) {
+                refs += copy
+            } else {
+                refs += original
+                temporary++
+            }
         }
+        // 复制期间界面线程可能改过列表（移除、清空、发送）：在当前列表上追加，并重新检查数量上限
+        var added = false
+        pendingFiles.compute(peer) { _, cur ->
+            val base = cur.orEmpty()
+            if (base.size + refs.size > PendingListRules.MAX_FILES) {
+                base.ifEmpty { null }
+            } else {
+                added = true
+                base + refs
+            }
+        }
+        if (!added) {
+            refs.forEach { if (sharedCopies.owns(it)) sharedCopies.delete(it) }
+            return AddSourcesResult(tooMany = true, temporaryCount = 0)
+        }
+        AddSourcesResult(tooMany = false, temporaryCount = temporary)
+    }
+
+    /** 删除不再被待发送列表和未结束任务引用的分享文件副本（A8）；读取未结束任务失败时不删。 */
+    fun releaseUnusedSharedCopies() = synchronized(sourceGrantLock) {
+        runCatching {
+            val keep = referencedSources() ?: return@runCatching
+            sharedCopies.deleteUnused(keep)
+        }
+    }
+
+    /** 未结束任务（存储中的与引擎内存中的）和待发送列表引用的全部发送源；读取存储失败时为 null。 */
+    private fun referencedSources(): Set<String>? {
+        val stored = taskStore.unfinishedOrNull() ?: return null
+        val keep = HashSet<String>()
+        stored.forEach { t -> t.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
+        services?.files?.tasks?.value.orEmpty()
+            .filter { !it.task.state.isTerminal }
+            .forEach { v -> v.task.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
+        pendingFiles.values.forEach { list -> list.forEach { keep += it.value } }
+        return keep
     }
 
     private fun isIdleInBackground(): Boolean =
@@ -363,13 +445,7 @@ class LanTransferApp : Application() {
     private fun releaseUnusedSourceGrants() = synchronized(sourceGrantLock) {
         runCatching {
             // 读取未结束任务失败时不释放任何授权：宁可多留，也不能放掉仍要续传的文件的授权
-            val stored = taskStore.unfinishedOrNull() ?: return@runCatching
-            val keep = HashSet<String>()
-            stored.forEach { t -> t.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
-            services?.files?.tasks?.value.orEmpty()
-                .filter { !it.task.state.isTerminal }
-                .forEach { v -> v.task.files.forEach { f -> f.sourceRef?.let { keep += it.value } } }
-            pendingFiles.values.forEach { list -> list.forEach { keep += it.value } }
+            val keep = referencedSources() ?: return@runCatching
             for (p in contentResolver.persistedUriPermissions) {
                 if (p.isReadPermission && !p.isWritePermission && p.uri.toString() !in keep) {
                     runCatching { contentResolver.releasePersistableUriPermission(p.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }

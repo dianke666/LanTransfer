@@ -207,6 +207,7 @@
     <string name="dialog_clear_history" formatted="false">将删除本机全部传输记录，已接收的文件不受影响。</string>
     <string name="dialog_clear_history_unfinished">另有 %1$s 个未完成的传输任务将被一并取消。</string>
     <string name="dialog_no_file_manager">没有可打开目录的文件管理器，完整路径：%1$s</string>
+    <string name="toast_share_temporary_access">%1$s 个文件过大或存储空间不足，未能保存副本。请在发送完成前保持本应用运行，否则可能无法继续传输。</string>
     <string name="guide_bg_title" formatted="false">允许后台运行</string>
     <string name="guide_bg_intro_xiaomi" formatted="false">小米手机可能在后台暂停传输，请完成以下设置：</string>
     <string name="guide_bg_intro_generic" formatted="false">为避免后台传输被系统暂停，请允许本应用不受电池优化限制。</string>

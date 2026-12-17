@@ -9,10 +9,13 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import com.lantransfer.app.platform.AndroidOutgoingTextCache
 import com.lantransfer.app.platform.AndroidReceiveStorage
+import com.lantransfer.app.platform.AndroidSharedFileCopies
 import com.lantransfer.app.platform.ContentResolverSourceFiles
 import com.lantransfer.app.platform.KeystoreIdentityStore
 import com.lantransfer.app.platform.SecureRandomRng
@@ -56,6 +59,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowStatFs
 import java.io.File
 import java.security.KeyStore
 import java.time.LocalDateTime
@@ -322,6 +326,95 @@ class AndroidAppFixesTest {
         assertEquals(stored, storage.createTemp(DirRef.Default, tid, 0))
         assertEquals(0, provider.inserts)
     }
+
+    // ---- A8：系统分享文件的私有副本 ----
+
+    private fun shareProvider(content: ByteArray, name: String = "报告.pdf"): Uri {
+        val provider = Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY).get()
+        provider.file = File(ctx.cacheDir, "share-src-${System.nanoTime()}").apply { writeBytes(content) }
+        provider.name = name
+        // Robolectric 的 StatFs 默认报告 0 可用空间：登记副本目录所在位置有 400 MB 可用
+        ShadowStatFs.registerStats(File(ctx.filesDir, "shared-copies").absolutePath, 100_000, 100_000, 100_000)
+        return Uri.parse("content://${FakeShareProvider.AUTHORITY}/doc/1")
+    }
+
+    @Test
+    fun sharedCopy_keepsNameAndBytes_isAllowedAsSource_andIsDeletedWithItsDirectory() {
+        val content = ByteArray(200_000) { (it % 251).toByte() }
+        val uri = shareProvider(content)
+        val copies = AndroidSharedFileCopies(ctx)
+        val sources = ContentResolverSourceFiles(ctx, AndroidOutgoingTextCache(ctx), copies)
+
+        val meta = sources.describe(SourceRef(uri.toString()))
+        assertNotNull(meta)
+        assertEquals("报告.pdf", meta!!.name)
+        assertEquals(content.size.toLong(), meta.size)
+
+        val copy = copies.copy(uri, meta.name, meta.size, "d1", reserveBytes = 0)
+        assertNotNull(copy)
+        val file = File(Uri.parse(copy!!.value).path!!)
+        assertEquals(File(File(ctx.filesDir, "shared-copies"), "d1/报告.pdf").canonicalPath, file.canonicalPath)
+        assertArrayEquals(content, file.readBytes())
+        assertTrue(copies.owns(copy))
+        assertTrue(sources.isAllowed(copy))
+        val copyMeta = sources.describe(copy)
+        assertNotNull(copyMeta)
+        assertEquals("报告.pdf", copyMeta!!.name)
+        assertEquals("application/pdf", copyMeta.mime)
+        val reader = sources.open(copy, 0)
+        assertTrue(reader is ReadResult.Ok)
+        (reader as ReadResult.Ok).value.close()
+
+        // 没有副本组件时 file:// 仍只接受文字缓存；副本目录外的路径（含 .. 穿越）不接受
+        assertFalse(ContentResolverSourceFiles(ctx, AndroidOutgoingTextCache(ctx)).isAllowed(copy))
+        val traversal = SourceRef("file://" + File(ctx.filesDir, "shared-copies").absolutePath + "/d1/../../secret.bin")
+        assertFalse(copies.owns(traversal))
+        assertFalse(sources.isAllowed(traversal))
+
+        assertEquals(listOf(copy), copies.list())
+        assertTrue(copies.delete(copy))
+        assertFalse(file.parentFile!!.exists())
+    }
+
+    @Test
+    fun sharedCopy_refusesOversizeLowSpaceAndChangedFiles_andLeavesNothingBehind() {
+        val uri = shareProvider(ByteArray(1000) { 3 })
+        val copies = AndroidSharedFileCopies(ctx)
+        val root = File(ctx.filesDir, "shared-copies")
+
+        assertNull(copies.copy(uri, "a.bin", 1000, "big", maxBytes = 999, reserveBytes = 0))
+        assertNull(copies.copy(uri, "a.bin", 1000, "space", reserveBytes = Long.MAX_VALUE / 2))
+        // 声明的大小与实际读到的不符（读取期间文件被改动）：不采用这个副本
+        assertNull(copies.copy(uri, "a.bin", 999, "shrunk", reserveBytes = 0))
+        assertNull(copies.copy(uri, "a.bin", 1001, "grown", reserveBytes = 0))
+        assertTrue(root.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun sharedCopy_deleteUnused_keepsOnlyReferencedCopies() {
+        val uri = shareProvider(ByteArray(10) { 1 })
+        val copies = AndroidSharedFileCopies(ctx)
+        val kept = copies.copy(uri, "a.txt", 10, "k", reserveBytes = 0)!!
+        val dropped = copies.copy(uri, "a.txt", 10, "x", reserveBytes = 0)!!
+        File(File(ctx.filesDir, "shared-copies"), "empty").mkdirs()
+
+        copies.deleteUnused(setOf(kept.value))
+        assertEquals(listOf(kept), copies.list())
+        assertFalse(File(Uri.parse(dropped.value).path!!).exists())
+        assertFalse(File(File(ctx.filesDir, "shared-copies"), "empty").exists())
+    }
+
+    @Test
+    fun sharedCopy_safeName_removesSeparatorsAndFitsInto255Utf8Bytes() {
+        assertEquals("a_b_c.txt", AndroidSharedFileCopies.safeName("a/b\\c.txt"))
+        assertEquals("file", AndroidSharedFileCopies.safeName(".."))
+        assertEquals("file", AndroidSharedFileCopies.safeName("  "))
+        assertEquals("a_b", AndroidSharedFileCopies.safeName("a\u0001b"))
+        val long = AndroidSharedFileCopies.safeName("文".repeat(200) + ".docx")
+        assertTrue(long.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(long.endsWith(".docx"))
+        assertTrue(long.startsWith("文文"))
+    }
 }
 
 /** 记录查询参数的 MediaStore 替身：任何查询都返回一行（_ID = 7）。 */
@@ -367,4 +460,42 @@ class FakeMediaProvider : ContentProvider() {
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
 
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+}
+
+/** 系统分享方的替身：提供一个文件的名称、大小与内容。 */
+class FakeShareProvider : ContentProvider() {
+    var file: File? = null
+    var name: String = "file"
+
+    override fun onCreate(): Boolean = true
+
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
+        val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        return MatrixCursor(cols).apply {
+            addRow(
+                cols.map { col ->
+                    when (col) {
+                        OpenableColumns.DISPLAY_NAME -> name
+                        OpenableColumns.SIZE -> file?.length()
+                        else -> null
+                    }
+                },
+            )
+        }
+    }
+
+    override fun getType(uri: Uri): String = "application/pdf"
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
+        ParcelFileDescriptor.open(requireNotNull(file), ParcelFileDescriptor.MODE_READ_ONLY)
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+    companion object {
+        const val AUTHORITY = "com.example.share"
+    }
 }

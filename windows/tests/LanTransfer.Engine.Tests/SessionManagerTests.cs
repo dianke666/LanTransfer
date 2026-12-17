@@ -726,4 +726,67 @@ public sealed class SessionManagerTests
         Assert.Equal(new CloseReason.PeerClosed(SessionCloseReason.Unpaired), await Kit.Within(closedOnB.Task));
         await Kit.WaitUntilAsync(() => p.B.Manager.Sessions.Value.Count == 0, "B unregisters");
     }
+
+    [Fact]
+    public async Task R2_receiver_unpaired_while_reading_trust_does_not_use_the_stale_record_and_refuses()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var armed = 1;
+        // AcceptSession 在锁外读到信任之后、进入注册临界区之前，解除配对完成：先删信任，再按对端关闭（此时还没有 Session）
+        p.B.Trust.AfterGet = id =>
+        {
+            if (id == p.A.Id && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                p.B.Trust.Delete(id);
+                Assert.True(p.B.Manager.CloseAsync(id, SessionCloseReason.Unpaired).IsCompleted);
+            }
+        };
+        var r = await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id)));
+        Assert.Equal(new OpenFailure.NotTrusted(), Assert.IsType<OpenResult.Failed>(r).Failure);
+        Assert.Equal(0, Volatile.Read(ref armed));
+        Assert.Null(p.B.Manager.GetSession(p.A.Id));
+        Assert.Empty(p.B.Manager.Sessions.Value);
+        Assert.Empty(p.A.Manager.Sessions.Value);
+    }
+
+    [Fact]
+    public async Task Opening_a_session_reads_the_trust_store_without_holding_the_session_lock_on_either_side()
+    {
+        var p = new Pair2();
+        p.MutualTrust();
+        var readsA = 0;
+        var readsB = 0;
+        var heldDuringRead = 0;
+
+        // 另起线程查询 Session：读信任时若持有锁，该线程会阻塞到超时
+        static bool LockHeld(SessionManager m, DeviceId id)
+        {
+            var t = new Thread(() => m.GetSession(id)) { IsBackground = true };
+            t.Start();
+            return !t.Join(TimeSpan.FromSeconds(2));
+        }
+
+        p.A.Trust.AfterGet = id =>
+        {
+            Interlocked.Increment(ref readsA);
+            if (LockHeld(p.A.Manager, id))
+            {
+                Volatile.Write(ref heldDuringRead, 1);
+            }
+        };
+        p.B.Trust.AfterGet = id =>
+        {
+            Interlocked.Increment(ref readsB);
+            if (LockHeld(p.B.Manager, id))
+            {
+                Volatile.Write(ref heldDuringRead, 1);
+            }
+        };
+        Assert.IsType<OpenResult.Ok>(await Kit.Within(p.A.Manager.OpenAsync(new Target.Device(p.B.Id))));
+        await Kit.WaitUntilAsync(() => p.B.Manager.GetSession(p.A.Id) is not null, "B registers");
+        Assert.Equal(0, Volatile.Read(ref heldDuringRead));
+        Assert.True(Volatile.Read(ref readsA) >= 2, "decide and the pre-register check both read trust"); // decide 与注册前各一次
+        Assert.True(Volatile.Read(ref readsB) >= 1, "AcceptSession reads trust");
+    }
 }

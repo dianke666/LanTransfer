@@ -7,6 +7,7 @@ using LanTransfer.App.ViewModels;
 using LanTransfer.Domain;
 using LanTransfer.Engine;
 using LanTransfer.Engine.Ports;
+using LanTransfer.Platform.Windows.SystemServices;
 using LanTransfer.Protocol;
 
 namespace LanTransfer.App;
@@ -42,6 +43,9 @@ public partial class MainWindow : Window
         ViewModel.PairingUiStateChanged += OnPairingUiStateChanged;
         ViewModel.IncomingOfferArrived += OnIncomingOfferArrived;
         ViewModel.IncomingOfferEnded += OnIncomingOfferEnded;
+
+        // 会话页、记录页与通知中的“打开文件”都经过 FileLocator：打开可执行类文件前在这里确认
+        _app.FileLocator.ConfirmExecutable = ConfirmOpenExecutable;
 
         ThemeManager.ApplyTitleBar(this);
         _app.Lifecycle.Attach(this);
@@ -289,6 +293,24 @@ public partial class MainWindow : Window
             cancelText: UiText.BtnCancel,
             tone: DialogTone.Danger);
         return Task.FromResult(outcome == DialogOutcome.Primary);
+    }
+
+    private ExecutableOpenChoice ConfirmOpenExecutable(string path)
+    {
+        var outcome = AppDialog.ShowDialog(
+            IsVisible ? this : null,
+            UiText.DialogOpenExecutableTitle,
+            UiText.DialogOpenExecutableDesc(System.IO.Path.GetFileName(path)),
+            UiText.BtnOpenAnyway,
+            secondaryText: UiText.BtnRevealInFolder,
+            cancelText: UiText.BtnCancel,
+            tone: DialogTone.Warning);
+        return outcome switch
+        {
+            DialogOutcome.Primary => ExecutableOpenChoice.Open,
+            DialogOutcome.Secondary => ExecutableOpenChoice.RevealInFolder,
+            _ => ExecutableOpenChoice.Cancel,
+        };
     }
 
     public void HandleOpenFailure(OpenFailure failure, DeviceId? peer)

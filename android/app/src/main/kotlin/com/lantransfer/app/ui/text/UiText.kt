@@ -211,6 +211,7 @@ object UiText {
     fun dialogClearHistory(ctx: Context): String = ctx.getString(R.string.dialog_clear_history)
     fun dialogClearHistoryUnfinished(ctx: Context, count: Any): String = ctx.getString(R.string.dialog_clear_history_unfinished, count.toString())
     fun dialogNoFileManager(ctx: Context, path: Any): String = ctx.getString(R.string.dialog_no_file_manager, path.toString())
+    fun toastShareTemporaryAccess(ctx: Context, count: Any): String = ctx.getString(R.string.toast_share_temporary_access, count.toString())
     fun guideBgTitle(ctx: Context): String = ctx.getString(R.string.guide_bg_title)
     fun guideBgIntroXiaomi(ctx: Context): String = ctx.getString(R.string.guide_bg_intro_xiaomi)
     fun guideBgIntroGeneric(ctx: Context): String = ctx.getString(R.string.guide_bg_intro_generic)

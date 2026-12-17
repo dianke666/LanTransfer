@@ -5,6 +5,7 @@ import com.lantransfer.domain.DeviceIdentity
 import com.lantransfer.domain.Ipv4
 import com.lantransfer.domain.LocalInterface
 import com.lantransfer.domain.Route
+import com.lantransfer.domain.TrustedDevice
 import com.lantransfer.engine.ports.Clock
 import com.lantransfer.engine.ports.NetworkMonitor
 import com.lantransfer.engine.ports.SocketAddr
@@ -146,6 +147,13 @@ class SessionManager(
     /** 已建立 Connection、仍占用名额的入站连接及其来源 IP；注册为 Session 或关闭时归还。 */
     private val preTrustConns = HashMap<Connection, Ipv4>()
 
+    /**
+     * R2：每次 [close]（按对端关闭，解除配对走这里）加 1，只在 [lock] 内修改。注册前在锁外读信任，
+     * 读之前记下它；进入注册临界区时若已变化，说明读信任期间可能发生了解除配对，改为在锁内重读（见 [TrustRead]）。
+     */
+    @Volatile
+    private var closeEpoch = 0L
+
     /** 一次出站尝试（同一对端的并发 open 共用）。 */
     private class Attempt {
         val result = CompletableDeferred<OpenResult>()
@@ -234,7 +242,26 @@ class SessionManager(
 
     /** 主动关闭与 [peer] 的 Session（先发 SESSION_CLOSE）。 */
     suspend fun close(peer: DeviceId, reason: SessionCloseReason) {
-        session(peer)?.connection?.closeGracefully(reason)
+        val s = synchronized(lock) {
+            closeEpoch++
+            registered[peer]
+        }
+        s?.connection?.closeGracefully(reason)
+    }
+
+    /**
+     * 锁外读到的信任记录（R2）。解除配对先删除信任、再调用 [close]：
+     * - 删除在读之前完成：读到 null，拒绝；
+     * - 删除与读重叠、[close] 在注册临界区之前：epoch 已变，[current] 在锁内重读，读到 null，拒绝；
+     * - [close] 在注册临界区之后：它在表中找到刚注册的 Session 并关闭。
+     * 因此不必在锁内读信任库（Windows 的 SQLite 读写共用一把锁，长写事务期间会让锁内等待）；只有 epoch 变化时才在锁内重读。
+     */
+    private inner class TrustRead(private val peer: DeviceId) {
+        private val epoch = closeEpoch
+        private val value = trust.get(peer)
+
+        /** 在 [lock] 内调用。 */
+        fun current(): TrustedDevice? = if (closeEpoch == epoch) value else trust.get(peer)
     }
 
     private suspend fun handleInbound(conn: TcpConn) {
@@ -314,10 +341,11 @@ class SessionManager(
         var abandoned: Attempt? = null
         var duplicateOf: Session? = null
         var accepted: Session? = null
+        val read = TrustRead(peer.deviceId)
         synchronized(lock) {
             val p = peer.deviceId
-            // R2：信任检查与注册在同一临界区内：解除配对先删除信任、再在锁内查找并关闭 Session，两者不会交错
-            val trusted = trust.get(p)
+            // R2：信任在锁外读取，这里核对读取期间没有并发的解除配对（见 TrustRead）
+            val trusted = read.current()
             if (trusted == null || trusted.publicKey != peer.publicKey) {
                 refused = if (trusted == null) SessionResultCode.NOT_TRUSTED else SessionResultCode.KEY_MISMATCH
                 mismatchName = trusted?.displayName
@@ -620,13 +648,14 @@ class SessionManager(
             SessionResultCode.ACCEPTED -> {
                 var old: Session? = null
                 var untrusted = false
+                val read = TrustRead(peer.deviceId)
                 val s = synchronized(lock) {
                     if (a.aborted) {
                         null
                     } else {
                         if (outgoing[peer.deviceId] === a) outgoing.remove(peer.deviceId)
-                        // R2：msg2 之后本机可能已解除配对（删除会话）：在注册的同一临界区内再查一次信任
-                        val t = trust.get(peer.deviceId)
+                        // R2：msg2 之后本机可能已解除配对（删除会话）：注册前再查一次信任（锁外读取、锁内核对，见 TrustRead）
+                        val t = read.current()
                         if (t == null || t.publicKey != peer.publicKey) {
                             untrusted = true
                             null

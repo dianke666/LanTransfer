@@ -1077,7 +1077,7 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 
 - Clipboard（Windows）：在 STA 线程上调用 `OpenClipboard`，被占用时最多重试 1 s（13.9）。写入 `CF_UNICODETEXT` 的同时，再写一份带显式长度的私有格式 `LanTransfer.UnicodeText`；读回时，如果 `CF_UNICODETEXT` 与私有格式在第一个 NUL 之前一致，就以私有格式为准，从而保留 NUL（13.10）。
 - Clipboard（Android）：使用 `ClipData.newPlainText`。Android 10 起后台应用不能读剪贴板，所以读回校验只在前台进行；后台自动复制（13.8）只写入、不读回。
-- FileLocator：Windows 用 `SHOpenFolderAndSelectItems` 定位文件；打开文件前先用 `AssocQueryString` 检查是否有关联程序，没有则返回 `NO_HANDLER`，有则调用 `ShellExecuteEx`。Android 用 `ACTION_VIEW` + content URI + `FLAG_GRANT_READ_URI_PERMISSION`，`ActivityNotFoundException` 时返回 `NO_HANDLER`；打开目录使用 DocumentsContract 目录 URI，没有能处理的应用时返回 `NO_FILE_MANAGER`（19.3）。
+- FileLocator：Windows 用 `SHOpenFolderAndSelectItems` 定位文件；打开文件直接调用 `ShellExecuteEx`，按返回的错误码判断没有关联程序（返回 `NO_HANDLER`）。打开即会运行程序的类型（.exe、.bat、.cmd、.js、.ps1、.msi 等，以及 PATHEXT 中的扩展名）先弹出确认框，提供“仍要打开”“打开所在位置”“取消”；文件名含双向控制字符、显示的扩展名与真实扩展名不一致的，不询问也不打开，按 `NO_HANDLER` 处理。Android 用 `ACTION_VIEW` + content URI + `FLAG_GRANT_READ_URI_PERMISSION`，`ActivityNotFoundException` 时返回 `NO_HANDLER`；打开目录使用 DocumentsContract 目录 URI，没有能处理的应用时返回 `NO_FILE_MANAGER`（19.3）。
 - 只有 Windows 宿主使用、引擎层不依赖的平台服务：`FirewallManager`（检查规则、以 `--repair-firewall` 提权修复，3.8）和 `SingleInstance`。它们放在 `LanTransfer.Platform.Windows`，不算端口。
 
 ### C6 Android 平台适配（`android/app`）

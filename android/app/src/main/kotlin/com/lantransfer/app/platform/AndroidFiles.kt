@@ -14,7 +14,9 @@ import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.lantransfer.app.ui.text.UiText
 import com.lantransfer.domain.DirRef
 import com.lantransfer.domain.DirStatus
@@ -534,6 +536,7 @@ private class StreamChunkReader(private val input: java.io.InputStream) : ChunkR
 class ContentResolverSourceFiles(
     private val context: Context,
     private val textCache: OutgoingTextCache,
+    private val sharedCopies: AndroidSharedFileCopies? = null,
 ) : SourceFiles {
     private val resolver = context.applicationContext.contentResolver
     private val ownPackage = context.packageName
@@ -542,7 +545,8 @@ class ContentResolverSourceFiles(
     fun isAllowed(ref: SourceRef): Boolean {
         val uri = runCatching { Uri.parse(ref.value) }.getOrNull() ?: return false
         return when (uri.scheme?.lowercase()) {
-            "file" -> textCache.owns(ref)
+            // file:// 只接受本应用为发送准备的文件：.txt 缓存与系统分享文件的副本
+            "file" -> textCache.owns(ref) || sharedCopies?.owns(ref) == true
             "content" -> {
                 // ContentResolver 接受 “userId@authority” 形式并去掉前缀后再解析：比较前同样去掉，避免绕过检查
                 val authority = uri.authority?.substringAfterLast('@')?.lowercase() ?: return false
@@ -638,7 +642,11 @@ class ContentResolverSourceFiles(
         "mp4" -> "video/mp4"
         "mp3" -> "audio/mpeg"
         "zip" -> "application/zip"
-        else -> SourceMeta.OCTET_STREAM
+        // 系统分享文件的副本可以是任意类型：其余按系统的扩展名表推断，接收方据此选择打开它的应用
+        else -> name.substringAfterLast('.', "").takeIf { it.isNotEmpty() }
+            ?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.lowercase()) }
+            ?.let(::sanitizeMime)
+            ?: SourceMeta.OCTET_STREAM
     }
 
     private fun sanitizeMime(mime: String): String =
@@ -674,5 +682,115 @@ class AndroidOutgoingTextCache(context: Context) : OutgoingTextCache {
         val path = Uri.parse(ref.value).path ?: return false
         val parent = File(path).parentFile ?: return false
         return parent.deleteRecursively()
+    }
+}
+
+/**
+ * 系统分享传入、拿不到持久化读权限的文件的私有副本（A8）：filesDir/shared-copies/<随机 hex>/<原文件名>。
+ * 分享方给的临时读权限在本应用界面关闭或进程结束后失效，复制一份才能在离开应用后继续发送和续传。
+ * 放在 filesDir 而不是 cacheDir：系统空间紧张时会清理 cacheDir，未完成任务的源文件不能被清掉。
+ * 副本由 [LanTransferApp] 在不再被待发送列表和未结束任务引用时删除。
+ */
+class AndroidSharedFileCopies(context: Context) {
+    private val app = context.applicationContext
+    private val resolver = app.contentResolver
+    private val root = File(app.filesDir, "shared-copies")
+
+    /**
+     * 把 [uri]（名称 [name]、大小 [size]）复制到新的子目录 [dirName] 中，返回副本的 file:// 引用。
+     * 超过 [maxBytes]、复制后剩余空间会少于 [reserveBytes]、读取失败或读到的长度与 [size] 不符时返回 null，
+     * 已写入的部分一并删除（调用方改为直接引用原 URI）。耗时与文件大小成正比，须在 IO 线程调用。
+     */
+    fun copy(
+        uri: Uri,
+        name: String,
+        size: Long,
+        dirName: String,
+        maxBytes: Long = MAX_COPY_BYTES,
+        reserveBytes: Long = FREE_SPACE_RESERVE,
+    ): SourceRef? {
+        if (size < 0 || size > maxBytes) return null
+        var dir: File? = null
+        return try {
+            root.mkdirs()
+            if (StatFs(root.absolutePath).availableBytes - size < reserveBytes) return null
+            dir = File(root, dirName).apply { mkdirs() }
+            val file = File(dir, safeName(name))
+            var copied = 0L
+            val input = resolver.openInputStream(uri) ?: run {
+                dir.deleteRecursively()
+                return null
+            }
+            input.use { ins ->
+                FileOutputStream(file).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        copied += n
+                        // 实际内容比声明的大小长：不是一个稳定的文件，不复制
+                        if (copied > size) throw IOException("source grew while copying")
+                        out.write(buf, 0, n)
+                    }
+                    out.fd.sync()
+                }
+            }
+            if (copied != size) throw IOException("source size changed while copying")
+            SourceRef(Uri.fromFile(file).toString())
+        } catch (e: Throwable) {
+            dir?.deleteRecursively()
+            null
+        }
+    }
+
+    /** [ref] 是否是本目录中的副本（防路径穿越：按规范路径比较）。 */
+    fun owns(ref: SourceRef): Boolean {
+        if (!ref.value.startsWith("file://")) return false
+        val path = ref.value.toUri().path ?: return false
+        return runCatching { File(path).canonicalPath.startsWith(root.canonicalPath + File.separator) }.getOrDefault(false)
+    }
+
+    /** 全部副本的引用。 */
+    fun list(): List<SourceRef> =
+        root.listFiles()?.flatMap { sub ->
+            sub.listFiles()?.filter { it.isFile }?.map { SourceRef(Uri.fromFile(it).toString()) }.orEmpty()
+        }.orEmpty()
+
+    /** 删除 [ref] 所在的整个子目录；不是本目录中的副本时返回 false。 */
+    fun delete(ref: SourceRef): Boolean {
+        if (!owns(ref)) return false
+        val parent = ref.value.toUri().path?.let { File(it).parentFile } ?: return false
+        return parent.deleteRecursively()
+    }
+
+    /** 删除不在 [keep] 中的副本及其子目录，以及没有文件的空子目录。 */
+    fun deleteUnused(keep: Set<String>) {
+        root.listFiles()?.forEach { sub ->
+            val files = sub.listFiles()?.filter { it.isFile }.orEmpty()
+            if (files.none { Uri.fromFile(it).toString() in keep }) sub.deleteRecursively()
+        }
+    }
+
+    companion object {
+        /** 超过这个大小的分享文件不复制（直接引用原 URI，离开应用后可能无法续传）。 */
+        const val MAX_COPY_BYTES = 512L * 1024 * 1024
+
+        /** 复制后至少保留的剩余空间，避免把存储写满影响接收和系统。 */
+        const val FREE_SPACE_RESERVE = 1024L * 1024 * 1024
+
+        /** 副本文件名：保留原名（对端看到的名称），去掉路径分隔符与控制字符，按 UTF‑8 截到 255 字节以内。 */
+        internal fun safeName(raw: String): String {
+            val cleaned = raw.map { if (it == '/' || it == '\\' || it == '\u0000' || it.isISOControl()) '_' else it }
+                .joinToString("").trim().ifEmpty { "file" }
+                .let { if (it == "." || it == "..") "file" else it }
+            if (cleaned.toByteArray(Charsets.UTF_8).size <= 255) return cleaned
+            val dot = cleaned.lastIndexOf('.')
+            val ext = if (dot > 0 && cleaned.length - dot <= 16) cleaned.substring(dot) else ""
+            var base = cleaned.substring(0, cleaned.length - ext.length)
+            while ((base + ext).toByteArray(Charsets.UTF_8).size > 255 && base.isNotEmpty()) {
+                base = base.substring(0, base.offsetByCodePoints(base.length, -1).coerceAtLeast(0))
+            }
+            return base + ext
+        }
     }
 }

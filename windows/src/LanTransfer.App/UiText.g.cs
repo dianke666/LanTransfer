@@ -221,6 +221,9 @@ public static class UiText
     public static string DialogClearHistoryUnfinished(object count) => string.Format(ZhCn, Get("dialog_clear_history_unfinished"), count);
     public static string DialogExitTransferTitle => Get("dialog_exit_transfer_title");
     public static string DialogExitTransferDesc => Get("dialog_exit_transfer_desc");
+    public static string DialogOpenExecutableTitle => Get("dialog_open_executable_title");
+    public static string DialogOpenExecutableDesc(object name) => string.Format(ZhCn, Get("dialog_open_executable_desc"), name);
+    public static string BtnOpenAnyway => Get("btn_open_anyway");
     public static string NotifyTextTitle(object peer) => string.Format(ZhCn, Get("notify_text_title"), peer);
     public static string NotifyFileDoneTitle(object peer) => string.Format(ZhCn, Get("notify_file_done_title"), peer);
     public static string NotifyPairReqTitle => Get("notify_pair_req_title");

@@ -395,6 +395,37 @@ public sealed class PlatformWindowsTests : IDisposable
     }
 
     [Fact]
+    public void Opening_an_executable_type_asks_first_and_does_not_run_it_when_not_confirmed()
+    {
+        // 真的运行时会写出 marker：用来确认没有运行
+        var marker = Path.Combine(_tempDir, "ran.txt");
+        var path = Path.Combine(_tempDir, "setup.cmd");
+        File.WriteAllText(path, $"@echo ran> \"{marker}\"\r\n");
+        var locator = new ShellFileLocator(new FileSystemReceiveStorage(() => [new DirRef.Path(_tempDir)]));
+
+        // 没有设置确认回调（界面尚未就绪）：按取消处理
+        Assert.Equal(LocateResult.Ok, locator.OpenFile(new StoredFileRef(path), "application/x-bat"));
+
+        var asked = new List<string>();
+        locator.ConfirmExecutable = p =>
+        {
+            asked.Add(p);
+            return ExecutableOpenChoice.Cancel;
+        };
+        Assert.Equal(LocateResult.Ok, locator.OpenFile(new StoredFileRef(path), "application/x-bat"));
+        Assert.Equal([path], asked);
+
+        // 用双向控制字符伪装扩展名的文件不询问，仍按“没有可打开的应用”处理
+        var disguised = Path.Combine(_tempDir, "invoice‮fdp.exe");
+        File.WriteAllText(disguised, "not a program");
+        Assert.Equal(LocateResult.NoHandler, locator.OpenFile(new StoredFileRef(disguised), "application/pdf"));
+        Assert.Single(asked);
+
+        Thread.Sleep(300);
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
     public void Accept_errors_only_stop_the_accept_loop_when_the_listener_is_closed()
     {
         static System.Net.Sockets.SocketException E(System.Net.Sockets.SocketError e) => new((int)e);

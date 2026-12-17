@@ -16,6 +16,7 @@ import com.lantransfer.engine.testing.InMemoryNetwork
 import com.lantransfer.engine.testing.InMemoryTrustStore
 import com.lantransfer.protocol.Bytes
 import com.lantransfer.protocol.Bytes16
+import com.lantransfer.protocol.DeviceId
 import com.lantransfer.protocol.DeviceType
 import com.lantransfer.protocol.EphemeralKeySource
 import com.lantransfer.protocol.Fingerprint
@@ -40,6 +41,7 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -47,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlin.concurrent.thread
 
 private val ifA = iface("wlan0", 192, 168, 1, 2)
 private val ifB = iface("wlan0", 192, 168, 1, 3)
@@ -552,6 +555,58 @@ class SessionManagerTest : FunSpec({
                 p.a.manager.sessions.value shouldBe emptyMap()
                 closedOnB.await().reason shouldBe CloseReason.PeerClosed(SessionCloseReason.UNPAIRED)
                 p.b.manager.sessions.value shouldBe emptyMap()
+            }
+        }
+
+        test("接收方读取信任期间发生解除配对（删除信任后按对端关闭）：读到的旧记录不被采用，拒绝 Session") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                var armed = true
+                // acceptSession 在锁外读到信任之后、进入注册临界区之前，解除配对完成：先删信任，再按对端关闭（此时还没有 Session）
+                p.b.trust.afterGet = { id ->
+                    if (armed && id == p.a.id) {
+                        armed = false
+                        p.b.trust.delete(id)
+                        launch(start = CoroutineStart.UNDISPATCHED) { p.b.manager.close(id, SessionCloseReason.UNPAIRED) }
+                    }
+                }
+                p.a.manager.open(Target.Device(p.b.id)) shouldBe OpenResult.Failed(OpenFailure.NotTrusted)
+                runCurrent()
+                armed shouldBe false
+                p.b.manager.session(p.a.id).shouldBeNull()
+                p.b.manager.sessions.value shouldBe emptyMap()
+                p.a.manager.sessions.value shouldBe emptyMap()
+            }
+        }
+
+        test("建立 Session 时读取信任库不持有 SessionManager 的锁（双方都检查）") {
+            runTest {
+                val p = Pair2(this)
+                p.mutualTrust()
+                var readsA = 0
+                var readsB = 0
+                var heldDuringRead = false
+                // 另起线程查询 Session：读信任时若持有锁，该线程会阻塞到超时
+                fun lockHeld(m: SessionManager, id: DeviceId): Boolean {
+                    val t = thread { m.session(id) }
+                    t.join(2_000)
+                    return t.isAlive
+                }
+                p.a.trust.afterGet = { id ->
+                    readsA++
+                    if (lockHeld(p.a.manager, id)) heldDuringRead = true
+                }
+                p.b.trust.afterGet = { id ->
+                    readsB++
+                    if (lockHeld(p.b.manager, id)) heldDuringRead = true
+                }
+                p.a.manager.open(Target.Device(p.b.id)).shouldBeInstanceOf<OpenResult.Ok>()
+                runCurrent()
+                heldDuringRead shouldBe false
+                (readsA >= 2) shouldBe true // decide 与注册前各一次
+                (readsB >= 1) shouldBe true // acceptSession
+                p.b.manager.session(p.a.id).shouldNotBeNull()
             }
         }
     }
