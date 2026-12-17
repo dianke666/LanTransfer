@@ -70,5 +70,8 @@ desktop.ini
 # 日志
 *.log
 
+# Python 字节码缓存（shared/ui-text/generate.py 运行时生成）
+__pycache__/
+
 # 本机开发辅助脚本与临时输出（各机器的 SDK 路径不同，不提交）
 .dev/

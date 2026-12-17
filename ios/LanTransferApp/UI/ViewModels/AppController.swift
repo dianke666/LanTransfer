@@ -451,7 +451,8 @@ public final class AppController {
     }
 
     public func sendTextAsTxtFile(peer: DeviceId, text: String) {
-        let fileName = "text_\(LocalDateTime.from(date: Date()).compactTimestamp).txt"
+        // C1.12 / 11.13：文件名与 Android、Windows 一致
+        let fileName = "文字_\(LocalDateTime.from(date: Date()).compactTimestamp).txt"
         do {
             // 直接写入发送暂存目录，断点续传与重启后仍可读取，任务结束后随暂存副本一起删除
             let fileURL = try OutgoingFileStaging.newEntryURL(fileName: fileName)
