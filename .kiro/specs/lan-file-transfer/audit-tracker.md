@@ -664,3 +664,8 @@
 - lint 警告：UseKtx 从基线 29 条变为 34 条，ObsoleteSdkInt、AppBundleLocaleChanges 各 1 条不变。新增的 5 条都是 `AndroidFiles.kt` 中新增的 `Uri.parse` 调用（AU-D11、AU-D17），与该文件原有的 21 处写法一致，未改。
 - iOS 未构建（iOS 暂停）。已知 iOS 向量一致性测试会在 AU-L5 新增的 2 条文件名向量上失败。
 - 需要真机或手动验证：Inno 安装脚本与 installer 工作流（AU-M8、L8、L10，本机无 ISCC）；MediaStore 与 SAF 分支（AU-M7、D11、D17）；唤醒锁续期（AU-D12）；SAF 目录打开（AU-D14）；通知按钮（AU-D15）；通知冷启动激活（AU-D9）；Windows 对话框与设置保存失败提示（AU-L6、D7）。
+
+### 测试修正：Windows 传输测试的等待上限从 20 s 调到 60 s（2026-12-17，Windows 测试）
+- 原因：`TransferTestKit.AwaitAsync`（`AwaitStateAsync` 等都经过它）按真实时间最多等 20 s。CI 的 4 核虚拟机上全量测试并行运行时，`MoreThan1000Files_Refused_Exactly1000Accepted`（1000 个文件）和 `ReceiverNoResponse_StillWaitingAt59999ms_BothNoResponseAt60000ms` 偶发在 20 s 时超时；单独运行各约 3 s。2942473 的 windows CI 第一次失败，重跑后通过。
+- 改动：默认上限改为 60 s。上限只决定失败时多久报错，不影响测试判断。`Kit.Within`、`Kit.WaitUntilAsync` 的 10 s 上限未改。
+- 验证：`dotnet build -c Release` 0 警告；限制 4 核运行 `dotnet test --solution LanTransfer.sln -c Release` 5 轮，均为 428/428。改动之前同样条件下 5 轮中有 1 轮超时。

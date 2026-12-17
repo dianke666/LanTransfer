@@ -260,7 +260,11 @@ internal sealed class XferDevice : IDisposable
     /// <summary>默认接收目录中已提交的文件。</summary>
     public Dictionary<string, Bytes> Received() => Storage.FilesIn(DirRef.Default.Instance).ToDictionary(kv => kv.Key, kv => kv.Value);
 
-    public Task<ValueList<TransferTaskView>> AwaitAsync(Func<ValueList<TransferTaskView>, bool> pred, int timeoutMs = 20_000) =>
+    /// <summary>
+    /// 等到任务列表满足条件（真实时间上限，默认 60 s）。上限只决定失败时多久报错：CI 的 4 核虚拟机在全量并行测试时，
+    /// 一个 1000 个文件的任务可能接近 20 s，原来的 20 s 上限会偶发超时。
+    /// </summary>
+    public Task<ValueList<TransferTaskView>> AwaitAsync(Func<ValueList<TransferTaskView>, bool> pred, int timeoutMs = 60_000) =>
         Kit.Within(Engine.Tasks.FirstAsync(pred, Kit.Ct), timeoutMs);
 
     public Task<ValueList<TransferTaskView>> AwaitStateAsync(TransferId id, TaskState s) => AwaitAsync(l => l.Any(v => v.Id == id && v.Task.State == s));
