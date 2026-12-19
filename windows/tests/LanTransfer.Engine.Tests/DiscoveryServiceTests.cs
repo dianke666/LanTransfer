@@ -140,7 +140,7 @@ public sealed class DiscoveryServiceTests
         Assert.Single(w.A.Service.Devices.Value);
 
         await TextKit.StepToAsync(w.Clock, t0 + 12_000, step: 1_000);
-        await Kit.WaitUntilAsync(() => w.A.Service.Devices.Value.Count == 0, "expiry removal");
+        await TextKit.StepUntilAsync(w.Clock, () => w.A.Service.Devices.Value.Count == 0, "expiry removal");
         Assert.NotNull(w.A.Trust.Get(w.B.Identity.DeviceId));
     }
 
@@ -179,7 +179,6 @@ public sealed class DiscoveryServiceTests
         await Kit.WaitUntilAsync(() => w.B.Service.Status.Value is DiscoveryStatus.Unavailable { Reason: DiscoveryService.SendFailed }, "send failed status");
 
         w.B.Transport.UdpSendFails = false;
-        await TextKit.StepToAsync(w.Clock, w.Clock.MonotonicMs() + 2_500, step: 500);
-        await Kit.WaitUntilAsync(() => w.B.Service.Status.Value is DiscoveryStatus.Running, "recovered running");
+        await TextKit.StepUntilAsync(w.Clock, () => w.B.Service.Status.Value is DiscoveryStatus.Running, "recovered running");
     }
 }

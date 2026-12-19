@@ -222,8 +222,7 @@ public sealed class EngineHostTests
         await w.B.Host.StartNetworkingAsync(Kit.Ct);
         w.A.TrustsEachOther(w.B);
 
-        await TextKit.StepToAsync(w.Clock, w.Clock.MonotonicMs() + 2_500, step: 500);
-        await Kit.WaitUntilAsync(() => w.B.Services.Discovery.Devices.Value.Any(d => d.DeviceId == w.A.Id), "B discovers A");
+        await TextKit.StepUntilAsync(w.Clock, () => w.B.Services.Discovery.Devices.Value.Any(d => d.DeviceId == w.A.Id), "B discovers A");
 
         Assert.IsType<SendCheck.Sent>(await w.B.Services.Text.SendAsync(w.A.Id, "你好，来自 Windows"));
         var items = await Kit.Within(w.A.Services.Text.Conversation(w.B.Id).FirstAsync(l => l.Count > 0, Kit.Ct));
@@ -249,8 +248,7 @@ public sealed class EngineHostTests
         await w.B.Host.StartNetworkingAsync(Kit.Ct);
         w.A.TrustsEachOther(w.B);
 
-        await TextKit.StepToAsync(w.Clock, w.Clock.MonotonicMs() + 2_500, step: 500);
-        await Kit.WaitUntilAsync(() => w.A.Services.Discovery.Devices.Value.Any(d => d.DeviceId == w.B.Id), "A discovers B");
+        await TextKit.StepUntilAsync(w.Clock, () => w.A.Services.Discovery.Devices.Value.Any(d => d.DeviceId == w.B.Id), "A discovers B");
 
         await w.A.Services.Text.SendAsync(w.B.Id, "hi");
         await Kit.Within(w.B.Services.Text.Conversation(w.A.Id).FirstAsync(l => l.Count > 0, Kit.Ct));

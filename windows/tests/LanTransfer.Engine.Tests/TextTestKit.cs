@@ -54,6 +54,26 @@ internal static class TextKit
         }
     }
 
+    /// <summary>
+    /// 一边按 <paramref name="step"/> 推进假时钟一边等待条件成立（真实时间上限 <paramref name="timeoutMs"/>）。
+    /// 周期任务（例如每 2 s 一次的设备公告）在线程池上启动，CI 机器慢时它们可能在时钟推进之后才开始计时；
+    /// 只推进固定时长再按真实时间等待，时钟停住后下一次触发永远不会到来。
+    /// </summary>
+    public static async Task StepUntilAsync(FakeClock clock, Func<bool> condition, string what, long step = 250, int timeoutMs = 10_000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition())
+        {
+            if (Environment.TickCount64 > deadline)
+            {
+                Assert.Fail($"timed out waiting for {what}");
+            }
+
+            clock.AdvanceBy(step);
+            await Task.Delay(5, Kit.Ct);
+        }
+    }
+
     /// <summary>读取 Session 的下一条应用消息（真实时间上限 10 s）。</summary>
     public static async Task<ProtocolMessage> NextAsync(Session s) => await Kit.Within(s.Incoming.ReadAsync(Kit.Ct).AsTask());
 }
