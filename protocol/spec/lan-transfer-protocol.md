@@ -23,7 +23,7 @@
 | 扫码配对每个候选地址的预算 | 5 s |
 | 前导响应超时 | 10 s |
 | 配对响应超时 / 拒绝后冷却期 | 60 s / 60 s |
-| Pairing_Token 有效期 / 最大失败次数 / 长度 | 5 min / 5 次 / 16 字节 |
+| Pairing_Token 有效期 / 每个来源 IP 的最大失败次数 / 长度 | 5 min / 5 次 / 16 字节 |
 | 文字送达确认超时 | 10 s |
 | File_Offer 响应超时 | 接收方 60 s；发送方保底 65 s |
 | 心跳空闲发送间隔 / 判定无响应 | 5 s / 15 s |
@@ -37,6 +37,18 @@
 | 单个 File_Offer 文件数 / 单个文件大小上限 | 1–1000 / 1 TiB（1,099,511,627,776 字节） |
 | 公告长度上限 | 512 字节 |
 | 二维码文本长度上限 / 最多 IP 数 | 512 字节 / 4 |
+
+下列限制是各端实现自己的保护措施，不改变线上格式。两端取值相同，第三方实现应采用相同或更宽松的取值，否则对方的正常行为可能被拒绝：
+
+| 限制 | 值 | 超出时 |
+|---|---|---|
+| 每个对端未结束的接收任务（含已中断） | 16 个 | 新 File_Offer 回复 FILE_OFFER_REPLY(REJECT) |
+| 每个对端新建接收任务 | 每 60 s 最多 30 个（滑动窗口） | 同上 |
+| 每个连接未发出的数据 | 32 MiB | 按“对方无响应”关闭连接 |
+| 未完成认证的入站连接 | 合计 16 个，每个来源 IP 4 个 | 新连接直接关闭 |
+| 续传每一步的等待 | 30 s，校验已有数据时按 16 MiB/s 追加时间 | 任务记为中断 |
+| 等待 PAIR_COMPLETE / QR_PAIR_RESULT | 15 s | 配对失败 |
+| 发现列表中的未配对设备 | 256 个 | 新设备不加入列表 |
 
 ## 2 通用编码规则
 
@@ -106,7 +118,7 @@ Announcement := "LTDA"（4C 54 44 41） ‖ Struct
 - 公告只包含以上 6 项（需求 5.6）。最坏情况约 183 字节，不超过 512 字节（需求 23.1）。
 - 发送：在每个活动接口上，每个周期向该接口的定向广播地址和组播组 239.255.42.58（端口 42581，TTL 1）各发送 1 份。新接口出现时立即发送一次。
 - 接收端按设备 ID 去重。以下数据报直接丢弃，不提示用户，也不重置该设备的过期计时（需求 23.2）：长度超过 512 字节、magic 不符、Struct 不合法或缺少字段、名称不是合法 UTF‑8 或码点数不在 1–32 之间、设备类型不在 {1, 2, 3} 中、端口为 0。
-- 来源地址不是与接收接口处于同一子网的私有 IPv4 地址、或设备 ID 为本机 ID 的公告同样丢弃（需求 2.9、5.5）。
+- 来源地址不是与接收接口处于同一子网的私有 IPv4 地址、或设备 ID 为本机 ID 的公告同样丢弃（需求 2.9、5.5）。取不到接收接口时（Android 的 Java 套接字接口不提供），改为检查来源是否在本机任一局域网接口的子网内。
 
 ## 4 QR_Payload
 
@@ -462,9 +474,10 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
 
 - 扫描方按 QR_Payload 中 ipv4_list 的顺序尝试各个地址（过滤掉不在本机子网内的地址），每个地址最长 5 s，在第一个成功建立的连接处停止。
 - 握手 intent = QR_PAIR。msg2 中显示方公钥的指纹必须与 QR_Payload 中的 fingerprint 一致，否则不发送 msg3，也不发送令牌。
-- 握手完成后扫描方发送 QR_PAIR_REQUEST(token)。显示方校验令牌：5 分钟内生成、未被使用、是当前最新的令牌、失败次数少于 5 次。
+- 握手完成后扫描方发送 QR_PAIR_REQUEST(token)。显示方校验令牌：5 分钟内生成、未被使用、是当前最新的令牌、该连接来源 IP 的失败次数少于 5 次。
   - 有效：显示方暂存信任并回复 QR_PAIR_RESULT(OK)；扫描方保存信任并发送 PAIR_COMPLETE；显示方收到后提交信任。
-  - 无效：回复 QR_PAIR_RESULT(TOKEN_INVALID)，失败次数加 1。
+  - 无效：回复 QR_PAIR_RESULT(TOKEN_INVALID) 并关闭连接，该来源 IP 的失败次数加 1。失败只拒绝这个来源，不使令牌对其他来源失效，也不触发二维码刷新。
+  - 显示方已有一个正在进行的扫码配对（令牌使用中）时，新的 QR_PAIR_REQUEST 同样按无效处理。
 
 ## 12 Session 规则
 
@@ -513,4 +526,5 @@ SAS         := u64_be(SHA‑256("LanTransfer-SAS-v1" ‖ pkI ‖ pkR ‖ nI ‖ 
   - 接收方收到 SKIP 时，本地已结束的文件保持不变；本地仍未结束的文件（发送方读取失败、FILE_READ_FAILED 没有送达）按读取失败处理并删除临时文件。接收方收到 RESTART 时，本地已结束的文件保持不变，不删除，也不重新接收。
   续传不需要接收方再次确认。双方从本地数据重新计算 [0, start) 部分的 SHA‑256，再继续增量计算。
 - **取消**：TRANSFER_CANCEL 发出或收到后 1–2 s 内停止收发；接收方在 5 s 内删除未完成文件的临时文件，保留已完成的文件。对“已中断”的任务取消时，本机先记录待发送的取消通知，下次与该对端建立 Session 后 2 s 内发出。
-- **对端不认识该任务**：收到 RESUME_REQUEST、TRANSFER_CANCEL 等引用未知 transfer_id 的消息时，回复 TRANSFER_CANCEL(transfer_id, UNKNOWN_TRANSFER)；但收到的消息本身就是 reason = UNKNOWN_TRANSFER 的 TRANSFER_CANCEL 时不再回复，避免往复。收到 UNKNOWN_TRANSFER 的一方把任务标为“对方已取消”。
+- **对端不认识该任务**：收到引用未知 transfer_id 的 FILE_CHUNK、FILE_END、FILE_READ_FAILED、RESUME_REQUEST、RESUME_STATE、RESUME_PLAN 时，回复 TRANSFER_CANCEL(transfer_id, UNKNOWN_TRANSFER)。引用未知 transfer_id 的 TRANSFER_CANCEL、FILE_ACK、FILE_RESULT、FILE_OFFER_REPLY 一律忽略，不回复，避免往复。收到 UNKNOWN_TRANSFER 的一方把任务标为“对方已取消”。
+- **任务已结束**：已结束的任务（包括已从内存移出、只在任务记录中的）收到 RESUME_REQUEST 时，本端是已完成的接收方则回复全部文件已结束的 RESUME_STATE（对方据此全部 SKIP 并完成），否则回复 TRANSFER_CANCEL(USER)；收到 RESUME_STATE 时回复 TRANSFER_CANCEL(USER)；其他迟到的消息忽略。

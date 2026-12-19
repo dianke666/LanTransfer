@@ -28,10 +28,12 @@ private fun errorName(e: DecodeError) = when (e) {
 
 /** 跨端一致性（任务 6.2）：Kotlin 实现逐条满足 protocol/test-vectors 中的期望，并检查向量覆盖（需求 24.2、24.3、24.7、24.8）。 */
 class TestVectorConformanceTest : FunSpec({
-    test("manifest 列出全部向量文件") {
-        TestVectors.files() shouldContainAll listOf(
+    // RC-18：manifest 与本端读取的向量文件必须完全一致。新增向量文件时这里失败，提醒同时接入两端的测试
+    // （filename-sanitizer.json 由 core:domain 的 FileNamesTest 读取）
+    test("manifest 列出的向量文件与本端读取的完全一致") {
+        TestVectors.files().toSet() shouldBe setOf(
             "frames.json", "frames-invalid.json", "text-messages.json", "utf8-invalid.json", "announcements.json",
-            "qr-payloads.json", "preamble.json", "noise-xx.json", "verification-code.json",
+            "qr-payloads.json", "preamble.json", "noise-xx.json", "verification-code.json", "filename-sanitizer.json",
         )
     }
 

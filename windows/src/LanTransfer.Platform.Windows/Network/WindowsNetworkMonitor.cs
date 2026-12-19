@@ -9,11 +9,16 @@ namespace LanTransfer.Platform.Windows.Network;
 
 /// <summary>
 /// Windows 网络接口监视器（设计 C7.1、Architecture）：监听 NetworkAddressChanged 并定时轮询（常态 2 s，存在 Session 时 1 s）。
-/// 只选取状态为 Up、非 Loopback / Tunnel、带私有 IPv4 的接口，按“默认网关 → Wi‑Fi/以太网 → 非虚拟网卡 → 虚拟网卡”排序。
+/// 只选取状态为 Up、非 Loopback / Tunnel / PPP、不是 VPN 网卡、带私有 IPv4 的接口，按“默认网关 → Wi‑Fi/以太网 → 非虚拟网卡 → 虚拟网卡”排序。
+/// RC-8：VPN 网卡（TAP、Wintun、WireGuard、ZeroTier、Tailscale 等）与 Android 一样排除，否则同一 VPN 网段的主机能收到本机公告、发起连接。
+/// Hyper-V、VMware 等虚拟交换机可能桥接着真实的局域网，只排在最后，不排除。
 /// </summary>
 public sealed class WindowsNetworkMonitor : INetworkMonitor, IDisposable
 {
-    private static readonly string[] VirtualMarkers = ["vethernet", "hyper-v", "vmware", "virtualbox", "wsl", "vbox", "tap-", "tun", "tailscale", "zerotier"];
+    private static readonly string[] VirtualMarkers = ["vethernet", "hyper-v", "vmware", "virtualbox", "wsl", "vbox"];
+
+    /// <summary>按名称或描述识别的 VPN 网卡标记（不区分大小写）。</summary>
+    private static readonly string[] VpnMarkers = ["tap-", "wintun", "wireguard", "openvpn", "zerotier", "tailscale", "vpn", "tun"];
 
     private readonly ObservableState<ValueList<LocalInterface>> _interfaces;
     private readonly CancellationTokenSource _cts = new();
@@ -72,7 +77,8 @@ public sealed class WindowsNetworkMonitor : INetworkMonitor, IDisposable
                     continue;
                 }
 
-                if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel or NetworkInterfaceType.Ppp
+                    || IsVpnAdapter(ni.Name, ni.Description))
                 {
                     continue;
                 }
@@ -135,9 +141,13 @@ public sealed class WindowsNetworkMonitor : INetworkMonitor, IDisposable
         }
     }
 
-    private static bool IsVirtualAdapter(string name, string description)
+    internal static bool IsVpnAdapter(string name, string description) => HasMarker(VpnMarkers, name, description);
+
+    private static bool IsVirtualAdapter(string name, string description) => HasMarker(VirtualMarkers, name, description);
+
+    private static bool HasMarker(string[] markers, string name, string description)
     {
-        foreach (var m in VirtualMarkers)
+        foreach (var m in markers)
         {
             if (name.Contains(m, StringComparison.OrdinalIgnoreCase) || description.Contains(m, StringComparison.OrdinalIgnoreCase))
             {

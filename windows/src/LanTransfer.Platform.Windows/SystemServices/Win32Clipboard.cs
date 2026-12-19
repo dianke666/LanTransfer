@@ -19,6 +19,18 @@ public sealed class Win32Clipboard : IClipboard
 
     private static readonly uint PrivateFormatId = RegisterClipboardFormatW(PrivateFormatName);
 
+    /// <summary>
+    /// RC-10：传来的文字常是密码、验证码。写入时附带这两个格式（值为 DWORD 0），Windows 不把内容放进剪贴板历史（Win+V），
+    /// 也不同步到云剪贴板；与 Android 标记 IS_SENSITIVE（AU-L15）对应。
+    /// </summary>
+    internal static readonly string[] SensitiveFormatNames = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
+
+    private static readonly uint[] SensitiveFormatIds = [.. SensitiveFormatNames.Select(RegisterClipboardFormatW)];
+
+    /// <summary>写入时附带的标记格式及其数据（DWORD 0）；注册失败（ID 为 0）的格式跳过。</summary>
+    internal static IReadOnlyList<(uint Format, byte[] Data)> SensitiveMarks() =>
+        [.. SensitiveFormatIds.Where(id => id != 0).Select(id => (id, new byte[4]))];
+
     public Task<ClipRead> ReadTextAsync(CancellationToken ct = default) =>
         RunStaAsync(() => ReadCore(), ct);
 
@@ -101,6 +113,12 @@ public sealed class Win32Clipboard : IClipboard
                 {
                     return new ClipWrite.Failed();
                 }
+            }
+
+            // 3. 不进剪贴板历史、不上传云剪贴板（RC-10）。只是附加标记，写入失败不影响复制结果
+            foreach (var (format, data) in SensitiveMarks())
+            {
+                _ = SetGlobalData(format, data);
             }
         }
         catch

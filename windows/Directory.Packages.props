@@ -12,7 +12,7 @@
 
   <ItemGroup Label="UI 与通知">
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageVersion Include="Microsoft.WindowsAppSDK" Version="2.5.1" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.2" />
     <PackageVersion Include="QRCoder" Version="1.6.0" />
   </ItemGroup>
 

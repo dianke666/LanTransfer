@@ -441,6 +441,24 @@ class TextServiceTest : FunSpec({
             }
         }
 
+        test("RC-12：启动恢复中途读取正文失败时，未送达的文字仍可重试") {
+            runTest {
+                val w = TextWorld(this)
+                runCurrent()
+                val failed = TextRecord(0, w.b.d.id, "B", messageIdOf(7), Direction.SEND, Bytes.of(utf8("未送达")), 1_000, RecordTime(1_000, 480), TextStatus.FAILED)
+                w.a.history.appendText(failed)
+                // 第 1 次读取未送达文字的正文，第 2 次是第一个对端的第一批正文
+                w.a.history.failLoadTextsCall = { it == 2 }
+                w.a.service.restoreOnStartup()
+                w.a.service.outgoingCount shouldBe 1
+                w.a.history.failLoadTextsCall = { false }
+                w.a.service.retry(messageIdOf(7))
+                runCurrent()
+                w.a.history.findText(w.b.d.id, messageIdOf(7)).shouldNotBeNull().status shouldBe TextStatus.DELIVERED
+                w.a.service.outgoingCount shouldBe 0
+            }
+        }
+
         test("启动恢复时已送达的记录不进入发送状态表，发送失败的仍可重试") {
             runTest {
                 val w = TextWorld(this)

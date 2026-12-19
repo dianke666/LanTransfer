@@ -43,7 +43,7 @@ public sealed class AppController : IDisposable
         TextCache = new WindowsOutgoingTextCache(Path.Combine(DataDir, "cache", "outgoing-text"));
         Clipboard = new Win32Clipboard();
         FileLocator = new ShellFileLocator(ReceiveStorage);
-        Notifier = new AppNotificationNotifier(onNotificationAction, UiTextMapper.NotificationStatus);
+        Notifier = new AppNotificationNotifier(onNotificationAction, UiTextMapper.NotificationStatus, App.Log);
         Firewall = new FirewallManager();
         PowerGuard = new PowerGuard();
 

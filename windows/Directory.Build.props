@@ -7,6 +7,11 @@
     <Deterministic>true</Deterministic>
     <IsPackable>false</IsPackable>
     <Product>LanTransfer</Product>
+    <!--
+      版本号唯一来源（RC-14）：程序集与文件版本由它生成；installer.yml 读取它传给 Inno Setup，
+      并核对打出的 v* 标签与它一致。发布新版本时只改这里（Android 的 versionName / versionCode 另行修改）。
+    -->
+    <Version>1.0.0</Version>
   </PropertyGroup>
 
   <!-- 警告即错误：编译器、分析器、MSBuild 与 NuGet 警告都会使构建失败 -->

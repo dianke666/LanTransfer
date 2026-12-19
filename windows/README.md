@@ -10,7 +10,7 @@
 | `src/LanTransfer.Platform.Windows/` | `net10.0-windows10.0.19041.0` | SQLite M2 存储、DPAPI 身份、JSON 设置、局域网传输、Win32 无损剪贴板、Shell 定位、防火墙管理、单实例/防休眠与 Windows App SDK 通知 |
 | `src/LanTransfer.App/` | `net10.0-windows10.0.19041.0` | Fluent Win11 现代 WPF 应用（浅/深/跟随系统主题、沉浸式暗色标题栏、托盘、自定义中文对话框与无损选区复制） |
 | `tools/LanTransfer.PeerCli/` | `net10.0` | 命令行对端骨架（供后续跨端自动化互通测试使用） |
-| `tests/` | — | Protocol (69) / Domain (111) / Engine (188) / Platform.Windows (32) 共 400 项测试与共享测试库 `LanTransfer.Testing` |
+| `tests/` | — | Protocol (69) / Domain (119) / Engine (216) / Platform.Windows (51) 共 455 项测试与共享测试库 `LanTransfer.Testing` |
 | `installer/` | — | Inno Setup 6 安装脚本（`LanTransfer.iss`）与完整简体中文语言文件（`Languages/ChineseSimplified.isl`） |
 
 各组件与 Kotlin 侧同名镜像（C# 使用 PascalCase）。
@@ -32,6 +32,11 @@ dotnet test --solution LanTransfer.sln
 dotnet publish src/LanTransfer.App -c Release -o publish/LanTransfer   # win-x64 自包含 + ReadyToRun
 iscc installer/LanTransfer.iss                                       # 生成安装包 installer/Output/LanTransfer-Setup-1.0.0-win-x64.exe
 ```
+
+- Inno Setup 默认安装后不会把 `iscc` 加入 PATH，需要写完整路径，例如 `& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/LanTransfer.iss`。
+- `dotnet publish -o` 不会删除输出目录中的旧文件，安装脚本又会打包整个目录：本地打包前先删除 `publish/LanTransfer`。正式安装包以 `installer.yml` 在干净环境中的产物为准。
+- 版本号只在 `Directory.Build.props` 的 `<Version>` 中修改；`installer.yml` 读取它传给 Inno Setup，并要求 `v*` 标签与它一致。
+- 应用图标 `src/LanTransfer.App/Assets/LanTransfer.ico` 由 `tools/make-app-icon.ps1` 生成。
 
 - Debug 可执行文件输出：`src/LanTransfer.App/bin/Debug/net10.0-windows10.0.19041.0/win-x64/LanTransfer.exe`
 - Windows 安装包输出：`installer/Output/LanTransfer-Setup-1.0.0-win-x64.exe`（仅支持 Windows 10 1809+ 64 位系统；安装时自动配置局域网防火墙入站规则，卸载时移除防火墙规则并保留 `%LOCALAPPDATA%\LanTransfer` 数据与接收文件）

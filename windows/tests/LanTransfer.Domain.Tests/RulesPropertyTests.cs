@@ -55,8 +55,8 @@ public sealed partial class RulesPropertyTests
     private sealed class RefRegistry(int seed)
     {
         private readonly Random _rnd = new(seed);
+        private readonly Dictionary<int, int> _failures = [];
         private long _issuedAt;
-        private int _failures;
         private bool _used;
         private int? _activeLease;
         private int _leaseCount;
@@ -69,24 +69,25 @@ public sealed partial class RulesPropertyTests
             _rnd.NextBytes(v);
             Issued.Add(v);
             _issuedAt = now;
-            _failures = 0;
+            _failures.Clear();
             _used = false;
             _activeLease = null;
             return v;
         }
 
-        private bool Valid(long now) => Issued.Count > 0 && !_used && _failures < 5 && now - _issuedAt < 300_000;
+        private bool Valid(long now) => Issued.Count > 0 && !_used && now - _issuedAt < 300_000;
 
-        /// <summary>返回租约编号或 null（Invalid）。</summary>
-        public int? Check(byte[] token, long now)
+        /// <summary>返回租约编号或 null（Invalid）。失败按来源计数（RC-11）。</summary>
+        public int? Check(byte[] token, long now, int src)
         {
-            if (Issued.Count > 0 && token.AsSpan().SequenceEqual(Issued[^1]) && Valid(now) && _activeLease is null)
+            var failures = _failures.GetValueOrDefault(src);
+            if (Issued.Count > 0 && token.AsSpan().SequenceEqual(Issued[^1]) && Valid(now) && _activeLease is null && failures < 5)
             {
                 _activeLease = _leaseCount;
                 return _leaseCount++;
             }
 
-            _failures++;
+            _failures[src] = failures + 1;
             return null;
         }
 
@@ -145,8 +146,9 @@ public sealed partial class RulesPropertyTests
                             4 => cur[..c.FlipAt],
                             _ => [],
                         };
-                        var expected = model.Check(token, now);
-                        switch (reg.Check(token, now))
+                        var src = c.FlipAt % 3;
+                        var expected = model.Check(token, now, src);
+                        switch (reg.Check(token, now, src))
                         {
                             case TokenCheck.Ok ok:
                                 Assert.Equal((int?)leases.Count, expected);
@@ -493,8 +495,33 @@ public sealed partial class RulesPropertyTests
             reg.Check(new byte[16], 1);
         }
 
-        Assert.True(reg.NeedsRefresh(1));
         Assert.IsType<TokenCheck.Invalid>(reg.Check(t5, 1));
+
+        // RC-11：失败按来源计数，一个来源失败 5 次不作废令牌，其他来源仍可使用，也不触发刷新
+        var t6 = reg.Issue(0).Value.ToArray();
+        for (var i = 0; i < 20; i++)
+        {
+            Assert.IsType<TokenCheck.Invalid>(reg.Check(new byte[16], 1, "10.0.0.66"));
+        }
+
+        Assert.IsType<TokenCheck.Invalid>(reg.Check(t6, 1, "10.0.0.66"));
+        Assert.False(reg.NeedsRefresh(1));
+        Assert.IsType<TokenCheck.Ok>(reg.Check(t6, 1, "10.0.0.7"));
+
+        // 来源数超过上限时，超出的来源共用一个计数
+        var t7 = reg.Issue(0).Value.ToArray();
+        for (var i = 0; i < PairingTokenRegistry.MaxSources; i++)
+        {
+            reg.Check(new byte[16], 1, i);
+        }
+
+        for (var i = 0; i < 5; i++)
+        {
+            reg.Check(new byte[16], 1, $"extra-{i}");
+        }
+
+        Assert.IsType<TokenCheck.Invalid>(reg.Check(t7, 1, "extra-new"));
+        Assert.IsType<TokenCheck.Ok>(reg.Check(t7, 1, 0));
     }
 
     [Fact]

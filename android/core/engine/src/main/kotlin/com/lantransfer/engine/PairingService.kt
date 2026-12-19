@@ -372,7 +372,7 @@ class PairingService(
                 }
                 msg is QrPairRequest && e.pending.intent == Intent.QR_PAIR -> {
                     e.requested = true
-                    val lease = (synchronized(tokens) { tokens.check(msg.token.toByteArray(), now) } as? TokenCheck.Ok)?.lease
+                    val lease = (synchronized(tokens) { tokens.check(msg.token.toByteArray(), now, e.pending.remote.ip) } as? TokenCheck.Ok)?.lease
                     step(PairingEvent.QrRequestChecked(conn, infoOf(e.pending), lease, now))
                 }
                 else -> e.pending.close()

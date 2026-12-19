@@ -33,7 +33,7 @@ internal enum FirewallRuleOwner
 
 /// <summary>
 /// Windows 防火墙规则管理（设计 C7.3、需求 3.4、3.5、3.8）：
-/// 使用 INetFwPolicy2 检查与维护 TCP/UDP 入站允许规则（专用 + 公用，RemoteAddresses = LocalSubnet），
+/// 使用 INetFwPolicy2 检查与维护 TCP/UDP 入站允许规则（域 + 专用 + 公用，RemoteAddresses = LocalSubnet），
 /// 并同时清除系统弹窗自动生成的本程序入站阻止规则（Q10）。
 /// 只管理两类规则：Grouping 为 <see cref="RuleGroup"/> 的规则，以及系统弹窗生成的规则（无分组、程序路径为本程序、
 /// 名称为本程序的文件说明或文件名）。用户自己建立的规则（包括阻止规则）既不删除，也不触发“需要修复”。
@@ -44,9 +44,12 @@ public sealed class FirewallManager
     public const string TcpRuleName = "局域网传输（TCP 入站）";
     public const string UdpRuleName = "局域网传输（UDP 发现）";
 
-    private const int NetFwProfilePrivate = 2;
-    private const int NetFwProfilePublic = 4;
-    private const int TargetProfiles = NetFwProfilePrivate | NetFwProfilePublic;
+    internal const int NetFwProfileDomain = 1;
+    internal const int NetFwProfilePrivate = 2;
+    internal const int NetFwProfilePublic = 4;
+
+    /// <summary>RC-19：加入域的电脑连到公司网络时使用“域”配置文件，以前规则不覆盖它，入站被拦截而检查仍报告正常。</summary>
+    internal const int TargetProfiles = NetFwProfileDomain | NetFwProfilePrivate | NetFwProfilePublic;
     private const int NetFwIpProtocolTcp = 6;
     private const int NetFwIpProtocolUdp = 17;
     private const int NetFwIpProtocolAny = 256;
@@ -84,9 +87,10 @@ public sealed class FirewallManager
                 return FirewallStatus.Unavailable;
             }
 
+            bool domainEnabled = policy.FirewallEnabled(NetFwProfileDomain);
             bool privateEnabled = policy.FirewallEnabled(NetFwProfilePrivate);
             bool publicEnabled = policy.FirewallEnabled(NetFwProfilePublic);
-            int requiredProfiles = (privateEnabled ? NetFwProfilePrivate : 0) | (publicEnabled ? NetFwProfilePublic : 0);
+            int requiredProfiles = (domainEnabled ? NetFwProfileDomain : 0) | (privateEnabled ? NetFwProfilePrivate : 0) | (publicEnabled ? NetFwProfilePublic : 0);
             if (requiredProfiles == 0)
             {
                 return FirewallStatus.Ok;
@@ -101,7 +105,9 @@ public sealed class FirewallManager
                 }
             }
 
-            return Evaluate(rules, requiredProfiles, _exePath, _promptRuleNames);
+            // RC-19：组策略不合并本地规则（1）或阻止全部入站（2）时，本程序的规则不起作用（设计 C7.3）
+            int modifyState = policy.LocalPolicyModifyState;
+            return Evaluate(rules, requiredProfiles, _exePath, _promptRuleNames, modifyState);
         }
         catch
         {
@@ -228,12 +234,18 @@ public sealed class FirewallManager
     /// <summary>
     /// 启动检查（3.8）：<paramref name="requiredProfiles"/> 中每个配置文件都要有已启用、覆盖 TCP 与 UDP 的本程序入站允许规则；
     /// 本程序规则组或系统弹窗生成的已启用阻止规则需要修复（修复会删除它们）。用户自己建立的阻止规则不算需要修复。
+    /// <paramref name="localPolicyModifyState"/> 是 INetFwPolicy2.LocalPolicyModifyState：不为 0 时本地规则不起作用，显示警告（RC-19）。
     /// </summary>
-    internal static FirewallStatus Evaluate(IEnumerable<FirewallRuleInfo> rules, int requiredProfiles, string exePath, IReadOnlyCollection<string> promptRuleNames)
+    internal static FirewallStatus Evaluate(IEnumerable<FirewallRuleInfo> rules, int requiredProfiles, string exePath, IReadOnlyCollection<string> promptRuleNames, int localPolicyModifyState = 0)
     {
         if (requiredProfiles == 0)
         {
             return FirewallStatus.Ok;
+        }
+
+        if (localPolicyModifyState != 0)
+        {
+            return FirewallStatus.NeedsRepair;
         }
 
         var tcpAllowProfiles = 0;

@@ -724,19 +724,22 @@ class FileTransferEngine(
             is FileChunk -> {
                 val expected = rx.expected
                 val n = msg.data.size.toLong()
-                if (msg.offset.toLong() != expected) {
-                    violation(session, "offset ${msg.offset} != $expected")
-                    return
-                }
-                if (rx.queued.get() + n > timings.windowBytes) {
-                    violation(session, "window exceeded")
-                    return
-                }
-                if (expected + n > e.task.files[pos].size) {
-                    // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（17.2）：超出的数据不写盘，
-                    // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
-                    step(e, TransferEvent.ChunkWritten(index, expected + n, clock.localNow(), clock.wallMs()))
-                    return
+                when (checkChunk(msg.offset.toLong(), expected, rx.queued.get(), n, timings.windowBytes, e.task.files[pos].size)) {
+                    ChunkVerdict.OFFSET_MISMATCH -> {
+                        violation(session, "offset ${msg.offset} != $expected")
+                        return
+                    }
+                    ChunkVerdict.WINDOW_EXCEEDED -> {
+                        violation(session, "window exceeded")
+                        return
+                    }
+                    ChunkVerdict.BEYOND_SIZE -> {
+                        // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（17.2）：超出的数据不写盘，
+                        // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
+                        step(e, TransferEvent.ChunkWritten(index, expected + n, clock.localNow(), clock.wallMs()))
+                        return
+                    }
+                    ChunkVerdict.ACCEPT -> Unit
                 }
                 rx.expected = expected + n
                 rx.queued.addAndGet(n)
@@ -2008,4 +2011,17 @@ class FileTransferEngine(
         /** 续传时空间不足的写入失败说明（AU-L20），显示为“写入失败：存储空间不足”。 */
         const val RESUME_NO_SPACE = "存储空间不足"
     }
+}
+
+/** 收到 FILE_CHUNK 时的检查结果（RC-18）。 */
+internal enum class ChunkVerdict { ACCEPT, OFFSET_MISMATCH, WINDOW_EXCEEDED, BEYOND_SIZE }
+
+/**
+ * FILE_CHUNK 的检查顺序与 C# 侧 `CheckChunk` 相同（RC-18）：offset 不连续、超出流控窗口都是协议错误，先于“超过 size”判断。
+ */
+internal fun checkChunk(offset: Long, expected: Long, queued: Long, n: Long, window: Long, size: Long): ChunkVerdict = when {
+    offset != expected -> ChunkVerdict.OFFSET_MISMATCH
+    queued + n > window -> ChunkVerdict.WINDOW_EXCEEDED
+    expected + n > size -> ChunkVerdict.BEYOND_SIZE
+    else -> ChunkVerdict.ACCEPT
 }

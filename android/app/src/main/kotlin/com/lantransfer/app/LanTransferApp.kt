@@ -118,6 +118,9 @@ class LanTransferApp : Application() {
     /** 最近一次请求的前台服务状态（keepAlive, 有活跃传输）；null 表示未知，下次同步时一定重新请求。 */
     private var serviceKey: Pair<Boolean, Boolean>? = null
 
+    /** 尚未被服务处理的启动请求（RC-4），由 [serviceLock] 保护。 */
+    private val serviceGate = ForegroundServiceGate()
+
     val services: EngineServices? get() = engineHost.services.value
 
     override fun attachBaseContext(base: Context) {
@@ -272,7 +275,8 @@ class LanTransferApp : Application() {
             serviceKey = key
             if (keepAlive) {
                 blocked = !TransferForegroundService.start(this)
-            } else {
+                if (!blocked) serviceGate.startRequested()
+            } else if (serviceGate.canStopNow()) {
                 TransferForegroundService.stop(this)
             }
         }
@@ -291,6 +295,12 @@ class LanTransferApp : Application() {
     /** 前台服务已成功进入前台。 */
     fun onForegroundServiceStarted() {
         notifier.clearBackgroundBlocked()
+    }
+
+    /** 服务处理完一次启动请求（RC-4）。返回服务是否仍应运行；false 时服务自行停止（期间推迟的停止）。 */
+    fun onForegroundServiceStartHandled(): Boolean = synchronized(serviceLock) {
+        serviceGate.startHandled()
+        serviceKey?.first != false
     }
 
     private fun observeLifecycleAndService() {
@@ -357,8 +367,10 @@ class LanTransferApp : Application() {
                 delay(BACKGROUND_SHUTDOWN_DELAY_MS)
                 if (isIdleInBackground()) {
                     engineHost.shutdownNetworking(SessionCloseReason.BACKGROUND)
-                    synchronized(serviceLock) { serviceKey = false to false }
-                    TransferForegroundService.stop(this@LanTransferApp)
+                    synchronized(serviceLock) {
+                        serviceKey = false to false
+                        if (serviceGate.canStopNow()) TransferForegroundService.stop(this@LanTransferApp)
+                    }
                 }
             }
         }

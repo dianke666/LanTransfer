@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -159,9 +160,11 @@ fun MainShell(
             NavHost(
                 navController = navController,
                 startDestination = Routes.DEVICES,
+                // RC-16：留出 innerPadding 之后把它标记为已消耗，对话页的 imePadding 不再重复计入导航栏高度
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding),
             ) {
                 composable(Routes.DEVICES) {
                     DevicesScreen(

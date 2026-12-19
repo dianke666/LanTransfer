@@ -29,9 +29,12 @@
 
 ### Windows 端（.NET 10 SDK + Inno Setup 6）
 ```powershell
-dotnet build windows/LanTransfer.sln --no-restore
-dotnet publish windows/src/LanTransfer.App -c Release -o windows/publish/LanTransfer --no-restore
-iscc windows/installer/LanTransfer.iss
+# 在 windows/ 目录中运行，global.json 才会生效（固定 SDK 版本并启用 Microsoft Testing Platform）
+cd windows
+dotnet build LanTransfer.sln
+dotnet test --solution LanTransfer.sln
+dotnet publish src/LanTransfer.App -c Release -o publish/LanTransfer
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/LanTransfer.iss
 # 调试产物：windows/src/LanTransfer.App/bin/Debug/net10.0-windows10.0.19041.0/win-x64/LanTransfer.exe
 # 安装包：windows/installer/Output/LanTransfer-Setup-1.0.0-win-x64.exe
 ```

@@ -15,7 +15,7 @@
   - 低：加固缺口、有界的拒绝服务。
   - 缺陷：没有安全影响的功能错误。
 
-最后更新：2026-12-17。
+最后更新：2026-12-19。
 
 ## 1. 当前统计（2026-12-17 审计，基于 dd98539）
 
@@ -145,6 +145,42 @@
 | RV-D11 | Windows | 云同步目录中的占位符被当成链接，接收失败（AU-L7 回归，需实测确认） | 已修复（需在 OneDrive 目录实测确认） |
 | RV-D12 | Windows | 完整路径超过 260 个字符的文件无法打开或定位（AU-D6 后续，需实测确认） | 已修复（打开与选中需手动确认） |
 | RV-D13 | Android | 身份文件写入在改名失败时退回非原子覆写（改动前已有） | 已修复 |
+
+## 2b. 发布前检查（2026-12-19，Android、Windows，基于 9ddf7cb）
+
+检查范围是 Android 与 Windows 的发布构建、安装程序、跨端协议一致性、安全面和 9ddf7cb 的改动，iOS 不在范围内。编号前缀 RC。
+
+统计：合计 20 = 低 3、缺陷 17，全部已修复（RC-7 部分场景未实现），未提交；修复记录见第 5 节末尾。
+
+### 低
+
+| 编号 | 平台 | 摘要 | 状态 |
+|---|---|---|---|
+| RC-8 | Windows | VPN 与虚拟网卡被当作局域网接口 | 已修复 |
+| RC-10 | Windows | 写入剪贴板的文字进入剪贴板历史与云剪贴板 | 已修复（需实测 Win+V） |
+| RC-11 | Android、Windows | 局域网内任意主机可让二维码配对令牌失效 | 已修复 |
+
+### 缺陷
+
+| 编号 | 平台 | 摘要 | 状态 |
+|---|---|---|---|
+| RC-1 | Windows | 未安装 Windows App Runtime 的电脑上系统通知可能全部不显示（依赖库缺陷） | 已修复（需在干净系统上确认） |
+| RC-2 | Android | release 构建没有配置签名 | 已修复（正式 keystore 由维护者生成） |
+| RC-3 | Windows | 完整路径超过 260 个字符的文件仍无法打开（RV-D12 修复无效） | 已修复（需手动确认打开） |
+| RC-4 | Android | 前台服务快速启停时应用可能被系统终止 | 已修复（需真机确认） |
+| RC-5 | Android | 分享页顶栏被状态栏遮挡 | 已修复（需真机确认） |
+| RC-6 | Android | 状态栏图标颜色不随应用内主题变化 | 已修复（需真机确认） |
+| RC-7 | Android、Windows | 没有跨端互通测试 | 已修复（主要场景已覆盖，版本差异、故障注入等未实现） |
+| RC-9 | Windows | 安装与卸载总提示程序在其他会话中运行，静默安装无法完成 | 已修复（需手动运行 installer.yml 并实测） |
+| RC-12 | Android、Windows | 启动恢复中途读取失败时，未送达的文字无法重试（RV-M3 引入） | 已修复 |
+| RC-13 | Android | 复制分享文件在超时边界上可能不关闭文件 | 已修复 |
+| RC-14 | Windows | 版本号没有传递到程序和安装包 | 已修复 |
+| RC-15 | Windows | 没有应用图标；安装体积包含大量未使用的组件 | 已修复 |
+| RC-16 | Android | 对话输入框与键盘间多出空隙；release 包未在 CI 中运行；混淆映射未存档；安装包带无用文件 | 已修复 |
+| RC-17 | 文档 | 构建命令与测试数量过时 | 已修复 |
+| RC-18 | Android、Windows | 规范与实现不一致，个别校验两端行为不同，测试向量清单检查不完整 | 已修复 |
+| RC-19 | Windows | 防火墙状态检查不考虑域网络和组策略 | 已修复 |
+| RC-20 | CI | 打标签构建安装包前不运行测试 | 已修复 |
 
 
 ## 3. 已修复
@@ -910,3 +946,113 @@
 - Android：`:core:protocol:test` 64、`:core:domain:test` 110、`:core:engine:test` 211、`:app:testDebugUnitTest` 43（1 项原有跳过）全部通过；`:app:assembleDebug` 成功；`:app:lintDebug` 无错误。UseKtx 警告由 34 条变为 35 条，新增 1 条是 RV-D1 在 `AndroidFiles.kt` 中沿用原写法的 `Uri.parse`，其余不变。
 - iOS 未构建（iOS 暂停）。
 - 需要真机或手动确认：RV-M4（记录页复制与搜索超过 1 KB 的文字）、RV-D1（Android 10 以上 MediaStore 找回）、RV-D8（超过 1 小时的后台传输、期间回到前台）、RV-D11（OneDrive 同步目录接收与续传）、RV-D12（长路径文件打开与选中）。
+
+### RC-1 未安装 Windows App Runtime 的电脑上系统通知可能全部不显示（2026-12-19，Windows）
+- 原因：WindowsAppSDK 2.5.1 的自包含、非打包应用在没有安装 Windows App Runtime 的电脑上调用 `AppNotificationManager.Register()` 时抛出 0x8007007E（缺少 `Microsoft.WindowsAppRuntime.Insights.Resource.dll`，上游 microsoft/WindowsAppSDK#6071、#6774，2.6.4 修复）。`TryRegister` 的空 catch 吞掉异常，之后所有通知都不显示，也不显示“通知未开启”横幅。
+- 改动（用户决定升级依赖）：
+  - `Directory.Packages.props`：`Microsoft.WindowsAppSDK` 2.5.1 元包换成 `Microsoft.WindowsAppSDK.Foundation` 2.7.2 组件包（只含 AppNotifications、AppLifecycle），两个项目的引用与锁文件一并更新（同时处理 RC-15 的安装体积）。
+  - `AppNotificationNotifier`：系统调用移到 `INotificationPlatform`。注册失败只影响点击回调，通知照常显示，失败写入 `app.log`；显示失败时停止尝试，`Enabled` 置为 false，界面显示横幅。
+- 测试：`PlatformWindowsTests.RC_1_registration_failure_still_shows_notifications_and_a_show_failure_turns_the_banner_on`：注册抛 0x8007007E 时通知仍显示、日志有记录；显示失败后 `Enabled` 为 false 且不再显示；注册成功时点击回调照常。把显示的判断改回“注册成功才显示”后测试失败。
+- 验证：发布输出 334 MB → 255 MB，AI、WinUI、Widgets 等组件不再出现，`Microsoft.WindowsAppRuntime.dll`、Bootstrap、`.pri`、`e_sqlite3.dll` 仍在。
+- 未验证：本机装有 Windows App Runtime、没有 Windows 沙盒，无法复现原问题；需要在干净的 Windows 10/11 上安装后确认通知显示、点击按钮能回到程序。
+
+### RC-2 release 构建没有配置签名（2026-12-19，Android）
+- 改动（`app/build.gradle.kts`）：先读环境变量 `LT_KEYSTORE_FILE`、`LT_KEYSTORE_PASSWORD`、`LT_KEY_ALIAS`、`LT_KEY_PASSWORD`，再读 `android/keystore.properties`；四项齐全时用 v2 + v3 签名（不用 v1，minSdk 26），缺任何一项时仍产出未签名 APK。`android/README.md` 写明配置方法、生成 keystore 的命令和 mapping 归档要求。
+- 验证：不配置时产出 `app-release-unsigned.apk`；用临时生成的测试 keystore 时产出 `app-release.apk`，`apksigner verify` 显示 v2、v3 通过，v1 未用。测试 keystore 已删除。
+- 未完成：正式 keystore 需要维护者生成并离线备份，不在仓库中。
+
+### RC-3 完整路径超过 260 个字符的文件仍无法打开（2026-12-19，Windows，RV-D12 修复无效）
+- 原因：本机实测对这类文件的 8.3 短路径调用 ShellExecuteEx，.bat、.vbs 以及先解析成 PIDL 再打开都返回 SE_ERR_ACCESSDENIED；界面显示“接收目录不存在或无法访问”。另外 8.3 名称只保留扩展名前 3 个字符（.batx → .BAT），外壳若按短扩展名选程序，会绕过打开前的确认。
+- 改动（用户选择保存时截短）：
+  - `NameCollisionResolver.Fit`、`Resolve(maxLength)`：先截主干、仍超时再截扩展名，截短后成为保留名时加 “_”。
+  - `FileSystemReceiveStorage.Commit`：按目录长度算出名称上限，使完整路径不超过 259 个字符，重名序号也在这个长度内；目录本身太长（留给名称不足 32 个字符）时按原名保存。
+  - `ShellFileLocator.OpenFile`：短路径扩展名与原名不同时不打开；用短路径打开失败时按“没有可打开的应用”提示，界面提供“在文件夹中显示”。
+- 测试：`RC_3_long_names_are_shortened_so_the_full_path_stays_within_259_characters`（保留扩展名、重名加序号后仍不超限、保留名加前缀）；`RC_3_a_short_path_whose_extension_differs_is_not_opened`（.batx 的短路径不交给外壳、不询问确认，.pdf 照常用短路径打开）。AU-D6 的测试改用很深的目录，仍验证长路径能提交。分别去掉两处改动后对应测试失败。
+- 未验证：截短后的文件在资源管理器中打开、选中需要手动确认。
+
+### RC-4 前台服务快速启停时应用可能被系统终止（2026-12-19，Android）
+- 原因：`syncForegroundServiceState` 在活跃状态变化时先 `startForegroundService`，很快又 `stopService`。stop 先于服务的 `startForeground` 到达时，系统以 “Context.startForegroundService() did not then call Service.startForeground()” 终止应用。关闭“后台接收”时发文件、对方立即拒绝即可触发。
+- 改动：新增 `ForegroundServiceGate` 记录尚未被服务处理的启动请求。有未处理的启动请求时推迟停止；服务在 `onStartCommand` 进入前台后调用 `onForegroundServiceStartHandled()`，得知不再需要运行时 `stopSelf(startId)`。后台 30 s 关停网络的路径同样经过这个判断。
+- 测试：`AndroidAppFixesTest.foregroundServiceStop_isDeferredUntilTheStartRequestIsHandled`（Robolectric）：启动请求未处理时不调用 stopService；处理时返回“不再需要”；之后的停止照常直接执行。去掉推迟判断后测试失败。
+- 未验证：需要真机复现原崩溃并确认修复。
+
+### RC-5、RC-6 分享页顶栏被状态栏遮挡；状态栏图标颜色不随应用内主题（2026-12-19，Android）
+- 改动：
+  - `ScreenTopBar` 增加 `windowInsets` 参数；分享页在 Scaffold 的 topBar 中传入状态栏与横向刘海区域。其他页面已按 innerPadding 留出状态栏，保持默认 0。
+  - `LanTransferTheme` 每次组合后按应用内深浅色设置状态栏、导航栏图标颜色；新增 `values-night/themes.xml`，系统深色时启动窗口背景用深色画布色。
+  - RC-16 的一部分：`MainShell` 的 NavHost 在留出 innerPadding 后标记为已消耗，对话页的 `imePadding` 不再重复计入导航栏高度。
+- 验证：`:app:assembleDebug`、`:app:lintDebug` 通过。界面效果需要在真机上确认：分享页顶栏、应用内选深色而系统浅色时的状态栏图标、对话页弹出键盘时输入框位置。
+
+### RC-7 没有跨端互通测试（2026-12-19，Android、Windows）
+- 原因：`interop.yml` 的场景步骤只输出一行文字，两个 PeerCli 都是返回 2 的占位程序，Android 与 Windows 两套引擎从未互相测试过。
+- 改动（用户决定现在实现，tasks.md 任务 22 的大部分）：
+  - `android/tools/peer-cli`、`windows/tools/LanTransfer.PeerCli`：各自运行真实的 `EngineHost`（会话、配对、文字、文件传输、发现与 Noise），加上 TCP/UDP 传输、文件系统接收存储与内存存储，通过 stdin/stdout 的 JSON Lines 控制。两端只报告一个虚拟接口（192.168.77.1/24、.2/24），套接字实际绑定 127.0.77.N，进出地址映射回虚拟地址，生产代码的地址检查不变；UDP 广播、组播改为发给其他对端，端口加 1000，避免与本机运行的正式客户端冲突。
+  - `interop-tests/run-interop.ps1`：在同一台机器上启动两端，每个场景按两个方向运行；`interop.yml` 改为运行它，失败时上传两端日志。夜间运行另加 4.5 GiB 文件。
+  - 场景：发现；手动地址与点选的验证码配对（两端验证码相同、信任记录正确）；解除配对；扫码配对；文字（多种文字与换行、150 000 字节、恰好 1 MiB，超出 1 字节时本地拒绝）；多文件（空文件、5 MiB 随机文件、中文与表情文件名，比对 SHA-256 与保存的名称）；文件名处理（非法字符、`..\`、控制字符、双向控制字符、Windows 保留名）；拒绝、发送方与接收方取消（传输中收发文字）；断开后续传（确认没有从头重传）；源文件修改后续传；中断期间取消、重连后送达。
+- 结果：38 个场景全部通过（约 50 s，连续 3 次），夜间模式 40 个全部通过。没有发现两端不一致。
+- 未实现：`--proto` 版本参数（`EngineHost` 不能指定协议版本）、注入非法 UTF-8、record 级故障注入代理（目前只有限速和断开全部连接）、公钥不一致、3 个对端并行、Property 51 差分测试。tasks.md 任务 22 未勾选，已写明进度。
+- 未验证：本机没有 PowerShell 7，CI 使用的 `pwsh` 未在本地运行（脚本在 Windows PowerShell 5.1 下通过）；需要推送后看 interop 工作流。
+
+### RC-8 VPN 与虚拟网卡被当作局域网接口（2026-12-19，Windows）
+- 改动（`WindowsNetworkMonitor`）：排除类型为 Tunnel、PPP 的接口，以及名称或描述含 TAP-、Wintun、WireGuard、OpenVPN、ZeroTier、Tailscale、VPN、tun 的网卡，与 Android 排除 tun/ppp/wg 接口相同。Hyper-V、VMware 等虚拟交换机可能桥接真实局域网，仍只排在最后。
+- 测试：`RC_8_vpn_adapters_are_excluded_virtual_switches_are_not`，用本机实际存在的网卡名称和描述（TAP-Windows Adapter V9、OpenVPN Data Channel Offload、Intel Wireless、Realtek、Hyper-V）。把 `IsVpnAdapter` 改成恒为 false 后测试失败。
+
+### RC-9 安装与卸载总提示程序在其他会话中运行，静默安装无法完成（2026-12-19，Windows）
+- 原因：`AppMutex` 与 `InitializeSetup` 中的 WMI 查询都会找到当前会话中的实例，用户只能手动退出，`CloseApplications` 不起作用；静默安装时提示框返回“取消”，安装直接退出。
+- 改动（`LanTransfer.iss`）：去掉 `AppMutex`；安装时只查找其他会话中的实例（当前会话中的由 Restart Manager 在“准备安装”时关闭，静默安装同样会关闭）；卸载不经过 Restart Manager，仍检查所有会话。提示文字分为“其他用户会话中运行”和“正在运行”两种。
+- 未验证：本机没有安装 Inno Setup，脚本未编译；需要手动运行一次 `installer.yml`，并在真机上验证程序运行时升级安装、静默升级和卸载。
+
+### RC-10 写入剪贴板的文字进入剪贴板历史与云剪贴板（2026-12-19，Windows）
+- 改动（`Win32Clipboard`）：写入时附带注册格式 `CanIncludeInClipboardHistory`、`CanUploadToCloudClipboard`（DWORD 0），与 Android 的 IS_SENSITIVE（AU-L15）对应；标记写入失败不影响复制结果。
+- 测试：`RC_10_clipboard_writes_are_marked_to_stay_out_of_history_and_cloud_sync` 检查两个格式已注册、数据为 4 字节 0。
+- 未验证：需要在开启剪贴板历史的电脑上确认 Win+V 中看不到复制的文字。
+
+### RC-11 局域网内任意主机可让二维码配对令牌失效（2026-12-19，Android、Windows）
+- 原因：`PairingTokenRegistry` 合计失败 5 次就作废令牌，局域网内任意主机持续发送错误令牌，扫码配对就一直失败。
+- 改动：失败按校验请求的来源 IP 计数，一个来源失败满 5 次只拒绝这个来源，令牌对其他来源仍然有效，也不触发二维码刷新；记录的来源最多 256 个，超出的共用一个计数。`PairingService` 传入连接的来源 IP。需求 8.6、协议规范 1 与 11、CHANGELOG、设计 C3.5 与 Property 30 同步。
+- 测试：两端 Property 30 的参考模型改为按来源计数（3 个来源随机穿插）；示例测试新增“一个来源失败 20 次后其他来源仍可配对”“来源超过上限时共用计数”。两端 `PairingService` 的令牌测试改为失败后二维码不刷新。把来源参数忽略后 Property 30 与示例测试失败。
+
+### RC-12 启动恢复中途读取失败时，未送达的文字无法重试（2026-12-19，Android、Windows，RV-M3 引入）
+- 改动（两端 `TextService.restore`）：某批正文读取失败时只结束这个对端，已读到的照常显示，提示一次存储失败，最后仍执行 `Restored(pending)`。
+- 测试：Kotlin `TextServiceTest` “RC-12：启动恢复中途读取正文失败时，未送达的文字仍可重试”，C# `RC_12_Restore_BodyLoadFailsMidway_UndeliveredTextStillRetriable`；测试库的历史存储新增按调用次数注入失败。改回直接返回后两端测试都失败。
+
+### RC-13 复制分享文件在超时边界上可能不关闭文件（2026-12-19，Android）
+- 改动（`providerCall`）：结果归属由一次比较并交换决定：工作线程先完成交接时由调用方处理（调用方此时已超时就等它返回后关闭），调用方先放弃时由工作线程关闭。新增只供测试使用的 `afterHandOff`。
+- 测试：`AndroidAppFixesTest.providerCall_resultProducedAtTheTimeout_isStillClosed`：交接完成后调用方才超时、以及调用方先放弃两种顺序下结果都被关闭。去掉调用方的关闭后测试失败。
+
+### RC-14 版本号没有传递到程序和安装包（2026-12-19，Windows）
+- 改动：`Directory.Build.props` 新增 `<Version>1.0.0</Version>` 作为唯一来源；`installer.yml` 读取它，`v*` 标签与它不一致时失败，并以 `/DMyAppVersion` 传给 Inno Setup；安装包 exe 设置 `VersionInfoVersion`。
+- 验证：本地按工作流中的同一段 PowerShell 读出 1.0.0。工作流需要手动运行一次确认。
+
+### RC-15 没有应用图标；安装体积包含大量未使用的组件（2026-12-19，Windows）
+- 改动：新增 `tools/make-app-icon.ps1` 生成 `Assets/LanTransfer.ico`（16–256 像素，图案与托盘图标、Android 启动图标相同），`LanTransfer.App.csproj` 设置 `ApplicationIcon`。体积见 RC-1（元包换成组件包，发布输出 334 MB → 255 MB）。
+- 验证：从编译出的 `LanTransfer.exe` 中能取出该图标。
+
+### RC-16 Android 其他发布问题（2026-12-19）
+- 输入框与键盘的空隙：见 RC-5、RC-6。
+- release 包未在 CI 中运行：新增 `android/tools/release-smoke.sh`；`android-instrumented.yml` 用临时调试密钥构建 release 包，在每个模拟器上安装、启动主界面，检查没有崩溃记录且进程仍在。
+- 混淆映射未存档：`android-jvm.yml` 上传 `mapping.txt`，保留 90 天；正式发布时随版本归档写入 `android/README.md`。
+- 安装包带无用文件：`packaging.resources.excludes` 去掉 `DebugProbesKt.bin` 与 BouncyCastle 的 `CertPathReviewerMessages*.properties`；`bundle.language.enableSplit = false`。签名后的 release APK 中已没有这些文件。
+- 未验证：CI 中的冒烟测试需要推送后确认。
+
+### RC-17 构建命令与测试数量过时（2026-12-19，文档）
+- 根 README 的 Windows 命令改为在 `windows/` 中运行（`global.json` 生效）、去掉会在新克隆上失败的 `--no-restore`，ISCC 写完整路径；`windows/README.md` 测试数量改为 455，补充 ISCC 路径、发布前清空输出目录、版本号与图标的说明。
+
+### RC-18 规范与实现不一致；FILE_CHUNK 检查顺序两端不同；测试向量清单检查不完整（2026-12-19，Android、Windows）
+- 规范（不改线上格式）：第 1 节写入两端已在用的保护性限制；第 14 节按实现写明未知或已结束任务的消息处理；第 11 节写明令牌按来源计数、失败后关闭连接、使用中按无效处理；第 3 节写明取不到接收接口时的处理。CHANGELOG 同步。
+- 代码：两端新增同样的 `checkChunk` / `CheckChunk`，先判断 offset 与流控窗口（协议错误），再判断超过 size。以前 Windows 先判断超过 size，同时违反两条时回复 CHECKSUM_FAILED 并继续，Android 则断开。
+- 测试：两端新增 FILE_CHUNK 检查顺序测试；两端向量清单测试改为与本端读取的文件完全一致（含 filename-sanitizer.json）。
+
+### RC-19 防火墙状态检查不考虑域网络和组策略（2026-12-19，Windows）
+- 改动（`FirewallManager`）：规则覆盖域、专用、公用三个配置文件，检查时把已开启防火墙的域配置文件也计入；`LocalPolicyModifyState` 不为 0（组策略不合并本地规则或阻止全部入站）时显示警告。需求 3.5 与设计 C7.3 同步。已安装的旧规则只覆盖专用 + 公用，域配置文件开启时会提示修复。
+- 测试：`RC_19_firewall_rules_cover_the_domain_profile_and_group_policy_overrides_are_flagged`。本机读出 `LocalPolicyModifyState` = 0。
+
+### RC-20 打标签构建安装包前不运行测试（2026-12-19，CI）
+- 改动：`installer.yml` 在发布前运行全部测试。
+
+### 发布前检查问题修复后的验证（2026-12-19）
+- Windows：`dotnet build LanTransfer.sln -c Release` 0 警告 0 错误；`dotnet test --solution LanTransfer.sln -c Release` 455/455 通过（Protocol 69、Domain 119、Engine 216、Platform.Windows 51）。
+- Android：`:core:protocol:test` 64、`:core:domain:test` 110、`:core:engine:test` 213 通过；`:app:testDebugUnitTest` 45（1 项原有跳过）通过；`:app:assembleDebug`、`:app:assembleRelease`（R8）成功；`:app:lintDebug` 无错误；警告 UseKtx 35、ObsoleteSdkInt 1 与之前相同，AppBundleLocaleChanges 因 `bundle.language.enableSplit = false`（RC-16）消失。
+- 互通测试：`interop-tests/run-interop.ps1` 38/38 通过（两端都用本节改动后的代码重新构建）。
+- 反向验证：RC-1、3、4、8、11、12、13 去掉修复后对应测试失败，恢复后通过。
+- 需要真机或手动确认：RC-1（干净系统上的通知）、RC-3（截短后的文件打开）、RC-4（快速启停）、RC-5/6（界面）、RC-9（安装与升级）、RC-10（Win+V）。

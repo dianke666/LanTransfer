@@ -234,6 +234,10 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
         var targetDir = string.IsNullOrEmpty(tmpDir) ? GetDefaultReceiveDirectory() : Path.GetDirectoryName(tmpDir) ?? tmpDir;
         var dirRef = new DirRef.Path(targetDir);
 
+        // RC-3：完整路径超过 259 个字符的文件，外壳和多数程序都打不开（实测 8.3 短路径同样被拒绝），保存时截短名称、保留扩展名
+        var maxName = NameBudget(targetDir);
+        var name = maxName is { } m ? NameCollisionResolver.Fit(sanitizedName, FsProfile.Windows, m) : sanitizedName;
+
         lock (_commitGate)
         {
             try
@@ -244,9 +248,9 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                 var startAt = 1;
                 for (var attempt = 0; attempt < 256; attempt++)
                 {
-                    var candidate = attempt == 0 && !Exists(dirRef, sanitizedName)
-                        ? sanitizedName
-                        : NameCollisionResolver.Resolve(sanitizedName, FsProfile.Windows, n => Exists(dirRef, n), startAt);
+                    var candidate = attempt == 0 && !Exists(dirRef, name)
+                        ? name
+                        : NameCollisionResolver.Resolve(name, FsProfile.Windows, n => Exists(dirRef, n), startAt, maxName ?? NameText255);
 
                     var destPath = Path.Combine(targetDir, candidate);
                     if (MoveFileExW(ExtendedPath(temp.Value), ExtendedPath(destPath), 0))
@@ -272,6 +276,24 @@ public sealed partial class FileSystemReceiveStorage : IReceiveStorage
                 return new CommitResult.Failed(ex.Message);
             }
         }
+    }
+
+    /// <summary>完整路径（不含结尾空字符）的上限：MAX_PATH 260 减 1。</summary>
+    internal const int MaxFullPath = 259;
+
+    /// <summary>接收目录本身已经很长、留给名称的不到这么多字符时不截短，按原名保存（只能“在文件夹中显示”）。</summary>
+    internal const int MinNameBudget = 32;
+
+    private const int NameText255 = 255;
+
+    /// <summary>
+    /// 在 <paramref name="dir"/> 中保存时名称最多可用的字符数，使完整路径不超过 <see cref="MaxFullPath"/>（RC-3）；
+    /// 不需要截短（不少于 255）或目录太长（少于 <see cref="MinNameBudget"/>）时为 null。
+    /// </summary>
+    internal static int? NameBudget(string dir)
+    {
+        var budget = MaxFullPath - Path.TrimEndingDirectorySeparator(dir).Length - 1;
+        return budget >= NameText255 || budget < MinNameBudget ? null : budget;
     }
 
     /// <summary>按 <paramref name="finalName"/> 不覆盖地提交（AU-D17）：与 <see cref="Commit"/> 相同，只是名称已被占用时返回 NameTaken。</summary>

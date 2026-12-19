@@ -294,9 +294,14 @@ public sealed class InMemoryHistoryStore(InMemoryDatabase db) : IHistoryStore
         }
     }
 
+    /// <summary>第几次（从 1 起）调用 LoadTexts 时注入失败，供测试启动恢复中途读取失败（RC-12）。</summary>
+    public Func<int, bool> FailLoadTextsCall { get; set; } = _ => false;
+
+    private int _loadTextsCalls;
+
     public ListResult<TextRecord> LoadTexts(IReadOnlyList<long> seqs)
     {
-        if (db.FailReads)
+        if (db.FailReads || FailLoadTextsCall(Interlocked.Increment(ref _loadTextsCalls)))
         {
             return new ListResult<TextRecord>.Failed("injected failure");
         }

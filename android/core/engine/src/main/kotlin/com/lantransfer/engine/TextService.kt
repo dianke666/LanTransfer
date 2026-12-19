@@ -426,13 +426,15 @@ class TextService(
             ?: return
         val byPeer = LinkedHashMap<DeviceId, MutableList<TextHeader>>()
         for (h in headers) byPeer.getOrPut(h.peer) { ArrayList() } += h
+        // RC-12：某批正文读取失败时只结束这个对端，已读到的照常显示，最后仍把未送达的文字交给归约器，否则它们本次运行无法重试
+        var notifiedFailure = false
         for ((peer, hs) in byPeer) {
             // 从最新的往前分批读，取满上限就停（与 capped 的规则相同）；解码失败的记录跳过（AU-M6）
             val items = ArrayDeque<TextItem>()
             var chars = 0L
             var next = hs.lastIndex
             var full = false
-            while (next >= 0 && !full) {
+            batches@ while (next >= 0 && !full) {
                 val batch = ArrayList<Long>()
                 var bytes = 0L
                 while (next >= 0 && batch.size < RESTORE_BATCH_ITEMS && (batch.isEmpty() || bytes + hs[next].byteLength <= RESTORE_BATCH_BYTES)) {
@@ -441,8 +443,9 @@ class TextService(
                 }
                 val loaded = when (val r = history.loadTexts(batch)) {
                     is ListResult.Failed -> {
-                        noticeFlow.tryEmit(TextNotice.StoreFailed(r.detail))
-                        return
+                        if (!notifiedFailure) noticeFlow.tryEmit(TextNotice.StoreFailed(r.detail))
+                        notifiedFailure = true
+                        break@batches
                     }
                     is ListResult.Ok -> r.items.associateBy { it.seq }
                 }

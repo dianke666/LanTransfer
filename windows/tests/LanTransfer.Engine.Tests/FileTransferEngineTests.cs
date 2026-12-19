@@ -368,6 +368,17 @@ public sealed class FileTransferEngineTests
     }
 
     [Fact]
+    public void RC_18_chunk_checks_flag_protocol_errors_before_the_size_overrun()
+    {
+        const long window = 4 * 1024 * 1024;
+        // 既超出窗口又超过 size：协议错误（与 Android 相同），不按 CHECKSUM_FAILED 继续
+        Assert.Equal(FileTransferEngine.ChunkVerdict.WindowExceeded, FileTransferEngine.CheckChunk(0, 0, window, 65_536, window, 100));
+        Assert.Equal(FileTransferEngine.ChunkVerdict.OffsetMismatch, FileTransferEngine.CheckChunk(5, 0, window, 65_536, window, 100));
+        Assert.Equal(FileTransferEngine.ChunkVerdict.BeyondSize, FileTransferEngine.CheckChunk(0, 0, 0, 65_536, window, 100));
+        Assert.Equal(FileTransferEngine.ChunkVerdict.Accept, FileTransferEngine.CheckChunk(0, 0, window - 65_536, 65_536, window, 65_536));
+    }
+
+    [Fact]
     public async Task ChunkBeyondDeclaredSize_ChecksumFailed_ExcessNeverWritten()
     {
         using var w = new XferWorld();

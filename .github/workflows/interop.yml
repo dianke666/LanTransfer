@@ -1,5 +1,6 @@
-# 跨端互通测试（占位）：在 Windows runner 上同时构建 JVM peer-cli 与 .NET PeerCli。
-# 场景运行器、故障注入代理与场景 1–11 在任务 22.3、22.4 中接入。
+# 跨端互通测试：在 Windows runner 上构建 JVM peer-cli（Android 引擎）与 .NET PeerCli（Windows 引擎），
+# 由 interop-tests/run-interop.ps1 在同一台机器上驱动两端，按两个方向运行配对、文字、文件、取消与续传场景（见 interop-tests/README.md）。
+# 夜间（nightly 输入为 true）另外运行 > 4 GiB 文件场景，多文件场景中的随机文件也更大。
 name: interop
 
 on:
@@ -10,7 +11,7 @@ on:
   workflow_call:
     inputs:
       nightly:
-        description: 是否运行仅夜间执行的场景（如 > 4 GiB 稀疏文件）
+        description: 是否运行仅夜间执行的场景（如 > 4 GiB 文件）
         type: boolean
         default: false
 
@@ -46,4 +47,11 @@ jobs:
         working-directory: windows
         run: dotnet build tools/LanTransfer.PeerCli -c Release
       - name: 互通场景
-        run: Write-Output "互通场景在任务 22.3 中接入（nightly=$env:LT_INTEROP_NIGHTLY）"
+        run: ./interop-tests/run-interop.ps1
+      - name: 上传两端日志
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: interop-peer-logs
+          path: interop-tests/build/**/peer.log
+          retention-days: 14

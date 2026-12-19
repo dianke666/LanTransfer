@@ -13,6 +13,8 @@
     <NeutralLanguage>zh-Hans</NeutralLanguage>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- 程序图标（RC-15）：开始菜单、任务栏、窗口与“应用和功能”都取 exe 中的图标；由 tools/make-app-icon.ps1 生成 -->
+    <ApplicationIcon>Assets\LanTransfer.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- 本项目为 WPF 桌面应用，不面向 WinRT AOT（UWP/WinUI 3） -->
     <NoWarn>$(NoWarn);MVVMTK0045</NoWarn>
@@ -43,7 +45,7 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" />
   </ItemGroup>
 
   <ItemGroup>

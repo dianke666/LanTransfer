@@ -150,7 +150,7 @@ flowchart TB
 | 运行时 | .NET 10 SDK（`global.json` 锁定）、C# 14；win-x64 自包含发布 + ReadyToRun | 用户机器上不需要预装 .NET |
 | 目标框架 | 核心库用 `net10.0`；应用和平台库用 `net10.0-windows10.0.19041.0`，`SupportedOSPlatformVersion=10.0.17763.0` | 最低支持 Windows 10 1809（需求 1.2） |
 | UI | WPF + CommunityToolkit.Mvvm 8.4.x；托盘使用 WinForms `NotifyIcon`（`UseWindowsForms=true`） | 托盘不引入第三方依赖 |
-| 通知 | Microsoft.WindowsAppSDK 2.x（只使用 AppNotifications；`WindowsPackageType=None`、`WindowsAppSDKSelfContained=true`） | Toast 带“复制 / 打开文件 / 打开所在位置”按钮 |
+| 通知 | Microsoft.WindowsAppSDK.Foundation 2.7.x（只引用含 AppNotifications 与 AppLifecycle 的组件包，不引用带 WinUI、AI 等组件的元包；`WindowsPackageType=None`、`WindowsAppSDKSelfContained=true`。2.6.4 之前的版本在未安装 Windows App Runtime 的电脑上注册通知失败，RC-1） | Toast 带“复制 / 打开文件 / 打开所在位置”按钮 |
 | 持久化 | Microsoft.Data.Sqlite 10.0.x（手写 SQL，不使用 ORM） | 与 Android 端表结构保持一致 |
 | 密码学 | BouncyCastle.Cryptography 2.6.x（只用 X25519）；`AesGcm`、`SHA256`、`HMACSHA256`（CNG）；System.Security.Cryptography.ProtectedData 10.0.x（DPAPI） | |
 | 二维码 | QRCoder 1.6.x | 只负责生成，扫码只在 Android 端进行（需求 8.2） |
@@ -293,7 +293,7 @@ sequenceDiagram
   S->>S: SHA‑256(s) 与 QR 中的指纹比对，不一致则终止且不发送令牌（8.10）
   S->>D: msg3（intent = QR_PAIR）
   S->>D: QR_PAIR_REQUEST（token），在加密通道内发送（10.7）
-  D->>D: 校验令牌：5 分钟内、未用过、是最新令牌、失败次数 < 5（8.6）
+  D->>D: 校验令牌：5 分钟内、未用过、是最新令牌、该来源 IP 的失败次数 < 5（8.6）
   alt 令牌有效
     D->>S: QR_PAIR_RESULT（OK），显示方先暂存信任
     S->>D: PAIR_COMPLETE，双方保存信任并显示对方名称（8.4）
@@ -377,7 +377,8 @@ flowchart LR
 **Windows**
 
 - 订阅 `NetworkChange.NetworkAddressChanged`，并每 2 s 轮询一次 `NetworkInterface.GetAllNetworkInterfaces()`。选取状态为 Up、非 Loopback/Tunnel、带 Private_IPv4_Address 的接口。
-- 地址排序：有默认网关的优先，Wireless80211/Ethernet 优先，虚拟网卡（名称或描述包含 vEthernet、Hyper‑V、VMware、VirtualBox、WSL）排在最后。排序结果用于二维码中的 IP 顺序和“最多 4 个 IP”的取舍（23.8）。
+- VPN 网卡（类型为 Tunnel、PPP，或名称、描述包含 TAP-、Wintun、WireGuard、OpenVPN、ZeroTier、Tailscale、VPN、tun）不作为局域网接口，与 Android 排除 tun/ppp/wg 接口相同（RC-8）。
+- 地址排序：有默认网关的优先，Wireless80211/Ethernet 优先，虚拟网卡（名称或描述包含 vEthernet、Hyper‑V、VMware、VirtualBox、WSL）排在最后。这些虚拟交换机可能桥接着真实的局域网，所以只排后、不排除。排序结果用于二维码中的 IP 顺序和“最多 4 个 IP”的取舍（23.8）。
 - UDP 接收套接字用 `ReceiveMessageFrom` 获取 `IPPacketInformation.Interface`，按实际接收接口做子网校验（5.5）。
 - 每个接口各用一个绑定到该接口 IP 的发送套接字，发送定向广播；组播通过 `IP_MULTICAST_IF` 指定出口接口。
 - TCP 监听套接字设置 `ExclusiveAddressUse = true`，防止其他程序抢占同一端口。
@@ -418,7 +419,7 @@ flowchart LR
 | 连接预算：手动连接、点选配对、可信直连、续传 | 10 s（包含 TCP、前导、握手） | 6.5, 7.11, 9.8, 14.10, 17.10, 24.9 |
 | 扫码配对：每个候选地址 | 5 s | 8.5 |
 | 配对响应超时 / 拒绝后冷却期 | 60 s / 60 s | 7.7, 7.8 |
-| Pairing_Token：有效期 / 最大失败次数 / 长度 | 5 min / 5 / 16 字节 | 8.6 |
+| Pairing_Token：有效期 / 每个来源 IP 的最大失败次数 / 长度 | 5 min / 5 / 16 字节 | 8.6 |
 | 文字送达确认超时 | 10 s | 11.6 |
 | File_Offer 响应超时 | 接收方 60 s；发送方保底 65 s | 15.4 |
 | 心跳：空闲发送间隔 / 判定断开 | 5 s / 15 s | 18.5, 18.6 |
@@ -805,7 +806,7 @@ object TextReducer     { fun reduce(s: TextState, e: TextEvent): Step<TextState,
 object TransferReducer { fun reduce(s: TaskState, e: TransferEvent): Step<TaskState, TransferEffect> }
 ```
 
-- 令牌有效的条件：是最近一次 issue 的令牌、发出不足 5 min、未被使用、失败次数少于 5（8.6）。校验通过的令牌进入“使用中”，直到 markUsed（配对完成）或 release（配对中断）；使用中的令牌再次被校验时返回 Invalid，因此同一令牌不会同时完成两次配对。令牌比较使用常数时间比较。本机 IPv4 地址集合变化时，由调用方重新 issue（8.7）。
+- 令牌有效的条件：是最近一次 issue 的令牌、发出不足 5 min、未被使用、校验请求来源 IP 的失败次数少于 5（8.6）。失败按来源计数：一个来源失败满 5 次只拒绝这个来源，令牌对其他来源仍然有效，也不触发刷新（RC-11）；记录的来源最多 256 个，超出的来源共用一个计数。校验通过的令牌进入“使用中”，直到 markUsed（配对完成）或 release（配对中断）；使用中的令牌再次被校验时返回 Invalid，因此同一令牌不会同时完成两次配对。令牌比较使用常数时间比较。本机 IPv4 地址集合变化时，由调用方重新 issue（8.7）。
 - PendingListRules：先剔除文件夹并给出提示（14.9），再检查加入后总数是否超过 1000，超过则整批拒绝、列表不变（14.8）。
 - OfferPrecheck 的判定顺序：语义无效 → `INVALID_OFFER`；目录不可用 → `CANNOT_SAVE`（15.7）；空间不足 → `NO_SPACE`（15.5）；已开启自动接收 → `AutoAccept`（15.2）；其余 → `AskUser`（15.1）。
 - ResumePlanner：已完成或终态（读取失败、校验失败）的文件 → `SKIP`；源文件大小或修改时间变化 → `RESTART(0, size, mtime)`（17.5）；`NONE` → `CONTINUE(0)`；`PARTIAL` 且 persisted ≤ size → `CONTINUE(persisted)`（17.4）；persisted > size → `RESTART(0)`。
@@ -1250,14 +1251,14 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 | AppLifecycle | `WpfAppLifecycle` | 主窗口或它拥有的对话框是活动窗口，且主窗口没有隐藏或最小化时，视为前台。这是对 Architecture 中定义的细化，依据 `Activated/Deactivated`、`StateChanged`、`IsVisibleChanged` 事件判断 |
 
 - **选择接收目录**：用 WPF 的 `Microsoft.Win32.OpenFolderDialog`。选定后在目录中创建并删除一个探测文件，以此判断是否可写（16.13）。
-- **长路径**：“下载”目录层级较深时，目录加文件名可能超过 260 个字符。应用清单声明 `longPathAware`。Shell API（`SHOpenFolderAndSelectItems`、`ShellExecuteEx`）能否处理超长路径需要实测。
+- **长路径**：“下载”目录层级较深时，目录加文件名可能超过 260 个字符。应用清单声明 `longPathAware`，提交用 `\\?\` 扩展路径（AU-D6）。实测外壳（`ShellExecuteEx`）连 8.3 短路径也拒绝打开这类文件，多数程序同样打不开，因此保存时截短名称：完整路径超过 259 个字符时保留扩展名、截短主干，重名序号也在这个长度内（RC-3）。接收目录本身太长、留给名称不足 32 个字符时按原名保存，此时“打开文件”提示改用“在文件夹中显示”；短路径的扩展名与原名不同（8.3 名称只保留扩展名前 3 个字符）时一律不打开。
 - **默认显示名称（4.3）**：取 `GetComputerNameEx(ComputerNamePhysicalDnsHostname)`，保留大小写，最长 63 个字符。失败时退回 `Environment.MachineName`（NetBIOS 名，全大写，最长 15 个字符）。结果再经 `DisplayNameRules.defaultName` 处理。
 - **防止睡眠**：有进行中的 Transfer_Task 时，在 UI 线程调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`，全部结束后清除，避免系统空闲睡眠打断传输。作用相当于 Android 端的 WakeLock。
 
 #### C7.2 系统通知（`AppNotificationNotifier`）
 
 - **注册与冷启动**：
-  - 启动时先订阅 `NotificationInvoked`，再调用 `AppNotificationManager.Default.Register()`；
+  - 启动时先订阅 `NotificationInvoked`，再调用 `AppNotificationManager.Default.Register()`。注册失败只影响点击通知后的回调，通知照常显示，失败写入日志；显示失败时不再尝试，并把 `Notifier.enabled` 置为 false 以显示通知未开启的横幅（RC-1）；
   - 退出时调用 `Unregister()`，不调用 `UnregisterAll()`。这样程序退出后，用户点击通知中心里残留的 Toast 会冷启动本程序；
   - 冷启动时从 `AppInstance.GetCurrent().GetActivatedEventArgs()` 取得激活参数。如果已有实例在运行，就通过命名管道把参数转交给它。
 - **按钮与激活参数**：文字通知带“复制”按钮（21.6），文件完成通知带“打开文件”和“打开所在位置”按钮（21.7）。激活参数只包含 `action`、`peer` 和 ID，处理时再从存储读取原文或路径，在进程内完成。
@@ -1267,10 +1268,10 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 
 #### C7.3 防火墙（3.4、3.5、3.8、Q10）
 
-- **规则内容**：TCP、UDP 各 1 条入站允许规则。`ApplicationName` = 安装目录下 `LanTransfer.exe` 的完整路径；`Profiles` = 专用 + 公用；`RemoteAddresses = LocalSubnet`（与 2.9 一致，作为第二道防线）；不限制本地端口（监听端口可能回退，5.7）；`Grouping = "LanTransfer"`，规则名用中文。规则只对本程序生效，所以“公用网络”下也能接收连接（3.4）。
+- **规则内容**：TCP、UDP 各 1 条入站允许规则。`ApplicationName` = 安装目录下 `LanTransfer.exe` 的完整路径；`Profiles` = 域 + 专用 + 公用（RC-19：加入域的电脑在公司网络中使用“域”配置文件）；`RemoteAddresses = LocalSubnet`（与 2.9 一致，作为第二道防线）；不限制本地端口（监听端口可能回退，5.7）；`Grouping = "LanTransfer"`，规则名用中文。规则只对本程序生效，所以“公用网络”下也能接收连接（3.4）。
 - **统一实现**：`FirewallManager` 基于 `INetFwPolicy2`。安装程序（已提权）在 `[Run]` 中执行 `LanTransfer.exe --repair-firewall`，卸载时在 `[UninstallRun]` 中执行 `--remove-firewall`（带 `RunOnceId`）。安装、修复、卸载共用同一份代码，不使用 `netsh`，避免两套规则定义出现分歧。
 - **启动检查**：读取规则只需要普通用户权限。满足以下任一条件时显示警告（3.8）：
-  - 不存在已启用、覆盖 TCP/UDP 和专用 + 公用配置文件的本程序允许规则；
+  - 不存在已启用、覆盖 TCP/UDP 和所有已开启防火墙的配置文件（域、专用、公用）的本程序允许规则；
   - 存在已启用的本程序入站阻止规则。例如用户在系统“安全警报”弹窗中点了取消，Windows 会自动生成阻止规则，而阻止规则的优先级高于允许规则；
   - `LocalPolicyModifyState` 表明组策略不合并本地规则。
 
@@ -1288,7 +1289,7 @@ fun interface EphemeralKeySource { fun next(): X25519KeyPair }       // 测试�
 - **语言与系统要求提示（1.6）**：只带 `ChineseSimplified.isl`，设置 `ShowLanguageDialog=no`。在 `[Messages]` 中改写 `WinVersionTooLowError` 和 `OnlyOnTheseArchitectures`，明确写出“需要 Windows 10 版本 1809 及以上的 64 位（x64）系统”。这两项检查都在安装开始前完成，检查不通过时不会执行 `[Run]`，因此不会创建防火墙规则。
 - **安装目录**：固定为 `{autopf}\LanTransfer`（`DisableDirPage=yes`、`UsePreviousAppDir=no`）；用 `/DIR` 指定其他位置时，在 `PrepareToInstall` 中拒绝。卸载时的 `--remove-firewall` 和“修复防火墙规则”会以管理员身份运行安装目录中的程序，安装目录必须是普通用户不可写的位置，否则替换其中的文件即可提权。
 - **快捷方式**：只创建开始菜单快捷方式，不提供开机自启（需求未要求）。
-- **升级**：`AppId` 固定不变。`AppMutex` 指向 `Local\` 单实例互斥体，并设置 `CloseApplications=yes`。其他用户会话中正在运行的实例，由安装和卸载程序在启动时通过 WMI 按完整程序路径查找，找到时提示退出并重试。不使用 `Global\` 命名互斥体：任何本地用户都能抢先创建同名对象，让安装和卸载一直认为程序在运行（AU-L8）。`%LOCALAPPDATA%\LanTransfer` 中的用户数据不受升级影响（4.2）。
+- **升级**：`AppId` 固定不变，设置 `CloseApplications=yes`：当前会话中正在运行的实例在“准备安装”时由 Restart Manager 关闭，静默安装同样会关闭。不设置 `AppMutex`：它在启动时检测到实例只能提示手动退出，静默安装直接失败（RC-9）。其他用户会话中的实例 Restart Manager 关不掉，由安装程序在启动时通过 WMI 按完整程序路径和会话查找，找到时提示退出并重试；卸载不经过 Restart Manager，所有会话中的实例都要先退出。不使用 `Global\` 命名互斥体：任何本地用户都能抢先创建同名对象，让安装和卸载一直认为程序在运行（AU-L8）。`%LOCALAPPDATA%\LanTransfer` 中的用户数据不受升级影响（4.2）。
 - **卸载**：删除防火墙规则（3.5）。保留 `%LOCALAPPDATA%\LanTransfer` 中的身份、信任列表和传输记录，也保留已接收的文件。
 - **签名**：建议对 exe 和安装包做 Authenticode 签名，减少 SmartScreen 拦截。这属于发布流程的事项。
 
@@ -1956,7 +1957,7 @@ stateDiagram-v2
 
 ### Property 30: 配对令牌注册表
 
-对任意由 issue、check、markUsed、release 和时间推进组成的操作序列，PairingTokenRegistry 与参考模型一致：check 为 Ok 当且仅当令牌是最近一次 issue 的、发出不足 5 min、未被 markUsed、不在使用中、且发出后的失败次数少于 5；每次 Invalid 使失败计数加 1；`needsRefresh` 为真当且仅当当前令牌已按上述条件失效。
+对任意由 issue、check、markUsed、release 和时间推进组成的操作序列，PairingTokenRegistry 与参考模型一致：check 为 Ok 当且仅当令牌是最近一次 issue 的、发出不足 5 min、未被 markUsed、不在使用中、且发出后同一来源的失败次数少于 5；每次 Invalid 使该来源的失败计数加 1；`needsRefresh` 为真当且仅当当前令牌已过期、已被使用或已被作废（失败次数不影响刷新，RC-11）。
 
 **Validates: Requirements 8.6, 8.7, 8.9**
 

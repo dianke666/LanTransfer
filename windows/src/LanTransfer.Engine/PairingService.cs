@@ -530,7 +530,7 @@ public sealed class PairingService : IDisposable
                     TokenCheck check;
                     lock (_tokens)
                     {
-                        check = _tokens.Check(qr.Token.ToArray(), now);
+                        check = _tokens.Check(qr.Token.ToArray(), now, e.Pending.Remote.Ip);
                     }
 
                     Step(new PairingEvent.QrRequestChecked(conn, InfoOf(e.Pending), (check as TokenCheck.Ok)?.Lease, now));

@@ -538,6 +538,14 @@ class FileTransferEngineTest : FunSpec({
             }
         }
 
+        test("RC-18：FILE_CHUNK 先判断协议错误，再判断超过 size（与 Windows 相同）") {
+            val window = 4L * 1024 * 1024
+            checkChunk(0, 0, window, 65_536, window, 100) shouldBe ChunkVerdict.WINDOW_EXCEEDED
+            checkChunk(5, 0, window, 65_536, window, 100) shouldBe ChunkVerdict.OFFSET_MISMATCH
+            checkChunk(0, 0, 0, 65_536, window, 100) shouldBe ChunkVerdict.BEYOND_SIZE
+            checkChunk(0, 0, window - 65_536, 65_536, window, 65_536) shouldBe ChunkVerdict.ACCEPT
+        }
+
         test("RESUME_PLAN 中 start 超过 size 或 size 超过 1 TiB：按协议错误关闭连接，任务仍为已中断；范围内的计划照常续传") {
             runTest {
                 val w = XferWorld(this)

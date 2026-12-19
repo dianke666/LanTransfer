@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 系统为深色模式时，界面加载前的窗口背景用深色画布色，避免启动时闪白（RC-6） -->
+    <style name="Theme.LanTransfer" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">#0B1120</item>
+    </style>
+</resources>

@@ -21,6 +21,34 @@ namespace LanTransfer.Engine;
 
 public sealed class FileTransferEngine : IDisposable
 {
+    /// <summary>收到 FILE_CHUNK 时的检查结果（RC-18）。</summary>
+    internal enum ChunkVerdict
+    {
+        Accept,
+        OffsetMismatch,
+        WindowExceeded,
+        BeyondSize,
+    }
+
+    /// <summary>
+    /// FILE_CHUNK 的检查顺序与 Kotlin 侧 <c>checkChunk</c> 相同（RC-18）：offset 不连续、超出流控窗口都是协议错误，先于“超过 size”判断；
+    /// 以前 Windows 先判断超过 size，同时违反两条时回复 CHECKSUM_FAILED 并继续，Android 则按协议错误断开。
+    /// </summary>
+    internal static ChunkVerdict CheckChunk(long offset, long expected, long queued, long n, long window, long size)
+    {
+        if (offset != expected)
+        {
+            return ChunkVerdict.OffsetMismatch;
+        }
+
+        if (queued + n > window)
+        {
+            return ChunkVerdict.WindowExceeded;
+        }
+
+        return expected + n > size ? ChunkVerdict.BeyondSize : ChunkVerdict.Accept;
+    }
+
     /// <summary>FileSender 的缓冲容量（C4.5）。</summary>
     private const int BufferCapacity = 2;
 
@@ -965,24 +993,19 @@ public sealed class FileTransferEngine : IDisposable
             case FileChunk m:
             {
                 var n = (long)m.Data.Length;
-                if ((long)m.Offset != rx.Expected)
+                switch (CheckChunk((long)m.Offset, rx.Expected, Interlocked.Read(ref rx.Queued), n, _timings.WindowBytes, e.Task.Files[pos].Size))
                 {
-                    Violation(session, $"offset {m.Offset} != {rx.Expected}");
-                    return;
-                }
-
-                if (rx.Expected + n > e.Task.Files[pos].Size)
-                {
-                    // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（规范第 14 节）：超出的数据不写盘，
-                    // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
-                    Step(e, new TransferEvent.ChunkWritten(index, rx.Expected + n, _clock.LocalNow(), _clock.WallMs()));
-                    return;
-                }
-
-                if (Interlocked.Read(ref rx.Queued) + n > _timings.WindowBytes)
-                {
-                    Violation(session, "window exceeded");
-                    return;
+                    case ChunkVerdict.OffsetMismatch:
+                        Violation(session, $"offset {m.Offset} != {rx.Expected}");
+                        return;
+                    case ChunkVerdict.WindowExceeded:
+                        Violation(session, "window exceeded");
+                        return;
+                    case ChunkVerdict.BeyondSize:
+                        // 已接收字节数超过 size 时立即判定 CHECKSUM_FAILED（规范第 14 节）：超出的数据不写盘，
+                        // 按写入后的长度交给归约器，与写盘后发现超长走同一条路径（删除临时文件、回复 FILE_RESULT）
+                        Step(e, new TransferEvent.ChunkWritten(index, rx.Expected + n, _clock.LocalNow(), _clock.WallMs()));
+                        return;
                 }
 
                 rx.Expected += n;

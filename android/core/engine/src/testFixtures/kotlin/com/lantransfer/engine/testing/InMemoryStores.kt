@@ -212,8 +212,12 @@ class InMemoryHistoryStore(private val db: InMemoryDatabase) : HistoryStore {
         }
     }
 
+    /** 第几次（从 1 起）调用 loadTexts 时注入失败，供测试启动恢复中途读取失败（RC-12）。 */
+    var failLoadTextsCall: (Int) -> Boolean = { false }
+    private var loadTextsCalls = 0
+
     override fun loadTexts(seqs: List<Long>): ListResult<TextRecord> {
-        if (db.failReads) return ListResult.Failed("injected failure")
+        if (db.failReads || failLoadTextsCall(++loadTextsCalls)) return ListResult.Failed("injected failure")
         return db.tx {
             val wanted = seqs.toHashSet()
             val found = texts.values.filter { it.seq in wanted }

@@ -26,6 +26,21 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: windows/global.json
+      # 版本号取自 Directory.Build.props（RC-14）；由 v* 标签触发时标签必须与它一致
+      - name: 读取版本号
+        id: version
+        run: |
+          [xml]$props = Get-Content Directory.Build.props
+          $version = @($props.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Version in Directory.Build.props must be x.y.z, found '$version'" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "tag $env:GITHUB_REF_NAME does not match Version $version in Directory.Build.props"
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "version $version"
+      # 打包前先跑全部测试（RC-20）：标签可能打在没有经过 windows.yml 的提交上
+      - name: 测试
+        run: dotnet test --solution LanTransfer.sln -c Release
       - name: 自包含发布
         run: dotnet publish src/LanTransfer.App -c Release -o publish/LanTransfer
       # 固定 Inno Setup 版本（AU-L10）：运行器镜像自带的版本会随镜像更新而变化，发布构建应可重现。
@@ -59,7 +74,7 @@ jobs:
           $iscc = Join-Path $entry.InstallLocation "ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found in $($entry.InstallLocation)" }
           Write-Host "ISCC $iscc version $($entry.DisplayVersion)"
-          & $iscc installer/LanTransfer.iss
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.value }}" installer/LanTransfer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
       - name: 上传安装包与发布目录
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

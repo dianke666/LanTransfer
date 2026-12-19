@@ -21,12 +21,16 @@ public sealed class TestVectorConformanceTests
     private static bool Has(JsonElement o, string key) => o.TryGetProperty(key, out _);
 
     [Fact]
-    public void Manifest_lists_every_vector_file() =>
-        Assert.Subset(TestVectors.Files().ToHashSet(), new HashSet<string>
-        {
-            "frames.json", "frames-invalid.json", "text-messages.json", "utf8-invalid.json", "announcements.json",
-            "qr-payloads.json", "preamble.json", "noise-xx.json", "verification-code.json",
-        });
+    // RC-18：manifest 与本端读取的向量文件必须完全一致。新增向量文件时这里失败，提醒同时接入两端的测试
+    // （filename-sanitizer.json 由 Domain.Tests 的 FileNamesTests 读取）
+    public void Manifest_lists_exactly_the_vector_files_this_suite_reads() =>
+        Assert.Equal(
+            new HashSet<string>
+            {
+                "frames.json", "frames-invalid.json", "text-messages.json", "utf8-invalid.json", "announcements.json",
+                "qr-payloads.json", "preamble.json", "noise-xx.json", "verification-code.json", "filename-sanitizer.json",
+            },
+            TestVectors.Files().ToHashSet());
 
     [Fact]
     public void Frames_encode_and_decode_and_cover_every_type()

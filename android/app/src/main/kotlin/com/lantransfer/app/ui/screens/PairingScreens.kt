@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -678,14 +680,19 @@ fun IncomingOfferDialog(
     )
 }
 
+/**
+ * 页面顶栏。[windowInsets] 是顶栏自己要避开的系统栏区域：放在 Scaffold 的 topBar 中时传入状态栏，
+ * 背景延伸到状态栏下方（RC-5）；放在已按 innerPadding 留出状态栏的页面中时保持默认的 0。
+ */
 @Composable
-fun ScreenTopBar(title: String, onBack: () -> Unit) {
+fun ScreenTopBar(title: String, onBack: () -> Unit, windowInsets: WindowInsets = WindowInsets(0)) {
     val ctx = LocalContext.current
     val colors = LocalLanColors.current
     Surface(color = colors.surface, shadowElevation = 1.dp) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(windowInsets)
                 .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

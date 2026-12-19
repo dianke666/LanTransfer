@@ -24,7 +24,7 @@ internal static class NameText
     /// <summary>按 profile 计量的长度（前提：不含 Unpaired_Surrogate）。</summary>
     public static int Length(string s, FsProfile profile) => profile == FsProfile.Windows ? s.Length : Encoding.UTF8.GetByteCount(s);
 
-    public static bool Fits(string s, FsProfile profile) => Length(s, profile) <= MaxLength;
+    public static bool Fits(string s, FsProfile profile, int maxLength = MaxLength) => Length(s, profile) <= maxLength;
 
     /// <summary>扩展名 = 最后一个 "." 及其后的部分；"." 为首字符或不存在时为空。</summary>
     public static int ExtensionStart(string s)
@@ -250,8 +250,11 @@ public static class FileNameSanitizer
 /// <summary>重名处理（需求 16.11），与 Kotlin 侧 <c>NameCollisionResolver</c> 对应。</summary>
 public static class NameCollisionResolver
 {
-    /// <summary>返回 name 本身，或追加最小 " (n)" 后的名称；<paramref name="exists"/> 由 ReceiveStorage 提供（Windows 下不区分大小写）。</summary>
-    public static string Resolve(string name, FsProfile profile, Func<string, bool> exists, int startAt = 1)
+    /// <summary>
+    /// 返回 name 本身，或追加最小 " (n)" 后的名称；<paramref name="exists"/> 由 ReceiveStorage 提供（Windows 下不区分大小写）。
+    /// <paramref name="maxLength"/> 小于 255 时候选名称按它截短（RC-3：Windows 上完整路径不超过 259 个字符）。
+    /// </summary>
+    public static string Resolve(string name, FsProfile profile, Func<string, bool> exists, int startAt = 1, int maxLength = NameText.MaxLength)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(startAt, 1);
         if (!exists(name))
@@ -264,7 +267,7 @@ public static class NameCollisionResolver
         var ext = name[e..];
         for (var n = startAt; ; n++)
         {
-            var candidate = Candidate(stem, ext, n, profile);
+            var candidate = Candidate(stem, ext, n, profile, maxLength);
             if (!exists(candidate))
             {
                 return candidate;
@@ -273,17 +276,40 @@ public static class NameCollisionResolver
     }
 
     /// <summary>主干′ + " (n)" + 扩展名：主干′ 是满足长度上限的最长主干前缀（至少 1 个码点），仍超限时按 16.8 截断扩展名。</summary>
-    internal static string Candidate(string stem, string ext, int n, FsProfile profile)
+    internal static string Candidate(string stem, string ext, int n, FsProfile profile, int maxLength = NameText.MaxLength) =>
+        FitParts(stem, string.Create(CultureInfo.InvariantCulture, $" ({n})"), ext, profile, maxLength);
+
+    /// <summary>
+    /// 把已清理的名称截短到 <paramref name="maxLength"/> 以内（RC-3）：先截主干（至少保留 1 个码点），仍超限时再截扩展名。
+    /// 截短后成为 Windows 保留名时在前面加 “_” 再截一次。名称本来就不超限时原样返回。
+    /// </summary>
+    public static string Fit(string name, FsProfile profile, int maxLength)
     {
-        var suffix = string.Create(CultureInfo.InvariantCulture, $" ({n})");
+        if (NameText.Fits(name, profile, maxLength))
+        {
+            return name;
+        }
+
+        var e = NameText.ExtensionStart(name);
+        var r = FitParts(name[..e], string.Empty, name[e..], profile, maxLength);
+        if (profile == FsProfile.Windows && NameText.IsReserved(r))
+        {
+            r = FitParts("_" + name[..e], string.Empty, name[e..], profile, maxLength);
+        }
+
+        return r;
+    }
+
+    private static string FitParts(string stem, string suffix, string ext, FsProfile profile, int maxLength)
+    {
         var s = stem;
-        while (NameText.CodePoints(s) > 1 && !NameText.Fits(s + suffix + ext, profile))
+        while (NameText.CodePoints(s) > 1 && !NameText.Fits(s + suffix + ext, profile, maxLength))
         {
             s = NameText.DropLastCodePoint(s);
         }
 
         var x = ext;
-        while (x.Length > 0 && !NameText.Fits(s + suffix + x, profile))
+        while (x.Length > 0 && !NameText.Fits(s + suffix + x, profile, maxLength))
         {
             x = NameText.DropLastCodePoint(x);
         }

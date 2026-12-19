@@ -101,7 +101,7 @@
 2. WHILE Hotspot_Host 上的 Android_App 与接入热点的 Endpoint 均处于需求 5 规定的发送 Discovery_Announcement 的运行状态, WHEN 该 Endpoint（Android_App 或 Windows_Client）接入 Hotspot_Host 的热点网络并获得 IPv4 地址, THE Discovery_Service SHALL 自该 Endpoint 获得 IPv4 地址起 5 秒内使 Hotspot_Host 与该 Endpoint 在各自的设备列表中互相显示。
 3. WHILE Hotspot_Host 的移动数据处于关闭状态, THE System SHALL 在 Hotspot_Host 与接入其热点的 Endpoint 之间完成设备发现、点选配对、扫码配对、手动输入地址连接、文字传输和文件传输，并满足本文档为这些功能规定的全部时限。
 4. WHILE Windows 将 Windows_Client 所连接的 Local_Network 识别为“公用网络”配置文件, THE Windows_Client SHALL 接收来自该 Local_Network 内 Endpoint 的 Discovery_Announcement 和入站连接，无需用户将该网络更改为“专用网络”配置文件。
-5. THE Windows_Installer SHALL 在安装时创建仅对 Windows_Client 程序生效的 Windows 防火墙入站规则，允许 Windows_Client 在“专用网络”和“公用网络”配置文件下接收 Discovery_Announcement 和入站连接，并在卸载 Windows_Client 时删除这些规则。
+5. THE Windows_Installer SHALL 在安装时创建仅对 Windows_Client 程序生效的 Windows 防火墙入站规则，允许 Windows_Client 在“域网络”“专用网络”和“公用网络”配置文件下接收 Discovery_Announcement 和入站连接，并在卸载 Windows_Client 时删除这些规则。
 6. WHEN Android_App 运行期间 Android 设备的移动热点由关闭变为开启, THE Android_App SHALL 无需重启 Android_App，于热点开启后 5 秒内开始在热点网络接口上提供设备发现、配对和传输服务；若热点开启时 Android_App 不在前台，则于 Android_App 回到前台后 5 秒内开始提供。
 7. WHEN Hotspot_Host 在 Session 存续期间开启或关闭移动数据, THE Transfer_Service SHALL 保持该 Session 连接，使进行中的 Transfer_Task 不被标记为“已中断”且不重新传输已传输的数据。
 8. IF Windows_Client 启动时检测到第 5 条所述的 Windows 防火墙规则不存在或已被禁用, THEN THE Windows_Client SHALL 在主界面显示指明其他 Endpoint 可能无法连接本机的警告，并提供“修复防火墙规则”按钮；用户点击该按钮并授予管理员权限后，Windows_Client 重新创建该规则并移除警告，用户拒绝授权时警告保持显示。
@@ -185,7 +185,7 @@
 3. THE QR_Payload SHALL 包含设备 ID、设备显示名称、每个活动 Local_Network 接口的 IPv4 地址、Transfer_Service 实际监听的端口、身份公钥指纹和 Pairing_Token。
 4. WHEN Android_App（以下称“扫描方”）扫描到有效的 QR_Payload, THE Pairing_Service SHALL 按第 5 条连接显示方，并在身份公钥指纹与 Pairing_Token 均校验通过后，无需显示方用户确认，即在双方将对方保存为 Trusted_Device（每方的 Trusted_Device 列表中对方仅保留 1 条记录）、建立 Session，并在双方显示包含对方设备显示名称的配对成功提示。
 5. WHEN Pairing_Service 根据 QR_Payload 发起连接, THE Pairing_Service SHALL 跳过与本机任一 Local_Network 接口均不处于同一子网的 IP 地址，按 QR_Payload 中的排列顺序依次尝试其余地址（每个地址最长等待 5 秒），并使用第一个连接成功的地址，不再尝试后续地址。
-6. THE Pairing_Service SHALL 仅在同时满足以下全部条件时视 Pairing_Token 为有效：自生成起未超过 5 分钟；尚未用于完成配对；是显示方最近一次生成的 Pairing_Token；显示方自该 Pairing_Token 生成后收到的 Pairing_Token 校验失败次数少于 5 次。
+6. THE Pairing_Service SHALL 仅在同时满足以下全部条件时视 Pairing_Token 为有效：自生成起未超过 5 分钟；尚未用于完成配对；是显示方最近一次生成的 Pairing_Token；显示方自该 Pairing_Token 生成后，从同一来源 IP 地址收到的 Pairing_Token 校验失败次数少于 5 次（某个来源失败满 5 次只拒绝该来源，不影响其他来源）。
 7. WHILE 显示方的二维码界面处于打开状态, WHEN 当前 Pairing_Token 按第 6 条失效或本机活动 Local_Network 接口的 IPv4 地址集合发生变化, THE Pairing_Service SHALL 在 2 秒内生成新的 Pairing_Token 并刷新二维码界面上的二维码。
 8. IF 扫描到的二维码不是有效的 QR_Payload（QR_Codec 返回解析错误）, THEN THE Android_App SHALL 显示“无法识别的二维码”提示，并保持扫描界面继续扫描。
 9. IF 扫描方提交的 Pairing_Token 未通过显示方校验（已过期、已被使用、已被更新的 Pairing_Token 取代或不存在）, THEN THE Pairing_Service SHALL 拒绝配对、双方均不保存对方为 Trusted_Device，并在扫描方显示“二维码已失效，请刷新后重试”提示。

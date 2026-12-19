@@ -412,16 +412,20 @@
   - [ ] 22.1 Kotlin peer-cli（android/tools/peer-cli）
     - JSON Lines 控制接口；使用真实 Protocol / Domain / Engine、JVM 文件系统 ReceiveStorage 与 SourceFiles、内存 Store、记录调用的 UI / 通知 / 剪贴板假实现
     - 地址映射 Transport：虚拟接口 192.168.77.x/24 ↔ 回环 127.0.77.x，入站来源映射回虚拟地址，广播 / 组播映射为单播；支持 --proto 版本参数与注入非法 UTF‑8 的测试模式
+    - 进度（2026-12-19）：除 --proto 与非法 UTF-8 注入外均已实现（UDP 端口另加 1000，避免与本机运行的正式客户端冲突）
     - _Requirements: 1.3, 24.4, 24.5, 24.6_
   - [ ] 22.2 C# PeerCli（windows/tools/LanTransfer.PeerCli）
     - 与 22.1 相同的控制协议与地址映射 Transport
+    - 进度（2026-12-19）：同 22.1，除 --proto 与非法 UTF-8 注入外均已实现
     - _Requirements: 1.3, 24.4, 24.5, 24.6_
   - [ ] 22.3 编写互通测试框架与场景 1–6
     - interop-tests/ 场景运行器（每个场景两个方向运行）；record 级故障注入代理（延迟、限速、断开、比特翻转、重放、重排、注入其他 Session 的 record）；接入 interop 工作流
     - 场景 1–6：点选配对、扫码配对、可信直连 / 解除配对 / 公钥不一致、文字、多文件、> 4 GiB 稀疏文件（仅夜间）
+    - 进度（2026-12-19）：interop-tests/run-interop.ps1 已接入 interop 工作流；已实现发现、点选与手动地址的验证码配对、扫码配对、可信直连、解除配对、文字、多文件与文件名处理、> 4 GiB 文件（仅夜间）。未实现：record 级故障注入代理（目前只有限速与断开全部连接）、公钥不一致
     - _Requirements: 1.3, 7.4, 8.4, 9.4, 9.5, 12.1, 14.5, 14.6_
   - [ ] 22.4 编写互通场景 7–11
     - 断点续传与源文件修改、取消与 pending_cancel、主 / 次版本差异、传输中收发文字与 3 个对端并行、记录层篡改
+    - 进度（2026-12-19）：已实现断点续传、源文件修改后续传、发送方 / 接收方取消、pending_cancel、拒绝、传输中收发文字。未实现：主 / 次版本差异、3 个对端并行、记录层篡改
     - _Requirements: 10.5, 17.4, 17.5, 18.9, 24.5, 24.6, 25.1, 25.2_
   - [ ] 22.5 编写 Property 51 的差分测试
     - **Property 51: Kotlin 与 C# 差分一致**

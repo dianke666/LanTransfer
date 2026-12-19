@@ -33,18 +33,24 @@ public abstract record TokenCheck
 
 /// <summary>
 /// Pairing_Token 注册表（需求 8.6、8.7、8.9，设计 C3.5），与 Kotlin 侧 <c>PairingTokenRegistry</c> 对应。令牌有效的条件：
-/// 是最近一次 Issue 的令牌、发出不足 5 min、未被使用、失败次数少于 5。校验通过的令牌进入“使用中”，直到 MarkUsed 或 Release；
-/// 使用中的令牌再次被校验时返回 Invalid。每次 Invalid 使失败计数加 1。令牌比较使用常数时间比较。时间为单调时钟毫秒。
+/// 是最近一次 Issue 的令牌、发出不足 5 min、未被使用、校验来源的失败次数少于 5。校验通过的令牌进入“使用中”，直到 MarkUsed 或 Release；
+/// 使用中的令牌再次被校验时返回 Invalid。每次 Invalid 使该来源的失败计数加 1。令牌比较使用常数时间比较。时间为单调时钟毫秒。
+/// RC-11：失败按来源（对方 IP）计数，失败满 5 次只拒绝这个来源；以前合计 5 次就作废令牌，局域网内任意主机持续发错误令牌，
+/// 扫码配对就一直失败。记录的来源最多 <see cref="MaxSources"/> 个，超出的来源共用一个计数。
 /// </summary>
 public sealed class PairingTokenRegistry(IRng rng)
 {
     public const int TokenSize = 16;
     public const long LifetimeMs = 5 * 60_000L;
     public const int MaxFailures = 5;
+    public const int MaxSources = 256;
 
+    private static readonly object AnySource = new();
+    private static readonly object OverflowSource = new();
+
+    private readonly Dictionary<object, int> _failures = [];
     private byte[]? _current;
     private long _issuedAt;
-    private int _failures;
     private bool _used;
     private long? _activeLease;
     private long _nextLeaseId = 1;
@@ -60,25 +66,35 @@ public sealed class PairingTokenRegistry(IRng rng)
 
         _current = (byte[])v.Clone();
         _issuedAt = nowMono;
-        _failures = 0;
+        _failures.Clear();
         _used = false;
         _activeLease = null;
         return new PairingToken(Bytes16.Of(v), nowMono);
     }
 
-    public TokenCheck Check(ReadOnlySpan<byte> token, long nowMono)
+    /// <param name="source">校验请求的来源（对方 IP），null 表示不区分来源。</param>
+    public TokenCheck Check(ReadOnlySpan<byte> token, long nowMono, object? source = null)
     {
+        var key = SourceKey(source);
+        var failures = _failures.GetValueOrDefault(key);
+
         // FixedTimeEquals 在长度不同时直接返回 false
         var matches = _current is not null && CryptographicOperations.FixedTimeEquals(_current, token);
-        if (matches && _activeLease is null && IsUsable(nowMono))
+        if (matches && _activeLease is null && IsUsable(nowMono) && failures < MaxFailures)
         {
             var lease = new TokenLease(_nextLeaseId++);
             _activeLease = lease.Id;
             return new TokenCheck.Ok(lease);
         }
 
-        _failures++;
+        _failures[key] = failures + 1;
         return new TokenCheck.Invalid();
+    }
+
+    private object SourceKey(object? source)
+    {
+        var k = source ?? AnySource;
+        return _failures.ContainsKey(k) || _failures.Count < MaxSources ? k : OverflowSource;
     }
 
     /// <summary>配对完成：令牌作废。</summary>
@@ -91,7 +107,7 @@ public sealed class PairingTokenRegistry(IRng rng)
         }
     }
 
-    /// <summary>配对中断：令牌回到可用状态（仍受 5 min 与失败次数约束）。</summary>
+    /// <summary>配对中断：令牌回到可用状态（仍受 5 min 与各来源失败次数约束）。</summary>
     public void Release(TokenLease lease)
     {
         if (_activeLease == lease.Id)
@@ -109,7 +125,7 @@ public sealed class PairingTokenRegistry(IRng rng)
     /// </summary>
     public void Revoke() => _current = null;
 
-    private bool IsUsable(long nowMono) => !_used && _failures < MaxFailures && nowMono - _issuedAt < LifetimeMs;
+    private bool IsUsable(long nowMono) => !_used && nowMono - _issuedAt < LifetimeMs;
 }
 
 /// <summary>选入待发送列表的一项（文件选择器、拖放或分享）。</summary>

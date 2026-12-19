@@ -771,14 +771,98 @@ public sealed class PlatformWindowsTests : IDisposable
     }
 
     [Fact]
+    public void RC_19_firewall_rules_cover_the_domain_profile_and_group_policy_overrides_are_flagged()
+    {
+        const string exe = @"C:\Program Files\LanTransfer\LanTransfer.exe";
+        var all = FirewallManager.TargetProfiles;
+        Assert.Equal(FirewallManager.NetFwProfileDomain, all & FirewallManager.NetFwProfileDomain);
+        FirewallRuleInfo Rule(string name, int proto, int profiles) => new(name, FirewallManager.RuleGroup, exe, true, 1, 1, proto, profiles);
+        var tcp = Rule(FirewallManager.TcpRuleName, 6, all);
+        var udp = Rule(FirewallManager.UdpRuleName, 17, all);
+        Assert.Equal(FirewallStatus.Ok, FirewallManager.Evaluate([tcp, udp], all, exe, []));
+
+        // 只覆盖专用 + 公用的旧规则：域配置文件启用时需要修复
+        var privatePublic = FirewallManager.NetFwProfilePrivate | FirewallManager.NetFwProfilePublic;
+        Assert.Equal(FirewallStatus.NeedsRepair, FirewallManager.Evaluate([tcp with { Profiles = privatePublic }, udp with { Profiles = privatePublic }], all, exe, []));
+
+        // 组策略不合并本地规则（1）或阻止全部入站（2）
+        Assert.Equal(FirewallStatus.NeedsRepair, FirewallManager.Evaluate([tcp, udp], all, exe, [], localPolicyModifyState: 1));
+        Assert.Equal(FirewallStatus.NeedsRepair, FirewallManager.Evaluate([tcp, udp], all, exe, [], localPolicyModifyState: 2));
+    }
+
+    [Fact]
+    public void RC_10_clipboard_writes_are_marked_to_stay_out_of_history_and_cloud_sync()
+    {
+        Assert.Equal(["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"], Win32Clipboard.SensitiveFormatNames);
+        var marks = Win32Clipboard.SensitiveMarks();
+        Assert.Equal(2, marks.Count);
+        Assert.All(marks, m =>
+        {
+            Assert.True(m.Format >= 0xC000, "注册格式的 ID 从 0xC000 起");
+            Assert.Equal(new byte[4], m.Data);
+        });
+    }
+
+    [Fact]
+    public void RC_8_vpn_adapters_are_excluded_virtual_switches_are_not()
+    {
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("本地连接 4", "TAP-Windows Adapter V9"));
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("OpenVPN Data Channel Offload", "OpenVPN Data Channel Offload"));
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("wg0", "WireGuard Tunnel"));
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("ZeroTier One [8056c2e21c000001]", "ZeroTier Virtual Port"));
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("Tailscale", "Tailscale Tunnel"));
+        Assert.True(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("以太网 2", "Wintun Userspace Tunnel"));
+        Assert.False(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("WLAN", "Intel(R) Wireless-AC 9462"));
+        Assert.False(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("以太网", "Realtek PCIe GbE Family Controller"));
+        Assert.False(LanTransfer.Platform.Windows.Network.WindowsNetworkMonitor.IsVpnAdapter("vEthernet (External)", "Hyper-V Virtual Ethernet Adapter"));
+    }
+
+    [Fact]
+    public void RC_3_a_short_path_whose_extension_differs_is_not_opened()
+    {
+        // 8.3 短名称只保留扩展名的前 3 个字符：.batx 的短路径是 .BAT，交给外壳会按批处理运行，且绕过打开前的确认
+        var dir = Path.Combine(_tempDir, "recv-short-ext");
+        Directory.CreateDirectory(dir);
+        var full = Path.Combine(dir, new string('a', 250) + ".batx");
+        File.WriteAllText(FileSystemReceiveStorage.ExtendedPath(full), string.Empty);
+        var shell = ShellFileLocator.ShellPath(full);
+        if (shell is null)
+        {
+            return; // 卷上关闭了 8.3 短名称
+        }
+
+        Assert.Equal(".BAT", Path.GetExtension(shell), ignoreCase: true);
+        var storage = new FileSystemReceiveStorage(() => [new DirRef.Path(dir)]);
+        var asked = 0;
+        string? opened = null;
+        var locator = new ShellFileLocator(storage)
+        {
+            ConfirmExecutable = _ => { asked++; return ExecutableOpenChoice.Open; },
+            ShellOpenOverride = p => { opened = p; return LocateResult.Ok; },
+        };
+        Assert.Equal(LocateResult.NoHandler, locator.OpenFile(new StoredFileRef(full), "application/octet-stream"));
+        Assert.Equal(0, asked);
+        Assert.Null(opened);
+
+        // 扩展名相同（.pdf）时照常用短路径打开
+        var pdf = Path.Combine(dir, new string('b', 250) + ".pdf");
+        File.WriteAllText(FileSystemReceiveStorage.ExtendedPath(pdf), string.Empty);
+        Assert.Equal(LocateResult.Ok, locator.OpenFile(new StoredFileRef(pdf), "application/pdf"));
+        Assert.NotNull(opened);
+        Assert.True(opened.Length < ShellFileLocator.ShellMaxPath);
+    }
+
+    [Fact]
     public void AU_D6_commit_works_when_the_full_path_exceeds_260_characters()
     {
         Assert.Equal(@"\\?\C:\a\b.txt", FileSystemReceiveStorage.ExtendedPath(@"C:\a\b.txt"));
         Assert.Equal(@"\\?\UNC\srv\share\b.txt", FileSystemReceiveStorage.ExtendedPath(@"\\srv\share\b.txt"));
         Assert.Equal(@"\\?\C:\a\b.txt", FileSystemReceiveStorage.ExtendedPath(@"\\?\C:\a\b.txt"));
 
-        var recvDir = Path.Combine(_tempDir, "recv-long");
+        // 接收目录本身已很长、留给名称的字符太少时不截短（RC-3），按原名保存
+        var recvDir = Path.Combine(_tempDir, new string('d', 120), new string('e', 120), "recv-long");
         Directory.CreateDirectory(recvDir);
+        Assert.Null(FileSystemReceiveStorage.NameBudget(recvDir));
         var storage = new FileSystemReceiveStorage(() => [new DirRef.Path(recvDir)]);
         var temp = storage.CreateTemp(new DirRef.Path(recvDir), new TransferId(Bytes16.Of(Enumerable.Repeat((byte)0x36, 16).ToArray())), 0);
         var w = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(temp, 0)).Value;
@@ -800,6 +884,43 @@ public sealed class PlatformWindowsTests : IDisposable
         var ok2 = Assert.IsType<CommitResult.Ok>(storage.Commit(temp2, name));
         Assert.NotEqual(name, ok2.FinalName);
         Assert.Equal("two", File.ReadAllText(Path.Combine(recvDir, ok2.FinalName)));
+    }
+
+    [Fact]
+    public void RC_3_long_names_are_shortened_so_the_full_path_stays_within_259_characters()
+    {
+        var recvDir = Path.Combine(_tempDir, "recv-fit");
+        Directory.CreateDirectory(recvDir);
+        var dir = new DirRef.Path(recvDir);
+        var storage = new FileSystemReceiveStorage(() => [dir]);
+
+        TempRef Temp(byte b, string content)
+        {
+            var t = storage.CreateTemp(dir, new TransferId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray())), 0);
+            var w = Assert.IsType<WriteResult<ITempWriter>.Ok>(storage.OpenAppend(t, 0)).Value;
+            Assert.IsType<IoResult.Ok>(w.Write(System.Text.Encoding.UTF8.GetBytes(content)));
+            w.Close();
+            return t;
+        }
+
+        var name = new string('长', 246) + ".docx";
+        Assert.True(Path.Combine(recvDir, name).Length > FileSystemReceiveStorage.MaxFullPath);
+
+        var ok = Assert.IsType<CommitResult.Ok>(storage.Commit(Temp(0x61, "one"), name));
+        Assert.True(ok.FullPath.Length <= FileSystemReceiveStorage.MaxFullPath, ok.FullPath);
+        Assert.EndsWith(".docx", ok.FinalName, StringComparison.Ordinal);
+        Assert.StartsWith("长长长", ok.FinalName, StringComparison.Ordinal);
+        Assert.Equal("one", File.ReadAllText(Path.Combine(recvDir, ok.FinalName)));
+
+        // 重名时加序号后同样不超过上限
+        var ok2 = Assert.IsType<CommitResult.Ok>(storage.Commit(Temp(0x62, "two"), name));
+        Assert.NotEqual(ok.FinalName, ok2.FinalName);
+        Assert.EndsWith(" (1).docx", ok2.FinalName, StringComparison.Ordinal);
+        Assert.True(ok2.FullPath.Length <= FileSystemReceiveStorage.MaxFullPath, ok2.FullPath);
+
+        // 名称不超限时不变；截短后成为保留名时加前缀
+        Assert.Equal("a.txt", NameCollisionResolver.Fit("a.txt", FsProfile.Windows, 40));
+        Assert.Equal("_nu.txt", NameCollisionResolver.Fit("null_pointer.txt", FsProfile.Windows, 7));
     }
 
     [Fact]
@@ -843,5 +964,85 @@ public sealed class PlatformWindowsTests : IDisposable
         Assert.Equal(3, found.Length);
         Assert.Equal(ok.StoredRef, found.Result.StoredRef);
         Assert.Null(storage.FindCommitted(dir, "missing.txt"));
+    }
+
+    /// <summary>可控的通知平台：按需让注册或显示抛出异常，记录显示过的通知。</summary>
+    private sealed class FakeNotificationPlatform : INotificationPlatform
+    {
+        public bool FailRegister { get; init; }
+
+        public bool FailShow { get; set; }
+
+        public List<string> Shown { get; } = [];
+
+        public Action<string>? OnInvoked { get; private set; }
+
+        public void Register(string displayName, Action<string> onInvoked)
+        {
+            if (FailRegister)
+            {
+                // 与 WindowsAppSDK 缺少资源文件时相同的错误（0x8007007E）
+                throw new System.Runtime.InteropServices.COMException("Unable to load resource dll.", unchecked((int)0x8007007E));
+            }
+
+            OnInvoked = onInvoked;
+        }
+
+        public void Unregister()
+        {
+        }
+
+        public bool IsEnabled() => true;
+
+        public void Show(string xml, string tag, string group)
+        {
+            if (FailShow)
+            {
+                throw new InvalidOperationException("show failed");
+            }
+
+            Shown.Add(xml);
+        }
+
+        public void Remove(string tag, string group)
+        {
+        }
+
+        public string? LaunchArgument() => null;
+    }
+
+    [Fact]
+    public void RC_1_registration_failure_still_shows_notifications_and_a_show_failure_turns_the_banner_on()
+    {
+        var logPath = Path.Combine(_tempDir, "logs", "app.log");
+        var log = new RollingFileLog(logPath);
+        var peer = new DeviceId(Bytes16.Of(Enumerable.Repeat((byte)0x51, 16).ToArray()));
+        NotifyKey Key(byte b) => new NotifyKey.Text(peer, new MessageId(Bytes16.Of(Enumerable.Repeat(b, 16).ToArray())));
+
+        // 注册激活失败：通知照常显示，“已开启”保持为 true，失败写入日志
+        var platform = new FakeNotificationPlatform { FailRegister = true };
+        var notifier = new AppNotificationNotifier(platform, _ => { }, null, log);
+        notifier.Text(Key(1), "电脑", "你好");
+        Assert.Single(platform.Shown);
+        Assert.True(notifier.Enabled.Value);
+        Assert.Contains("注册通知激活失败", File.ReadAllText(logPath));
+
+        // 显示失败：“已开启”变为 false（界面显示横幅），之后不再尝试
+        platform.FailShow = true;
+        notifier.Text(Key(2), "电脑", "第二条");
+        Assert.False(notifier.Enabled.Value);
+        platform.FailShow = false;
+        notifier.Text(Key(3), "电脑", "第三条");
+        notifier.RefreshEnabled();
+        Assert.Single(platform.Shown);
+        Assert.False(notifier.Enabled.Value);
+        Assert.Contains("显示系统通知失败", File.ReadAllText(logPath));
+
+        // 注册成功时点击回调照常转为操作
+        var ok = new FakeNotificationPlatform();
+        NotificationAction? got = null;
+        _ = new AppNotificationNotifier(ok, a => got = a, null, log);
+        ok.OnInvoked!("action=open_peer&peer=ab");
+        Assert.Equal(new NotificationAction("open_peer", "ab", null, null), got);
     }
 }

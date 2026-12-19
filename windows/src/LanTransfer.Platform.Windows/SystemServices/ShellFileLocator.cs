@@ -20,6 +20,9 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
     /// </summary>
     public Func<string, ExecutableOpenChoice>? ConfirmExecutable { get; set; }
 
+    /// <summary>测试用：设置后代替 ShellExecuteEx 打开交给外壳的路径，测试中不实际打开文件。</summary>
+    internal Func<string, LocateResult>? ShellOpenOverride { get; set; }
+
     /// <summary>
     /// 打开即会执行代码的扩展名（另加 PATHEXT 中的扩展名）。这类文件打开前先经 <see cref="ConfirmExecutable"/> 确认；
     /// 文件名中含双向控制字符（如 “invoice” + U+202E + “fdp.exe” 会显示成 “invoiceexe.pdf”）时视为伪装，
@@ -77,10 +80,23 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
             }
         }
 
-        // RV-D12：外壳 API 不接受超过 MAX_PATH 的路径，改用 8.3 短路径；卷上没有短名称时无法打开，提示改用“在文件夹中显示”
+        // RV-D12：外壳 API 不接受超过 MAX_PATH 的路径，改用 8.3 短路径；卷上没有短名称时无法打开，提示改用“在文件夹中显示”。
+        // RC-3 之后新收到的文件不会超长，只有接收目录本身很长或更早收到的文件才走到这里。
         if (ShellPath(path) is not { } shellPath)
         {
             return LocateResult.NoHandler;
+        }
+
+        // RC-3：短名称的扩展名只保留前 3 个字符（.batx → .BAT），外壳按短扩展名选择程序，绕过上面的确认。
+        // 扩展名不同时不打开；同时实测外壳拒绝打开这类文件，返回“没有可打开的应用”，界面提供“在文件夹中显示”
+        if (!ReferenceEquals(shellPath, path) && !string.Equals(Path.GetExtension(shellPath), ext, StringComparison.OrdinalIgnoreCase))
+        {
+            return LocateResult.NoHandler;
+        }
+
+        if (ShellOpenOverride is { } open)
+        {
+            return open(shellPath);
         }
 
         var info = new ShellExecuteInfo
@@ -98,7 +114,10 @@ public sealed class ShellFileLocator(FileSystemReceiveStorage storage) : IFileLo
                 return LocateResult.Ok;
             }
 
-            return MapShellExecuteError(Marshal.GetLastPInvokeError(), info.InstApp.ToInt64());
+            // 用短路径打开失败（本机实测为拒绝访问）不代表接收目录无法访问：按“没有可打开的应用”提示改用“在文件夹中显示”
+            return ReferenceEquals(shellPath, path)
+                ? MapShellExecuteError(Marshal.GetLastPInvokeError(), info.InstApp.ToInt64())
+                : LocateResult.NoHandler;
         }
         catch
         {

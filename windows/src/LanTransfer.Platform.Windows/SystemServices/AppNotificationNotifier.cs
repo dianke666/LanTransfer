@@ -13,23 +13,90 @@ namespace LanTransfer.Platform.Windows.SystemServices;
 public sealed record NotificationAction(string Kind, string? PeerHex, string? IdHex, int? FileIndex);
 
 /// <summary>
+/// 通知平台接口（RC-1）：生产环境为 <see cref="AppNotificationPlatform"/>，测试中替换为可控实现。
+/// </summary>
+internal interface INotificationPlatform
+{
+    /// <summary>订阅点击回调并注册激活；失败时抛出异常。</summary>
+    void Register(string displayName, Action<string> onInvoked);
+
+    void Unregister();
+
+    bool IsEnabled();
+
+    void Show(string xml, string tag, string group);
+
+    void Remove(string tag, string group);
+
+    /// <summary>本进程由点击通知启动时的通知参数，否则为 null。</summary>
+    string? LaunchArgument();
+}
+
+/// <summary>Windows App SDK 的 <see cref="AppNotificationManager"/>。</summary>
+internal sealed class AppNotificationPlatform : INotificationPlatform
+{
+    private Action<string>? _onInvoked;
+
+    public void Register(string displayName, Action<string> onInvoked)
+    {
+        _onInvoked = onInvoked;
+        AppNotificationManager.Default.NotificationInvoked += OnInvoked;
+        AppNotificationManager.Default.Register(displayName, null);
+    }
+
+    public void Unregister()
+    {
+        AppNotificationManager.Default.NotificationInvoked -= OnInvoked;
+        AppNotificationManager.Default.Unregister();
+    }
+
+    public bool IsEnabled() => AppNotificationManager.Default.Setting == AppNotificationSetting.Enabled;
+
+    public void Show(string xml, string tag, string group) =>
+        AppNotificationManager.Default.Show(new AppNotification(xml) { Tag = tag, Group = group });
+
+    public void Remove(string tag, string group) =>
+        _ = AppNotificationManager.Default.RemoveByTagAndGroupAsync(tag, group);
+
+    public string? LaunchArgument()
+    {
+        var args = AppInstance.GetCurrent().GetActivatedEventArgs();
+        return args.Kind == ExtendedActivationKind.AppNotification && args.Data is AppNotificationActivatedEventArgs n ? n.Argument : null;
+    }
+
+    private void OnInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) => _onInvoked?.Invoke(args.Argument);
+}
+
+/// <summary>
 /// Windows App SDK 系统通知适配（设计 C7.2、需求 21.6–21.11）：
-/// 非打包自包含运行，在注册前订阅 NotificationInvoked，退出时仅调用 Unregister() 保留通知中心交互；
-/// 在无桌面/测试环境下注册失败时自动安全降级。
+/// 非打包自包含运行，在注册前订阅 NotificationInvoked，退出时仅调用 Unregister() 保留通知中心交互。
+/// RC-1：注册激活失败（例如依赖库缺少资源文件）只影响点击回调，通知照常显示并写入日志；显示本身失败时停止尝试，
+/// 并把“通知已开启”置为 false，界面显示通知未开启的横幅。
 /// </summary>
 public sealed class AppNotificationNotifier : INotifier, IDisposable
 {
     private readonly ObservableState<bool> _enabled = new(true);
     private readonly Action<NotificationAction> _onAction;
     private readonly Func<string, string> _statusText;
+    private readonly INotificationPlatform _platform;
+    private readonly RollingFileLog? _log;
     private bool _registered;
+    private volatile bool _usable = true;
     private NotificationAction? _launchAction;
 
     /// <param name="statusText">异常通知的状态代码（READ_FAILED、INTERRUPTED:PEER_UNRESPONSIVE 等）转为界面文字（AU-D15）。</param>
-    public AppNotificationNotifier(Action<NotificationAction> onAction, Func<string, string>? statusText = null)
+    /// <param name="log">注册或显示失败时写入的诊断日志（RC-1）。</param>
+    public AppNotificationNotifier(Action<NotificationAction> onAction, Func<string, string>? statusText = null, RollingFileLog? log = null)
+        : this(new AppNotificationPlatform(), onAction, statusText, log)
     {
+    }
+
+    internal AppNotificationNotifier(INotificationPlatform platform, Action<NotificationAction> onAction, Func<string, string>? statusText, RollingFileLog? log)
+    {
+        _platform = platform;
         _onAction = onAction;
         _statusText = statusText ?? (s => s);
+        _log = log;
         TryRegister();
     }
 
@@ -48,14 +115,14 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
 
     public void RefreshEnabled()
     {
-        if (!_registered)
+        if (!_usable)
         {
             return;
         }
 
         try
         {
-            _enabled.Value = AppNotificationManager.Default.Setting == AppNotificationSetting.Enabled;
+            _enabled.Value = _platform.IsEnabled();
         }
         catch
         {
@@ -149,7 +216,7 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
 
     public void Cancel(NotifyKey key)
     {
-        if (!_registered)
+        if (!_usable)
         {
             return;
         }
@@ -157,7 +224,7 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
         try
         {
             var (tag, group) = TagGroupOf(key);
-            _ = AppNotificationManager.Default.RemoveByTagAndGroupAsync(tag, group);
+            _platform.Remove(tag, group);
         }
         catch
         {
@@ -173,8 +240,7 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
 
         try
         {
-            AppNotificationManager.Default.NotificationInvoked -= OnInvoked;
-            AppNotificationManager.Default.Unregister();
+            _platform.Unregister();
         }
         catch
         {
@@ -187,16 +253,18 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
     {
         try
         {
-            AppNotificationManager.Default.NotificationInvoked += OnInvoked;
-            AppNotificationManager.Default.Register("局域网传输", null);
+            _platform.Register("局域网传输", OnInvoked);
             _registered = true;
-            RefreshEnabled();
             CaptureLaunchAction();
         }
-        catch
+        catch (Exception e)
         {
+            // 只影响点击通知后的回调，通知本身仍可显示（RC-1）
             _registered = false;
+            _log?.Write("notify", "注册通知激活失败，点击通知不会回到程序", e);
         }
+
+        RefreshEnabled();
     }
 
     /// <summary>Windows App SDK 的做法：Register 之后读取启动激活参数，类型为通知激活时记下其中的操作。</summary>
@@ -204,10 +272,9 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
     {
         try
         {
-            var args = AppInstance.GetCurrent().GetActivatedEventArgs();
-            if (args.Kind == ExtendedActivationKind.AppNotification && args.Data is AppNotificationActivatedEventArgs n)
+            if (_platform.LaunchArgument() is { } argument)
             {
-                _launchAction = ActionOf(n.Argument);
+                _launchAction = ActionOf(argument);
             }
         }
         catch
@@ -215,11 +282,11 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
         }
     }
 
-    private void OnInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
+    private void OnInvoked(string argument)
     {
         try
         {
-            if (ActionOf(args.Argument) is { } action)
+            if (ActionOf(argument) is { } action)
             {
                 _onAction(action);
             }
@@ -246,7 +313,7 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
 
     private void ShowToast(string xml, NotifyKey key)
     {
-        if (!_registered)
+        if (!_usable)
         {
             return;
         }
@@ -254,11 +321,14 @@ public sealed class AppNotificationNotifier : INotifier, IDisposable
         try
         {
             var (tag, group) = TagGroupOf(key);
-            var n = new AppNotification(xml) { Tag = tag, Group = group };
-            AppNotificationManager.Default.Show(n);
+            _platform.Show(xml, tag, group);
         }
-        catch
+        catch (Exception e)
         {
+            // 系统通知不可用：不再尝试，界面显示通知未开启的横幅（RC-1）
+            _usable = false;
+            _enabled.Value = false;
+            _log?.Write("notify", "显示系统通知失败，之后不再显示通知", e);
         }
     }
 

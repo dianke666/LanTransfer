@@ -303,7 +303,7 @@ class PairingServiceTest : FunSpec({
             }
         }
 
-        test("令牌不符、超过 5 min、失败 5 次都使令牌失效，二维码随之刷新（8.6、8.9）") {
+        test("令牌不符、超过 5 min 使令牌失效、二维码随之刷新；同一来源失败 5 次只拒绝该来源（8.6、8.9、RC-11）") {
             runTest {
                 val w = World(this)
                 w.b.showQr()
@@ -314,11 +314,11 @@ class PairingServiceTest : FunSpec({
                 w.b.d.trust.get(w.a.d.id).shouldBeNull()
                 repeat(4) { w.a.service.pairByQr(retoken(text, token = Bytes16.of(ByteArray(16) { 8 }))) }
                 runCurrent()
-                w.a.service.pairByQr(text) shouldBe PairingOutcome.Done(PairingResult.TOKEN_INVALID) // 失败 5 次后正确的令牌也失效
+                w.a.service.pairByQr(text) shouldBe PairingOutcome.Done(PairingResult.TOKEN_INVALID) // 这个来源失败 5 次后，正确的令牌也被拒绝
                 advance(1_000)
-                val refreshed = w.b.lastQr.text
-                refreshed shouldNotBe text
-                advance(5 * 60_000L - 1_000)
+                w.b.lastQr.text shouldBe text // 失败不使令牌对其他来源失效，二维码不刷新（RC-11）
+                val refreshed = text
+                advance(5 * 60_000L - 2_000)
                 w.b.lastQr.text shouldBe refreshed // 5 min 内不刷新
                 advance(1_000)
                 val afterExpiry = w.b.lastQr.text

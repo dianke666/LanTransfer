@@ -46,6 +46,18 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
+      # 用调试密钥给 release 构建签名，只用于下面的冒烟测试（RC-16）；正式包的签名见 android/README.md
+      - name: 构建 release 冒烟测试 APK
+        working-directory: android
+        env:
+          LT_KEYSTORE_FILE: ${{ runner.temp }}/smoke.keystore
+          LT_KEYSTORE_PASSWORD: android
+          LT_KEY_ALIAS: smoke
+          LT_KEY_PASSWORD: android
+        run: |
+          keytool -genkeypair -keystore "$LT_KEYSTORE_FILE" -storepass android -keypass android -alias smoke \
+            -keyalg EC -groupname secp256r1 -validity 1 -dname "CN=release smoke"
+          ./gradlew :app:assembleRelease --stacktrace
       - name: 在模拟器上运行仪器测试
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -55,7 +67,9 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           working-directory: android
-          script: ./gradlew :app:connectedDebugAndroidTest --stacktrace
+          script: |
+            ./gradlew :app:connectedDebugAndroidTest --stacktrace
+            bash tools/release-smoke.sh
       - name: 上传测试报告
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

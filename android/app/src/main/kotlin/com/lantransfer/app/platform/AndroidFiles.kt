@@ -841,22 +841,36 @@ class AndroidOutgoingTextCache(context: Context) : OutgoingTextCache {
 /**
  * 在独立线程中调用分享方的内容提供方（RV-L3）：[timeoutMs] 内没有结果时放弃并返回 null，调用方按“无法复制”处理。
  * 阻塞在提供方中的线程无法中断；放弃之后它返回的结果交给 [onAbandoned]（例如关闭打开的流）。[block] 抛出异常时同样返回 null。
+ * RC-13：结果归谁由一次比较并交换决定。工作线程先拿到结果时结果交给调用方，调用方此时已超时就自己关闭；
+ * 调用方先放弃时由工作线程关闭。以前两边分别读、写标志，结果恰好在超时时产生会没人关闭。
+ * [afterHandOff] 只供测试在交接之后插入等待。
  */
-internal fun <T : Any> providerCall(timeoutMs: Long, onAbandoned: (T) -> Unit = {}, block: () -> T?): T? {
-    val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+internal fun <T : Any> providerCall(
+    timeoutMs: Long,
+    onAbandoned: (T) -> Unit = {},
+    afterHandOff: () -> Unit = {},
+    block: () -> T?,
+): T? {
+    val decided = java.util.concurrent.atomic.AtomicBoolean(false)
     val future = PROVIDER_CALLS.submit(
         java.util.concurrent.Callable<T?> {
             val r = block()
-            if (r != null && abandoned.get()) runCatching { onAbandoned(r) }
+            if (r != null && !decided.compareAndSet(false, true)) {
+                // 调用方已经放弃
+                runCatching { onAbandoned(r) }
+                return@Callable null
+            }
+            afterHandOff()
             r
         },
     )
     return try {
         future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
     } catch (_: java.util.concurrent.TimeoutException) {
-        abandoned.set(true)
-        // 结果恰好在设置标志之前产生时，由这里处理
-        if (future.isDone) runCatching { future.get() }.getOrNull()?.let { r -> runCatching { onAbandoned(r) } }
+        if (!decided.compareAndSet(false, true)) {
+            // 工作线程已经拿到结果、正在返回：等它返回后关闭
+            runCatching { future.get() }.getOrNull()?.let { r -> runCatching { onAbandoned(r) } }
+        }
         null
     } catch (_: java.util.concurrent.ExecutionException) {
         null

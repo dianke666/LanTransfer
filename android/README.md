@@ -29,4 +29,14 @@ Kotlin + Jetpack Compose (Material 3) + Room，Gradle（Kotlin DSL）多模块�
 
 - Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 - `allWarningsAsErrors = true`；依赖版本统一锁定在 `gradle/libs.versions.toml` 与各模块 `gradle.lockfile`。
-- release 签名配置从环境变量或本地 `keystore.properties` 读取，该文件和 keystore 不得提交到仓库。
+- release 签名配置先读环境变量，再读 `android/keystore.properties`；该文件和 keystore 不得提交到仓库。四项齐全时 `:app:assembleRelease` 产出 v2 + v3 签名的 `app-release.apk`，缺任何一项时产出未签名的 `app-release-unsigned.apk`：
+
+  | 环境变量 | `keystore.properties` 键 | 内容 |
+  |---|---|---|
+  | `LT_KEYSTORE_FILE` | `storeFile` | keystore 路径（相对路径相对 `android/`） |
+  | `LT_KEYSTORE_PASSWORD` | `storePassword` | keystore 密码 |
+  | `LT_KEY_ALIAS` | `keyAlias` | 密钥别名 |
+  | `LT_KEY_PASSWORD` | `keyPassword` | 密钥密码 |
+
+  生成 keystore（只需一次，务必离线备份）：`keytool -genkeypair -v -keystore lantransfer-release.jks -keyalg EC -groupname secp256r1 -validity 10000 -alias lantransfer`。签名后可用 `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk` 检查。
+- 每个 release 版本的 R8 映射文件 `app/build/outputs/mapping/release/mapping.txt` 要与该版本一起归档（不随 APK 分发），否则无法还原崩溃堆栈。

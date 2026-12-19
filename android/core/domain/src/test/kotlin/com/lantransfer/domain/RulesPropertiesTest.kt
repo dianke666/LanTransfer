@@ -68,7 +68,7 @@ private class RefRegistry(seed: Long) {
     private val rnd = Random(seed)
     val issued = mutableListOf<ByteArray>()
     var issuedAt = 0L
-    var failures = 0
+    val failures = HashMap<Int, Int>()
     var used = false
     var activeLease: Int? = null
     var leaseCount = 0
@@ -77,19 +77,19 @@ private class RefRegistry(seed: Long) {
         val v = rnd.nextBytes(16)
         issued += v
         issuedAt = now
-        failures = 0
+        failures.clear()
         used = false
         activeLease = null
         return v
     }
 
-    private fun valid(now: Long) = issued.isNotEmpty() && !used && failures < 5 && now - issuedAt < 300_000
+    private fun valid(now: Long) = issued.isNotEmpty() && !used && now - issuedAt < 300_000
 
-    /** 返回租约编号或 null（Invalid）。 */
-    fun check(token: ByteArray, now: Long): Int? {
-        val ok = issued.isNotEmpty() && token.contentEquals(issued.last()) && valid(now) && activeLease == null
+    /** 返回租约编号或 null（Invalid）。失败按来源计数（RC-11）。 */
+    fun check(token: ByteArray, now: Long, src: Int): Int? {
+        val ok = issued.isNotEmpty() && token.contentEquals(issued.last()) && valid(now) && activeLease == null && (failures[src] ?: 0) < 5
         if (!ok) {
-            failures++
+            failures[src] = (failures[src] ?: 0) + 1
             return null
         }
         activeLease = leaseCount
@@ -291,8 +291,9 @@ class RulesPropertiesTest : FunSpec({
                             4 -> cur.copyOf(op.flipAt)
                             else -> ByteArray(0)
                         }
-                        val expected = model.check(token, now)
-                        when (val got = reg.check(token, now)) {
+                        val src = op.flipAt % 3
+                        val expected = model.check(token, now, src)
+                        when (val got = reg.check(token, now, src)) {
                             is TokenCheck.Ok -> {
                                 expected shouldBe leases.size
                                 leases += got.lease
@@ -402,8 +403,19 @@ class RulesPropertiesTest : FunSpec({
         reg.check(t4, 1).shouldBeInstanceOf<TokenCheck.Ok>() // 失败 4 次时仍有效
         val t5 = reg.issue(0).value.toByteArray()
         repeat(5) { reg.check(ByteArray(16), 1) }
-        reg.needsRefresh(1) shouldBe true
         reg.check(t5, 1) shouldBe TokenCheck.Invalid
+        // RC-11：失败按来源计数，一个来源失败 5 次不作废令牌，其他来源仍可使用，也不触发刷新
+        val t6 = reg.issue(0).value.toByteArray()
+        repeat(20) { reg.check(ByteArray(16), 1, source = "10.0.0.66") shouldBe TokenCheck.Invalid }
+        reg.check(t6, 1, source = "10.0.0.66") shouldBe TokenCheck.Invalid
+        reg.needsRefresh(1) shouldBe false
+        reg.check(t6, 1, source = "10.0.0.7").shouldBeInstanceOf<TokenCheck.Ok>()
+        // 来源数超过上限时，超出的来源共用一个计数
+        val t7 = reg.issue(0).value.toByteArray()
+        repeat(PairingTokenRegistry.MAX_SOURCES) { reg.check(ByteArray(16), 1, source = it) }
+        repeat(5) { reg.check(ByteArray(16), 1, source = "extra-$it") }
+        reg.check(t7, 1, source = "extra-new") shouldBe TokenCheck.Invalid
+        reg.check(t7, 1, source = 0).shouldBeInstanceOf<TokenCheck.Ok>()
     }
 
     test("示例：待发送列表、Offer 预检、续传计划与临时文件") {

@@ -599,6 +599,8 @@ public sealed class TextService : IDisposable
             list.Add(h);
         }
 
+        // RC-12：某批正文读取失败时只结束这个对端，已读到的照常显示，最后仍把未送达的文字交给归约器，否则它们本次运行无法重试
+        var notifiedFailure = false;
         foreach (var peer in order)
         {
             // 从最新的往前分批读，取满上限就停（与 Capped 的规则相同）；解码失败的记录跳过（AU-M6）
@@ -618,17 +620,25 @@ public sealed class TextService : IDisposable
                     next--;
                 }
 
-                Dictionary<long, TextRecord> loaded;
+                Dictionary<long, TextRecord>? loaded = null;
                 switch (_history.LoadTexts(batch))
                 {
                     case ListResult<TextRecord>.Ok l:
                         loaded = l.Items.ToDictionary(r => r.Seq);
                         break;
                     case ListResult<TextRecord>.Failed f:
-                        _notices.OnNext(new TextNotice.StoreFailed(f.Detail));
-                        return;
-                    default:
-                        return;
+                        if (!notifiedFailure)
+                        {
+                            _notices.OnNext(new TextNotice.StoreFailed(f.Detail));
+                        }
+
+                        notifiedFailure = true;
+                        break;
+                }
+
+                if (loaded is null)
+                {
+                    break;
                 }
 
                 foreach (var seq in batch)

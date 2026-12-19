@@ -10,7 +10,7 @@
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" />
     <!-- 只使用 AppNotifications；部署方式（WindowsPackageType=None、自包含）由 LanTransfer.App 决定 -->
-    <PackageReference Include="Microsoft.WindowsAppSDK" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" />
   </ItemGroup>
 
   <ItemGroup>

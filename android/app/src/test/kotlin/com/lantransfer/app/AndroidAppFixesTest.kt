@@ -706,6 +706,29 @@ class AndroidAppFixesTest {
     }
 
     @Test
+    fun providerCall_resultProducedAtTheTimeout_isStillClosed() {
+        // RC-13：工作线程刚拿到结果（交接已完成）时调用方超时，结果必须由调用方关闭，不能没人关闭
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val result = com.lantransfer.app.platform.providerCall(
+            timeoutMs = 100,
+            onAbandoned = { _: String -> closed.countDown() },
+            afterHandOff = { Thread.sleep(400) },
+        ) { "stream" }
+        assertNull(result)
+        assertTrue(closed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        // 调用方先放弃、之后才拿到结果：由工作线程关闭
+        val closedLate = java.util.concurrent.CountDownLatch(1)
+        assertNull(
+            com.lantransfer.app.platform.providerCall(100, onAbandoned = { _: String -> closedLate.countDown() }) {
+                Thread.sleep(400)
+                "late"
+            },
+        )
+        assertTrue(closedLate.await(5, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
+    @Test
     fun sharedCopy_deleteUnused_skipsDirectoriesStillBeingCopied() {
         val uri = shareProvider(ByteArray(10) { 1 })
         val copies = AndroidSharedFileCopies(copiesCtx)
@@ -911,6 +934,43 @@ class AndroidAppFixesTest {
         assertEquals(ClipWrite.Failed, onTestMain { changed.writeText("x") })
         val normal = AndroidClipboard(ctx, isForeground = { true })
         assertEquals(ClipWrite.Ok, onTestMain { normal.writeText("中文\uD83D\uDE00\n") })
+    }
+
+    @Test
+    fun foregroundServiceStop_isDeferredUntilTheStartRequestIsHandled() {
+        // RC-4：发出启动请求后、服务进入前台之前停止，系统会终止应用；这段时间的停止推迟到服务处理完启动请求
+        val app = ctx.applicationContext as LanTransferApp
+        val shadow = shadowOf(app)
+        fun setBackground(on: Boolean) {
+            assertTrue(app.settingsStore.update { it.copy(backgroundReceive = on) } is StoreResult.Ok)
+        }
+        fun drainStops(): Int {
+            var n = 0
+            while (shadow.nextStoppedService != null) n++
+            return n
+        }
+        try {
+            setBackground(true)
+            app.syncForegroundServiceState()
+            drainStops()
+            assertNotNull(shadow.peekNextStartedService())
+
+            // 启动请求尚未处理：不 stopService
+            setBackground(false)
+            app.syncForegroundServiceState()
+            assertEquals(0, drainStops())
+
+            // 服务处理启动请求时得知不再需要运行，自行停止；之后的停止照常直接执行
+            assertFalse(app.onForegroundServiceStartHandled())
+            setBackground(true)
+            app.syncForegroundServiceState()
+            assertTrue(app.onForegroundServiceStartHandled())
+            setBackground(false)
+            app.syncForegroundServiceState()
+            assertEquals(1, drainStops())
+        } finally {
+            setBackground(false)
+        }
     }
 }
 

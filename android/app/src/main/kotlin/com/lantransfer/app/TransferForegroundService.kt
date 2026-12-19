@@ -80,10 +80,17 @@ class TransferForegroundService : Service() {
             // 不能静默继续（系统随后会因未调用 startForeground 而终止应用），停止服务并提示用户（A11）
             releaseLocks()
             stopSelf()
+            app.onForegroundServiceStartHandled()
             app.onForegroundServiceBlocked()
             return START_NOT_STICKY
         }
         app.onForegroundServiceStarted()
+        // RC-4：启动请求发出后、进入前台之前收到的停止被推迟到这里；还有更新的启动请求时 stopSelf(startId) 不会停止
+        if (!app.onForegroundServiceStartHandled()) {
+            releaseLocks()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (active) {
             acquireLocks()
         } else {
@@ -215,6 +222,29 @@ class TransferForegroundService : Service() {
  * 非引用计数的锁再次 acquire 会重新开始计时。[hold] 每次都重新获取并重新安排续期，两者一起重新计时。
  * RV-D8：以前锁已持有时 [hold] 不再获取、只把续期推后，每回一次前台续期推后一次，原来的 60 min 到期后会有一段时间没有唤醒锁。
  */
+/**
+ * 前台服务启停的顺序约束（RC-4）：startForegroundService 之后、服务调用 startForeground 之前不能 stopService，
+ * 否则系统以 “Context.startForegroundService() did not then call Service.startForeground()” 终止应用。
+ * 例如关闭“后台接收”时发出文件、对方立即拒绝，活跃状态只持续几毫秒。还有未处理的启动请求时推迟停止。
+ * 调用方负责加锁。
+ */
+internal class ForegroundServiceGate {
+    private var pendingStarts = 0
+
+    /** 已发出一次 startForegroundService。 */
+    fun startRequested() {
+        pendingStarts++
+    }
+
+    /** 服务处理了一次启动请求（进入前台或失败）。 */
+    fun startHandled() {
+        if (pendingStarts > 0) pendingStarts--
+    }
+
+    /** 现在能否直接 stopService；false 时推迟，由服务处理完启动请求后按当前期望自行停止。 */
+    fun canStopNow(): Boolean = pendingStarts == 0
+}
+
 internal class WakeLockRenewal(
     private val acquire: (Long) -> Unit,
     private val schedule: (Runnable, Long) -> Unit,

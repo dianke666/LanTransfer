@@ -1,5 +1,7 @@
 // Android 应用：平台适配、前台服务、Compose 界面。
 // 清单权限、R8、签名与 localeFilters 在任务 25.1 中配置。
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -7,6 +9,23 @@ plugins {
     alias(libs.plugins.ksp)
     alias(libs.plugins.room)
 }
+
+// release 签名（D14、C6.5、RC-2）：先读环境变量，再读 android/keystore.properties（不入仓库）。
+// 四项齐全时用 v2 + v3 签名；缺任何一项时只产出未签名的 release 构建，正式包在维护者本机签名。
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.isFile) f.inputStream().use { load(it) }
+}
+
+fun signingValue(env: String, key: String): String? =
+    providers.environmentVariable(env).orNull?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty(key)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("LT_KEYSTORE_FILE", "storeFile")
+val releaseStorePassword = signingValue("LT_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("LT_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("LT_KEY_PASSWORD", "keyPassword")
+val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { it != null }
 
 android {
     namespace = "com.lantransfer.app"
@@ -25,8 +44,40 @@ android {
         localeFilters += listOf("zh-rCN")
     }
 
+    // 界面固定为简体中文（LocaleHelper）：打包成 AAB 时不按语言拆分，否则系统语言列表中没有中文的设备拿不到库自带的中文文案
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
+
+    // RC-16：协程调试探针与 BouncyCastle 证书路径检查的提示文案在运行时用不到
+    packaging {
+        resources {
+            excludes += listOf("DebugProbesKt.bin", "org/bouncycastle/x509/CertPathReviewerMessages*.properties")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                // 相对路径相对 android/ 目录
+                storeFile = rootProject.file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

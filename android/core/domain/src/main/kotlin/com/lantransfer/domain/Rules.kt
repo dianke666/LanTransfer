@@ -34,13 +34,15 @@ sealed interface TokenCheck {
 
 /**
  * Pairing_Token 注册表（需求 8.6、8.7、8.9，设计 C3.5）。令牌有效的条件：是最近一次 issue 的令牌、发出不足 5 min、
- * 未被使用、失败次数少于 5。校验通过的令牌进入“使用中”，直到 markUsed（配对完成）或 release（配对中断）；
- * 使用中的令牌再次被校验时返回 Invalid。每次 Invalid 使失败计数加 1。令牌比较使用常数时间比较。时间为单调时钟毫秒。
+ * 未被使用、校验来源的失败次数少于 5。校验通过的令牌进入“使用中”，直到 markUsed（配对完成）或 release（配对中断）；
+ * 使用中的令牌再次被校验时返回 Invalid。每次 Invalid 使该来源的失败计数加 1。令牌比较使用常数时间比较。时间为单调时钟毫秒。
+ * RC-11：失败按来源（对方 IP）计数，失败满 5 次只拒绝这个来源；以前合计 5 次就作废令牌，局域网内任意主机持续发错误令牌，
+ * 扫码配对就一直失败。记录的来源最多 [MAX_SOURCES] 个，超出的来源共用一个计数。
  */
 class PairingTokenRegistry(private val rng: Rng) {
     private var current: ByteArray? = null
     private var issuedAt = 0L
-    private var failures = 0
+    private val failures = HashMap<Any, Int>()
     private var used = false
     private var activeLease: Long? = null
     private var nextLeaseId = 1L
@@ -51,23 +53,30 @@ class PairingTokenRegistry(private val rng: Rng) {
         kotlin.check(v.size == TOKEN_SIZE) { "Rng returned ${v.size} bytes" }
         current = v.copyOf()
         issuedAt = nowMono
-        failures = 0
+        failures.clear()
         used = false
         activeLease = null
         return PairingToken(Bytes16.of(v), nowMono)
     }
 
-    fun check(token: ByteArray, nowMono: Long): TokenCheck {
+    /** [source] 是校验请求的来源（对方 IP），null 表示不区分来源。 */
+    fun check(token: ByteArray, nowMono: Long, source: Any? = null): TokenCheck {
+        val key = sourceKey(source)
         val cur = current
         // MessageDigest.isEqual 在 Java 7u6 起为常数时间比较；长度不同时直接判定不相等
         val matches = cur != null && token.size == TOKEN_SIZE && MessageDigest.isEqual(cur, token)
-        if (matches && activeLease == null && isUsable(nowMono)) {
+        if (matches && activeLease == null && isUsable(nowMono) && (failures[key] ?: 0) < MAX_FAILURES) {
             val lease = TokenLease(nextLeaseId++)
             activeLease = lease.id
             return TokenCheck.Ok(lease)
         }
-        failures++
+        failures[key] = (failures[key] ?: 0) + 1
         return TokenCheck.Invalid
+    }
+
+    private fun sourceKey(source: Any?): Any {
+        val k = source ?: ANY_SOURCE
+        return if (k in failures || failures.size < MAX_SOURCES) k else OVERFLOW_SOURCE
     }
 
     /** 配对完成：令牌作废。 */
@@ -78,7 +87,7 @@ class PairingTokenRegistry(private val rng: Rng) {
         }
     }
 
-    /** 配对中断：令牌回到可用状态（仍受 5 min 与失败次数约束）。 */
+    /** 配对中断：令牌回到可用状态（仍受 5 min 与各来源失败次数约束）。 */
     fun release(lease: TokenLease) {
         if (activeLease == lease.id) activeLease = null
     }
@@ -94,12 +103,15 @@ class PairingTokenRegistry(private val rng: Rng) {
     /** 当前令牌已失效（或从未 issue）→ 调用方在 2 s 内重新 issue（8.7）。使用中不算失效。 */
     fun needsRefresh(nowMono: Long): Boolean = current == null || !isUsable(nowMono)
 
-    private fun isUsable(nowMono: Long): Boolean = !used && failures < MAX_FAILURES && nowMono - issuedAt < LIFETIME_MS
+    private fun isUsable(nowMono: Long): Boolean = !used && nowMono - issuedAt < LIFETIME_MS
 
     companion object {
         const val TOKEN_SIZE = 16
         const val LIFETIME_MS = 5 * 60_000L
         const val MAX_FAILURES = 5
+        const val MAX_SOURCES = 256
+        private val ANY_SOURCE = Any()
+        private val OVERFLOW_SOURCE = Any()
     }
 }
 

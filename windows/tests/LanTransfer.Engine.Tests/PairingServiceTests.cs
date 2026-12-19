@@ -353,7 +353,7 @@ public sealed class PairingServiceTests
     }
 
     [Fact]
-    public async Task Wrong_token_five_failures_and_expiry_invalidate_token_and_refresh_qr()
+    public async Task Wrong_token_and_expiry_invalidate_token_and_refresh_qr_five_failures_only_refuse_that_source()
     {
         var w = new World();
         w.B.ShowQr();
@@ -366,11 +366,11 @@ public sealed class PairingServiceTests
             await Kit.Within(w.A.Service.PairByQrAsync(Retoken(text, token: Bytes16.Of(Enumerable.Repeat((byte)8, 16).ToArray()))));
         }
 
-        Assert.Equal(Done(PairingResult.TokenInvalid), await Kit.Within(w.A.Service.PairByQrAsync(text))); // 失败 5 次后正确的令牌也失效
+        Assert.Equal(Done(PairingResult.TokenInvalid), await Kit.Within(w.A.Service.PairByQrAsync(text))); // 这个来源失败 5 次后，正确的令牌也被拒绝
         await StepAsync(w.Clock, 2_000);
-        await Kit.WaitUntilAsync(() => w.B.LastQr.Text != text, "refreshed after failures");
-        var refreshed = w.B.LastQr.Text;
-        await StepAsync(w.Clock, (5 * 60_000) - 5_000, step: 1_000);
+        Assert.Equal(text, w.B.LastQr.Text); // 失败不使令牌对其他来源失效，二维码不刷新（RC-11）
+        var refreshed = text;
+        await StepAsync(w.Clock, (5 * 60_000) - 7_000, step: 1_000);
         Assert.Equal(refreshed, w.B.LastQr.Text); // 5 min 内不刷新
         await StepAsync(w.Clock, 10_000, step: 1_000);
         await Kit.WaitUntilAsync(() => w.B.LastQr.Text != refreshed, "refreshed after expiry");

@@ -1,5 +1,9 @@
 package com.lantransfer.app.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.Window
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -7,13 +11,16 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.lantransfer.app.platform.ThemeMode
 import com.lantransfer.protocol.DeviceType
 
@@ -179,6 +186,14 @@ fun LanTransferTheme(
     val colors = if (dark) DarkSemantic else LightSemantic
     val scheme = if (dark) DarkColorScheme else LightColorScheme
 
+    // RC-6：enableEdgeToEdge 默认按系统深浅色设置状态栏与导航栏图标，应用内选了与系统不同的主题时图标与背景同色
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            view.context.findActivity()?.window?.let { applySystemBarAppearance(it, dark) }
+        }
+    }
+
     CompositionLocalProvider(LocalLanColors provides colors) {
         MaterialTheme(
             colorScheme = scheme,
@@ -186,4 +201,17 @@ fun LanTransferTheme(
             content = content,
         )
     }
+}
+
+/** 系统栏图标颜色跟随应用主题：浅色主题用深色图标，深色主题用浅色图标（RC-6）。 */
+internal fun applySystemBarAppearance(window: Window, dark: Boolean) {
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !dark
+    controller.isAppearanceLightNavigationBars = !dark
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

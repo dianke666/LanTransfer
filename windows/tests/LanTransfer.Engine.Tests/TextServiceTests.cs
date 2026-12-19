@@ -509,6 +509,24 @@ public sealed class TextServiceTests
     }
 
     [Fact]
+    public async Task RC_12_Restore_BodyLoadFailsMidway_UndeliveredTextStillRetriable()
+    {
+        var w = new TextWorld();
+        var failed = new TextRecord(0, w.B.D.Id, "B", TextKit.MessageIdOf(7), Direction.Send, Bytes.Of(Utf8("未送达")), 1_000, new RecordTime(1_000, 480), TextStatus.Failed);
+        w.A.History.AppendText(failed);
+
+        // 第 1 次读取未送达文字的正文，第 2 次是第一个对端的第一批正文
+        w.A.History.FailLoadTextsCall = n => n == 2;
+        await w.A.Service.RestoreOnStartupAsync();
+        Assert.Equal(1, w.A.Service.OutgoingCount);
+
+        w.A.History.FailLoadTextsCall = _ => false;
+        w.A.Service.Retry(TextKit.MessageIdOf(7));
+        await Kit.WaitUntilAsync(() => w.A.Service.OutgoingCount == 0, "outgoing empty");
+        Assert.Equal(TextStatus.Delivered, w.A.History.FindText(w.B.D.Id, TextKit.MessageIdOf(7))?.Status);
+    }
+
+    [Fact]
     public async Task Restore_DeliveredRecordsAreNotKeptInOutgoing_FailedStillRetriable()
     {
         var w = new TextWorld();
