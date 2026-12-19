@@ -1056,3 +1056,12 @@
 - 互通测试：`interop-tests/run-interop.ps1` 38/38 通过（两端都用本节改动后的代码重新构建）。
 - 反向验证：RC-1、3、4、8、11、12、13 去掉修复后对应测试失败，恢复后通过。
 - 需要真机或手动确认：RC-1（干净系统上的通知）、RC-3（截短后的文件打开）、RC-4（快速启停）、RC-5/6（界面）、RC-9（安装与升级）、RC-10（Win+V）。
+
+### 890daf3 的 CI 失败跟进（2026-12-19）
+- 结果：interop 通过；windows 失败在“测试”步骤（93 s，平时约 63 s）；android-jvm 在“构建、静态检查与 JVM 测试”步骤运行 60 min 后被取消（上次 233 s）；android-instrumented 中 API 29、36 失败在“构建 release 冒烟测试 APK”，API 26 失败在模拟器步骤（工程中没有仪器测试，应是 release 冒烟测试），API 33、34 通过；ios 按约定不处理。作业日志需要登录才能下载，未看到具体原因。
+- windows：本机限制 2 核运行 2 轮，1 轮在 `RV_D3_cancelling_during_verification_does_not_commit_the_file` 超时 60 s。原因是测试竞态：文件很小时，B 在 A 的 `SendAsync` 返回之前就进入钩子，此时任务 ID 还没赋值，取消没有发出。改为从 B 自己的任务列表取 ID；Kotlin 端同一测试同样修改。改后 2 核下 4 轮 455/455 通过。该测试由 9ddf7cb 引入。
+- 诊断：作业日志读不到，改为把失败原因写成错误注释（不登录也能通过 API 读到）。
+  - `.github/scripts/annotate-failure.py`：从日志中提取 Gradle 的 “What went wrong”、失败的测试、开始后没有结束的测试、dotnet 失败的测试、release 冒烟测试的结果。
+  - `.github/scripts/test-diagnostics.init.gradle.kts`：android-jvm 打印每个测试的开始与结束，测试任务 20 min 时限，步骤 45 min 时限，卡住时能看到是哪个测试。
+  - android-jvm、android-instrumented、windows 的构建与测试输出另存一份，失败或取消时写成注释；`release-smoke.sh` 记录设备 API 级别、失败的命令和崩溃记录。
+- `android/local.properties`（不入仓库）的 `sdk.dir` 改为实际的 SDK 目录 `D:\ProgramFiles\Android\SDK`，Gradle 不再提示目录不存在。

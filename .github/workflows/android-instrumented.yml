@@ -55,9 +55,10 @@ jobs:
           LT_KEY_ALIAS: smoke
           LT_KEY_PASSWORD: android
         run: |
+          set -o pipefail
           keytool -genkeypair -keystore "$LT_KEYSTORE_FILE" -storepass android -keypass android -alias smoke \
             -keyalg EC -groupname secp256r1 -validity 1 -dname "CN=release smoke"
-          ./gradlew :app:assembleRelease --stacktrace
+          ./gradlew :app:assembleRelease --stacktrace 2>&1 | tee release-build.log
       - name: 在模拟器上运行仪器测试
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -68,8 +69,13 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
           working-directory: android
           script: |
-            ./gradlew :app:connectedDebugAndroidTest --stacktrace
-            bash tools/release-smoke.sh
+            bash -o pipefail -c "./gradlew :app:connectedDebugAndroidTest --stacktrace 2>&1 | tee connected-test.log"
+            bash tools/release-smoke.sh app/build/outputs/apk/release/app-release.apk release-smoke.log
+      # 作业日志要登录才能下载；失败原因另外写成错误注释，不登录也能读到
+      - name: 失败原因写成错误注释
+        if: failure() || cancelled()
+        working-directory: android
+        run: python3 ../.github/scripts/annotate-failure.py "API ${{ matrix.api-level }}" release-build.log connected-test.log release-smoke.log
       - name: 上传测试报告
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

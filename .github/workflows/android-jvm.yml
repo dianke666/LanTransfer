@@ -33,10 +33,16 @@ jobs:
           java-version: "17"
       # 同时校验 gradle-wrapper.jar 的校验和
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      # 测试初始化脚本打印每个测试的开始与结束，并给测试任务设 20 min 时限；输出另存一份，失败时写成错误注释
       - name: 构建、静态检查与 JVM 测试
+        timeout-minutes: 45
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew build --stacktrace
+          ./gradlew build --stacktrace --init-script ../.github/scripts/test-diagnostics.init.gradle.kts 2>&1 | tee build-output.log
+      - name: 失败原因写成错误注释
+        if: failure() || cancelled()
+        run: python3 ../.github/scripts/annotate-failure.py android-jvm build-output.log
       # 每次构建的 R8 映射文件，用于还原 release 崩溃堆栈（RC-16）；正式发布时还要随版本另行归档
       - name: 上传 R8 映射文件
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

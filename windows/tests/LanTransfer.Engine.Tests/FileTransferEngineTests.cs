@@ -279,24 +279,24 @@ public sealed class FileTransferEngineTests
     {
         using var w = new XferWorld();
         w.AutoAccept();
-        TransferId? id = null;
         var armed = 1;
 
-        // 写盘任务已校验通过、正在选定最终名称时，用户取消
+        // 写盘任务已校验通过、正在选定最终名称时，用户取消。任务 ID 从 B 自己的任务列表取：
+        // 文件很小，B 可能在 A 的 SendAsync 返回之前就走到这里，不能依赖 A 端返回的 ID
         w.B.Hooks.BeforeExists = _ =>
         {
             if (Interlocked.Exchange(ref armed, 0) == 1)
             {
-                w.B.Engine.Cancel(id!.Value);
+                w.B.Engine.Cancel(w.B.Engine.Tasks.Value.Single().Id);
             }
         };
-        id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("a.txt", 1_000)]));
-        await w.B.AwaitStateAsync(id.Value, TaskState.Cancelled);
-        await w.A.AwaitStateAsync(id.Value, TaskState.PeerCancelled);
+        var id = SentId(await w.A.Engine.SendAsync(w.B.D.Id, [w.A.File("a.txt", 1_000)]));
+        await w.B.AwaitStateAsync(id, TaskState.Cancelled);
+        await w.A.AwaitStateAsync(id, TaskState.PeerCancelled);
         await Kit.WaitUntilAsync(() => w.B.Storage.TempRefs.Count == 0, "临时文件被删除");
         await Kit.Settle(200);
         Assert.Empty(w.B.Storage.FilesIn(DirRef.Default.Instance));
-        Assert.NotEqual(FileState.Completed, w.B.View(id.Value)!.Task.Files.Single().State);
+        Assert.NotEqual(FileState.Completed, w.B.View(id)!.Task.Files.Single().State);
     }
 
     [Fact]

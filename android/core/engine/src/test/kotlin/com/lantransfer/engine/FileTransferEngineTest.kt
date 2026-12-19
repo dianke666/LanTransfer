@@ -289,11 +289,11 @@ class FileTransferEngineTest : FunSpec({
                 val w = XferWorld(this)
                 w.autoAccept()
                 runCurrent()
-                var id: TransferId? = null
                 var armed = true
-                // 写盘协程已校验通过、正在选定最终名称时，用户取消
-                w.b.hooks.beforeExists = { if (armed) { armed = false; w.b.engine.cancel(id!!) } }
-                id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("a.txt", 1_000))))
+                // 写盘协程已校验通过、正在选定最终名称时，用户取消。任务 ID 从 B 自己的任务列表取，
+                // 不依赖 A 端 send 返回的 ID（Windows 侧 B 可能先走到这里）
+                w.b.hooks.beforeExists = { if (armed) { armed = false; w.b.engine.cancel(w.b.engine.tasks.value.single().task.transferId) } }
+                val id = sentId(w.a.engine.send(w.b.d.id, listOf(w.a.file("a.txt", 1_000))))
                 w.b.awaitState(id, TaskState.CANCELLED)
                 w.a.awaitState(id, TaskState.PEER_CANCELLED)
                 runCurrent()

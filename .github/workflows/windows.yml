@@ -38,7 +38,11 @@ jobs:
       - name: 构建
         run: dotnet build LanTransfer.sln -c Release --no-restore
       - name: 测试
-        run: dotnet test --solution LanTransfer.sln -c Release --no-build
+        run: dotnet test --solution LanTransfer.sln -c Release --no-build 2>&1 | Tee-Object -FilePath test-output.log
+      # 作业日志要登录才能下载；失败的测试另外写成错误注释，不登录也能读到
+      - name: 失败原因写成错误注释
+        if: failure() || cancelled()
+        run: python ../.github/scripts/annotate-failure.py windows test-output.log
       - name: 上传测试结果
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
