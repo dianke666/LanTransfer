@@ -1065,3 +1065,4 @@
   - `.github/scripts/test-diagnostics.init.gradle.kts`：android-jvm 打印每个测试的开始与结束，测试任务 12 min 时限，步骤 30 min 时限；`dump-test-jvms.sh` 在 6、9、12 min 导出测试进程的线程堆栈，卡住时能看到是哪个测试、卡在哪里。
   - android-jvm、android-instrumented、windows 的构建与测试输出另存一份，失败或取消时写成注释；`release-smoke.sh` 记录设备 API 级别、失败的命令和崩溃记录。
 - `android/local.properties`（不入仓库）的 `sdk.dir` 改为实际的 SDK 目录 `D:\ProgramFiles\Android\SDK`，Gradle 不再提示目录不存在。
+- android-jvm 卡住的原因（abb9e33 的错误注释）：Robolectric 运行测试前自己从 Maven Central 下载约 150 MB 的 `android-all-instrumented` 运行时，没有超时和重试，CI 上下载卡住（20 min、60 min 超时）或失败（“Failed to fetch maven artifact”）。改为由 Gradle 下载（新增 `robolectricRuntime` 配置，版本写在 `libs.versions.toml`，锁文件同步），测试以 `robolectric.offline` 模式使用这份文件；隐藏本机原有缓存后 `:app:testDebugUnitTest` 45 项（1 项原有跳过）通过。

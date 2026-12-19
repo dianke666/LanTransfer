@@ -105,6 +105,24 @@ kotlin {
     }
 }
 
+// Robolectric 的 Android 运行时（约 150 MB）由 Gradle 下载，测试以离线模式使用这份文件。
+// Robolectric 自己下载时没有超时和重试，CI 上从 Maven Central 下载会卡住或失败；交给 Gradle 后有超时、重试，
+// 并随 Gradle 缓存在 CI 运行之间复用。
+val robolectricRuntime: Configuration by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val robolectricRuntimeDir = layout.buildDirectory.dir("robolectric-runtime")
+val syncRobolectricRuntime = tasks.register<Sync>("syncRobolectricRuntime") {
+    from(robolectricRuntime)
+    into(robolectricRuntimeDir)
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(syncRobolectricRuntime)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricRuntimeDir.get().asFile.absolutePath)
+}
+
 // Room 导出的表结构 JSON 提交到仓库，供迁移测试和两端表结构比对（任务 21.3）使用
 room {
     schemaDirectory("$projectDir/schemas")
@@ -146,6 +164,7 @@ dependencies {
     testImplementation(testFixtures(project(":core:engine")))
     testImplementation(libs.junit4)
     testImplementation(libs.robolectric)
+    robolectricRuntime(libs.robolectric.android.all)
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.turbine)
