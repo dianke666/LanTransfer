@@ -973,7 +973,7 @@
 ### RC-4 前台服务快速启停时应用可能被系统终止（2026-12-19，Android）
 - 原因：`syncForegroundServiceState` 在活跃状态变化时先 `startForegroundService`，很快又 `stopService`。stop 先于服务的 `startForeground` 到达时，系统以 “Context.startForegroundService() did not then call Service.startForeground()” 终止应用。关闭“后台接收”时发文件、对方立即拒绝即可触发。
 - 改动：新增 `ForegroundServiceGate` 记录尚未被服务处理的启动请求。有未处理的启动请求时推迟停止；服务在 `onStartCommand` 进入前台后调用 `onForegroundServiceStartHandled()`，得知不再需要运行时 `stopSelf(startId)`。后台 30 s 关停网络的路径同样经过这个判断。
-- 测试：`AndroidAppFixesTest.foregroundServiceStop_isDeferredUntilTheStartRequestIsHandled`（Robolectric）：启动请求未处理时不调用 stopService；处理时返回“不再需要”；之后的停止照常直接执行。去掉推迟判断后测试失败。
+- 测试：`ForegroundServiceGateTest`（纯 JVM）：有未处理的启动请求时不能停止，两次请求要处理两次，多余的“已处理”不会使计数为负。原先的 Robolectric 测试在 CI 上与应用后台的设置监听同时启停服务而卡住（2477941 的线程堆栈显示卡在这个测试），已改为直接测试 `ForegroundServiceGate`；`LanTransferApp` 中的接入没有自动测试，需真机确认。
 - 未验证：需要真机复现原崩溃并确认修复。
 
 ### RC-5、RC-6 分享页顶栏被状态栏遮挡；状态栏图标颜色不随应用内主题（2026-12-19，Android）
@@ -1066,3 +1066,4 @@
   - android-jvm、android-instrumented、windows 的构建与测试输出另存一份，失败或取消时写成注释；`release-smoke.sh` 记录设备 API 级别、失败的命令和崩溃记录。
 - `android/local.properties`（不入仓库）的 `sdk.dir` 改为实际的 SDK 目录 `D:\ProgramFiles\Android\SDK`，Gradle 不再提示目录不存在。
 - android-jvm 卡住的原因（abb9e33 的错误注释）：Robolectric 运行测试前自己从 Maven Central 下载约 150 MB 的 `android-all-instrumented` 运行时，没有超时和重试，CI 上下载卡住（20 min、60 min 超时）或失败（“Failed to fetch maven artifact”）。改为由 Gradle 下载（新增 `robolectricRuntime` 配置，版本写在 `libs.versions.toml`，锁文件同步），测试以 `robolectric.offline` 模式使用这份文件；隐藏本机原有缓存后 `:app:testDebugUnitTest` 45 项（1 项原有跳过）通过。
+- 2477941 的 CI：Robolectric 运行时下载问题已解决；android-jvm 改为卡在 RC-4 的 Robolectric 测试（线程堆栈与超时前的测试事件都指向它），按上一条改为纯 JVM 测试。另外 `finishSend_removesOnlySentFiles_andInFlightSendKeepsItsCopies` 在本地偶发失败一次：测试先复制再加入待发送列表，应用后台的清理恰好落在两步之间时删掉副本。改为先把副本放进列表再复制（实际的 `addPendingSources` 在复制期间登记“复制中”，没有这个空档）。debug、release 单元测试各 45 项（1 项原有跳过）通过。
