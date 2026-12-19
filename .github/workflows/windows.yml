@@ -38,7 +38,9 @@ jobs:
       - name: 构建
         run: dotnet build LanTransfer.sln -c Release --no-restore
       - name: 测试
-        run: dotnet test --solution LanTransfer.sln -c Release --no-build 2>&1 | Tee-Object -FilePath test-output.log
+        run: |
+          dotnet test --solution LanTransfer.sln -c Release --no-build 2>&1 | Tee-Object -FilePath test-output.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # 作业日志要登录才能下载；失败的测试另外写成错误注释，不登录也能读到
       - name: 失败原因写成错误注释
         if: failure() || cancelled()

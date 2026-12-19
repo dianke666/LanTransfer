@@ -33,16 +33,20 @@ jobs:
           java-version: "17"
       # 同时校验 gradle-wrapper.jar 的校验和
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-      # 测试初始化脚本打印每个测试的开始与结束，并给测试任务设 20 min 时限；输出另存一份，失败时写成错误注释
+      # 测试初始化脚本打印每个测试的开始与结束，并给测试任务设 12 min 时限；输出另存一份，失败时写成错误注释。
+      # 正常情况下整个构建约 4 min；6、9、12 min 时导出测试进程的线程堆栈，测试卡住时能看到卡在哪里
       - name: 构建、静态检查与 JVM 测试
-        timeout-minutes: 45
+        timeout-minutes: 30
         run: |
           set -o pipefail
           chmod +x gradlew
+          bash ../.github/scripts/dump-test-jvms.sh 360 thread-dumps.txt 180 3 > /dev/null 2>&1 &
+          dump_pid=$!
           ./gradlew build --stacktrace --init-script ../.github/scripts/test-diagnostics.init.gradle.kts 2>&1 | tee build-output.log
+          kill "$dump_pid" 2>/dev/null || true
       - name: 失败原因写成错误注释
         if: failure() || cancelled()
-        run: python3 ../.github/scripts/annotate-failure.py android-jvm build-output.log
+        run: python3 ../.github/scripts/annotate-failure.py android-jvm build-output.log thread-dumps.txt
       # 每次构建的 R8 映射文件，用于还原 release 崩溃堆栈（RC-16）；正式发布时还要随版本另行归档
       - name: 上传 R8 映射文件
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

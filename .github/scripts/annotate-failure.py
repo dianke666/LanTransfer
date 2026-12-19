@@ -93,6 +93,49 @@ def smoke(lines):
     return []
 
 
+def last_test_events(lines, n=15):
+    """最后几条测试事件与测试任务开始的行，用来看卡住之前跑到哪里。"""
+    picked = [l for l in lines if TEST_EVENT.match(l) or l.startswith("> Task :") and "test" in l.lower()]
+    return picked[-n:]
+
+
+INTERESTING_FRAME = ("com.lantransfer", "org.robolectric", "java.net.", "sun.nio.ch", "java.lang.Runtime.exit",
+                     "java.lang.Shutdown", "java.lang.System.exit", "kotlinx.coroutines.BlockingCoroutine",
+                     "androidx.datastore")
+
+
+def thread_dumps(lines):
+    """jstack 输出：只取最后一轮中含有关键调用帧的线程，每个线程保留前 12 帧。"""
+    start = 0
+    for i, line in enumerate(lines):
+        if line.startswith("=== thread dump round"):
+            start = i
+    blocks, current = [], None
+    for line in lines[start:]:
+        if line.startswith("--- pid "):
+            current = {"header": line, "threads": []}
+            blocks.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith('"'):
+            current["threads"].append([line])
+        elif current["threads"] and line.strip():
+            current["threads"][-1].append(line)
+    out = []
+    for b in blocks:
+        keep = []
+        for t in b["threads"]:
+            body = "\n".join(t)
+            if any(k in body for k in INTERESTING_FRAME):
+                frames = [l for l in t[1:] if l.strip().startswith(("at ", "- ", "java.lang.Thread.State"))]
+                keep.append(t[0][:120])
+                keep.extend("  " + f.strip() for f in frames[:12])
+        if keep:
+            out.append([b["header"]] + keep)
+    return out
+
+
 def main():
     if len(sys.argv) < 3:
         print("usage: annotate-failure.py <title> <log>...", file=sys.stderr)
@@ -113,7 +156,11 @@ def main():
             found.append((f"{title}: tests started but never finished", unfinished[-20:]))
         found += [(f"{title}: failed test", b) for b in dotnet_tests(lines)]
         found += [(f"{title}: release smoke", b) for b in smoke(lines)]
-        found += [(f"{title}: what went wrong", b) for b in what_went_wrong(lines)]
+        wrong = what_went_wrong(lines)
+        found += [(f"{title}: what went wrong", b) for b in wrong]
+        if any("Timeout has been exceeded" in "\n".join(b) for b in wrong):
+            found.append((f"{title}: last test events before the timeout", last_test_events(lines)))
+        found += [(f"{title}: thread dump", b) for b in thread_dumps(lines)]
         tails.append((f"{title}: last lines of {path}", lines[-40:]))
     for t, block in (found or tails)[:MAX_ANNOTATIONS]:
         emit(t, block)
